@@ -12,8 +12,8 @@ test('pasted X credentials create a scoped cookie jar and require two valid valu
 });
 
 test('X and IG preserve partial coverage when the primary authenticated list is unavailable', async () => {
-  for (const [platform, alternate, failure] of [
-    ['X','/tweets','access'],['IG','/reels/','profile-unverified']
+  for (const [platform, primary, alternate, failure] of [
+    ['X','/tweets','/posts','access'],['IG','/posts/','/reels/','profile-unverified']
   ]) {
     const seen=[];
     const status=await checkAccountAccess({platform,handle:'Example'},async (_scope,url)=>{
@@ -22,12 +22,43 @@ test('X and IG preserve partial coverage when the primary authenticated list is 
     });
     assert.equal(status,platform==='X'?'posts-access':'reels-access');
     assert.equal(seen.length,2);
+    assert.ok(seen[0].endsWith(primary),`Expected primary URL to end with ${primary}, got ${seen[0]}`);
+    assert.ok(seen[1].endsWith(alternate),`Expected fallback URL to end with ${alternate}, got ${seen[1]}`);
   }
   let attempts=0;
   assert.equal(await checkAccountAccess({platform:'X',handle:'Example'},async ()=>{
     attempts++;return {posts:[],errors:['rate-limit']};
   }),'rate-limit');
   assert.equal(attempts,1);
+
+  attempts=0;
+  assert.equal(await checkAccountAccess({platform:'X',handle:'Example'},async ()=>{
+    attempts++;throw Object.assign(new Error('outdated'), {code:'outdated-tool'});
+  }),'outdated-tool');
+  assert.equal(attempts,1);
+
+  assert.equal(await checkAccountAccess({platform:'X',handle:'Example'},async (_scope,url)=>
+    url.endsWith('/posts') ? {posts:[],errors:['rate-limit']} : {posts:[],errors:['access']}
+  ),'rate-limit');
+
+  assert.equal(await checkAccountAccess({platform:'X',handle:'Example'},async (_scope,url)=>{
+    if (url.endsWith('/posts')) throw Object.assign(new Error('Command failed'), {stderr:'HTTP Error 429 Too Many Requests'});
+    return {posts:[],errors:['access']};
+  }),'rate-limit');
+
+  assert.equal(await checkAccountAccess({platform:'X',handle:'Example'},async (_scope,url)=>{
+    if (url.endsWith('/posts')) throw Object.assign(new Error('Timed out'), {name:'TimeoutError', killReason:'timeout', killed:true});
+    return {posts:[],errors:['access']};
+  }),'timeout');
+
+  assert.equal(await checkAccountAccess({platform:'X',handle:'Example'},async (_scope,url)=>
+    url.endsWith('/posts') ? {posts:[{}],errors:['rate-limit']} : {posts:[],errors:['access']}
+  ),'rate-limit');
+
+  assert.equal(await checkAccountAccess({platform:'IG',handle:'Example'},async (_scope,url)=>{
+    if (url.endsWith('/reels/')) throw Object.assign(new Error('Timed out'), {name:'TimeoutError', killReason:'timeout', killed:true});
+    return {posts:[],errors:['profile-unverified']};
+  }),'timeout');
 });
 
 test('TikTok reports public video access separately from a blocked signed-in timeline', async () => {
@@ -36,6 +67,10 @@ test('TikTok reports public video access separately from a blocked signed-in tim
   const videos=async ()=>({posts:[{}],errors:['photos-unverified']});
   assert.equal(await checkAccountAccess(account,blocked,videos),'videos-access');
   assert.equal(await checkAccountAccess(account,blocked,async()=>({posts:[],errors:['photos-unverified']})),'forbidden');
+  assert.equal(await checkAccountAccess(account,blocked,async()=>({posts:[],errors:['rate-limit']})),'rate-limit');
+  assert.equal(await checkAccountAccess(account,blocked,async()=>{
+    throw Object.assign(new Error('ECONNRESET'), {stderr:'network connection failed'});
+  }),'network');
   assert.equal(await checkAccountAccess(account,async()=>({posts:[{}],errors:[]}),async()=>{
     assert.fail('fallback should not run when the primary list is readable');
   }),'connected');
@@ -45,13 +80,26 @@ test('login access distinguishes actual posts from access denial, timeout and em
   assert.equal(accessStatus({posts:[{}], errors:[]}), 'connected');
   assert.equal(accessStatus({posts:[{}], errors:['access']}), 'partial-access');
   assert.equal(accessStatus({posts:[], errors:['access']}), 'access');
+  assert.equal(accessStatus({posts:[], errors:['outdated-tool']}), 'outdated-tool');
+  assert.equal(accessStatus({posts:[], errors:['timeout']}), 'timeout');
   assert.equal(accessStatus({posts:[], errors:[]}), 'empty');
   assert.equal(accessStatus(null, Object.assign(new Error(), {killed:true})), 'timeout');
+  assert.equal(accessStatus(null, Object.assign(new Error('Timed out'), {name:'TimeoutError', killReason:'timeout', killed:true, stderr:'item 1429519 failed'})), 'timeout');
+  assert.equal(accessStatus(null, Object.assign(new Error('Timed out'), {name:'TimeoutError', killReason:'timeout', killed:true, stdout:'[[-1,{"error":"RateLimitError","message":""}]]', stderr:''})), 'rate-limit');
+  assert.equal(accessStatus(null, Object.assign(new Error('Command failed'), {killed:true, stderr:'[twitter][warning] Waiting until 12:00 (rate limit)'})), 'rate-limit');
+  assert.equal(accessStatus(null, Object.assign(new Error('Command failed'), {killed:true, stderr:'login required\nHTTP Error 429 Too Many Requests'})), 'rate-limit');
+  assert.equal(accessStatus(null, Object.assign(new Error('Command failed'), {killed:true, stderr:"AbortExtraction: 'Could not authenticate you'"})), 'access');
+  assert.equal(accessStatus(null, Object.assign(new Error('Command failed'), {killed:true, stderr:'HTTP Error 403 Forbidden'})), 'forbidden');
+  assert.equal(accessStatus(null, Object.assign(new Error('Timed out'), {name:'TimeoutError', stderr:'429 rate limit'})), 'rate-limit');
+  assert.equal(accessStatus(null, Object.assign(new Error('Aborted'), {name:'AbortError', code:'ABORT_ERR', killReason:'abort', killed:true})), 'aborted');
+  assert.equal(accessStatus(null, Object.assign(new Error('Max buffer'), {code:'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killReason:'maxBuffer', killed:true})), 'extractor');
+  assert.equal(accessStatus(null, Object.assign(new Error('Outdated'), {code:'outdated-tool'})), 'outdated-tool');
 });
 
-test('saved login is tried after a TikTok extractor failure, but not after rate limits', () => {
+test('saved login is tried after a TikTok extractor failure, but not after rate limits or outdated tools', () => {
   assert.equal(shouldTrySavedLogin({posts:[],errors:['extractor']}),true);
   assert.equal(shouldTrySavedLogin({posts:[],errors:['rate-limit']}),false);
+  assert.equal(shouldTrySavedLogin({posts:[],errors:['outdated-tool']}),false);
   assert.equal(shouldTrySavedLogin({posts:[{}],errors:[]}),false);
 });
 

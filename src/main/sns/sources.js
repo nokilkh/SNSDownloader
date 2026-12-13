@@ -1,8 +1,12 @@
 const { spawn } = require('node:child_process');
-const { existsSync, readdirSync } = require('node:fs');
+const { accessSync, constants: fsConstants, existsSync, readdirSync, realpathSync, statSync } = require('node:fs');
 const path = require('node:path');
 
 const MAX_COMMAND_BUFFER = 96 * 1024 * 1024;
+const MIN_X_GALLERY_DL_VERSION = '1.32.22';
+const RATE_LIMIT_PATTERN = /(?:\bHTTP(?:\/[\d.]+)?(?: Error)?\s+429\b|\b429\s+(?:too many requests|client error)\b|\bstatus(?:\s+code)?\s*[:=]?\s*429\b|(?<!\d)429(?=\s+rate[- ]?limit\b)|\brate[- ]?limit(?:ed|ing|s|error)?\b)/i;
+const ACCESS_PATTERN = /login|authrequired|authorizationerror|authenticated cookies|could not authenticate|private account|sign in|\bHTTP(?:\/[\d.]+)?(?: Error)?\s+401\b/i;
+const galleryDlVersionCache = new Map();
 const sites = {
   X: { host:'x.com', aliases:['twitter.com'], login:'https://x.com/i/flow/login', loginCookies:['auth_token','ct0'] },
   IG: { host:'instagram.com', aliases:[], login:'https://www.instagram.com/accounts/login/', loginCookies:['sessionid','csrftoken'] },
@@ -34,7 +38,7 @@ function decode(json) {
 
 function routes(account) {
   const {platform,handle} = account;
-  if (platform === 'X') return [['posts',`https://x.com/${handle}/with_replies`]];
+  if (platform === 'X') return [['posts',`https://x.com/${handle}/tweets`]];
   if (platform === 'TikTok') return [['posts',`https://www.tiktok.com/@${handle}/posts`]];
   const ig = 'https://www.instagram.com/';
   return [['posts',ig+handle+'/posts/'],['reels',ig+handle+'/reels/'],
@@ -165,6 +169,7 @@ function runFile(exe, args, { signal, timeout = 120000, env, maxBuffer = MAX_COM
       const err = new Error('The operation was aborted');
       err.name = 'AbortError';
       err.code = 'ABORT_ERR';
+      err.killReason = 'abort';
       reject(err);
       return;
     }
@@ -216,6 +221,7 @@ function runFile(exe, args, { signal, timeout = 120000, env, maxBuffer = MAX_COM
       if (settled) return;
       settled = true;
       cleanup();
+      error.toolError = true;
       reject(error);
     });
     child.on('close', (code, exitSignal) => {
@@ -225,12 +231,17 @@ function runFile(exe, args, { signal, timeout = 120000, env, maxBuffer = MAX_COM
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
       if (killReason === 'abort') {
-        const err = Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR', killed: true, stdout, stderr });
+        const err = Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR', killReason: 'abort', killed: true, stdout, stderr });
         reject(err);
         return;
       }
       if (killReason === 'maxBuffer') {
-        const err = Object.assign(new Error('Command stdout/stderr maxBuffer exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killed: true, stdout, stderr });
+        const err = Object.assign(new Error('Command stdout/stderr maxBuffer exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killReason: 'maxBuffer', killed: true, stdout, stderr });
+        reject(err);
+        return;
+      }
+      if (killReason === 'timeout') {
+        const err = Object.assign(new Error(`Command timed out: ${exe}`), { name: 'TimeoutError', code: 'ETIMEDOUT', killReason: 'timeout', killed: true, stdout, stderr });
         reject(err);
         return;
       }
@@ -250,21 +261,53 @@ function runFile(exe, args, { signal, timeout = 120000, env, maxBuffer = MAX_COM
   });
 }
 
-function command(name, args, signal, timeout = 120000, environment) {
+function commandSearchDirs() {
   const key = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH') || 'PATH';
   const bundled = process.platform === 'win32' && process.resourcesPath ? path.join(process.resourcesPath, 'tools', 'windows') : null;
-  const exe = bundled ? path.join(bundled, name + '.exe') : name;
-  const env = {
-    ...process.env,
-    ...environment,
-    [key]: [
+  const pathEntries = String(process.env[key] || '').split(path.delimiter).filter(Boolean);
+  return {
+    key,
+    bundled,
+    dirs: [
       bundled,
-      process.env[key],
+      ...pathEntries,
       '/opt/homebrew/bin',
       '/usr/local/bin',
       process.env.HOME && path.join(process.env.HOME, '.local', 'bin'),
       ...pythonFrameworkBins()
-    ].filter(Boolean).join(path.delimiter)
+    ].filter(Boolean)
+  };
+}
+
+function resolveExecutable(name) {
+  const { dirs } = commandSearchDirs();
+  const candidates = process.platform === 'win32'
+    ? (name.toLowerCase().endsWith('.exe') ? [name] : [name + '.exe', name])
+    : [name];
+  for (const dir of dirs) {
+    for (const file of candidates) {
+      const full = path.join(dir, file);
+      try {
+        const st = statSync(full);
+        if (!st.isFile()) continue;
+        if (process.platform !== 'win32') accessSync(full, fsConstants.X_OK);
+        let real = full;
+        try { real = realpathSync(full); } catch {}
+        return { path: full, stamp: `${full}\0${real}\0${st.ino}:${st.mtimeMs}:${st.size}` };
+      } catch {}
+    }
+  }
+  return null;
+}
+
+function command(name, args, signal, timeout = 120000, environment) {
+  const { key, bundled, dirs } = commandSearchDirs();
+  const resolved = !/[\\/]/.test(name) ? resolveExecutable(name) : null;
+  const exe = resolved ? resolved.path : (bundled ? path.join(bundled, name + '.exe') : name);
+  const env = {
+    ...process.env,
+    ...environment,
+    [key]: dirs.join(path.delimiter)
   };
   const opts = { signal, timeout, env, maxBuffer: MAX_COMMAND_BUFFER };
   return runFile(exe, args, opts).catch(error => {
@@ -273,29 +316,115 @@ function command(name, args, signal, timeout = 120000, environment) {
   });
 }
 
+function parseVersion(text) {
+  const match = /(?:^|\s|v)(\d+)\.(\d+)(?:\.(\d+))?/.exec(String(text || '').trim());
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3] || 0)] : null;
+}
+
+function versionAtLeast(version, minimum = MIN_X_GALLERY_DL_VERSION) {
+  const current = Array.isArray(version) ? version : parseVersion(version);
+  const targetVersion = Array.isArray(minimum) ? minimum : parseVersion(minimum);
+  if (!current || !targetVersion) return false;
+  for (let i = 0; i < 3; i++) {
+    if ((current[i] || 0) !== (targetVersion[i] || 0)) return (current[i] || 0) > (targetVersion[i] || 0);
+  }
+  return true;
+}
+
+function resetGalleryDlVersionCache() {
+  galleryDlVersionCache.clear();
+}
+
+async function galleryDlVersion(signal, runner = command) {
+  const resolved = runner === command ? resolveExecutable('gallery-dl') : null;
+  const cacheKey = resolved?.stamp || null;
+  if (cacheKey && galleryDlVersionCache.has(cacheKey)) return galleryDlVersionCache.get(cacheKey);
+  const { stdout } = await runner(resolved ? resolved.path : 'gallery-dl', ['--version'], signal, 10000);
+  const parsed = parseVersion(stdout);
+  const version = parsed ? parsed.join('.') : null;
+  if (cacheKey && version && versionAtLeast(parsed, MIN_X_GALLERY_DL_VERSION)) {
+    galleryDlVersionCache.set(cacheKey, version);
+  }
+  return version;
+}
+
+async function ensureXGalleryDlVersion(signal, runner = command) {
+  const version = await galleryDlVersion(signal, runner);
+  if (!version || !versionAtLeast(version, MIN_X_GALLERY_DL_VERSION)) {
+    throw Object.assign(
+      new Error(`gallery-dl ${MIN_X_GALLERY_DL_VERSION} or newer is required for X`),
+      { code: 'outdated-tool', version }
+    );
+  }
+  return version;
+}
+
+function structuredStdoutIssue(stdout) {
+  if (typeof stdout !== 'string') return null;
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith('[')) return null;
+  let rows;
+  try { rows = decode(trimmed); } catch { return null; }
+  if (!Array.isArray(rows)) return null;
+  const issues = rows
+    .filter(row => Array.isArray(row) && row[0] === -1 && row[1] && typeof row[1] === 'object')
+    .map(row => toolIssue({ error: row[1].error, message: row[1].message }));
+  if (!issues.length) return null;
+  return ['outdated-tool','missing-tool','rate-limit','access','forbidden','profile-unverified','storage','network']
+    .find(issue => issues.includes(issue)) || issues[0];
+}
+
 function toolIssue(error) {
-  const details = [error?.error, error?.stderr || error?.message || error].filter(Boolean).join(' ').slice(-16000);
+  const structuredError = typeof error?.error === 'string' ? error.error : '';
+  const details = [structuredError, error?.stderr || error?.message || error].filter(Boolean).join(' ').slice(-16000);
   if (error?.code === 'ENOENT') return 'missing-tool';
-  if (['access','rate-limit','network','forbidden','missing-tool','storage','unverified'].includes(error?.code)) return error.code;
-  if (error?.code === 'incomplete-media' || error?.name === 'TimeoutError') return 'network';
-  if (/login|authrequired|authenticated cookies|private account|sign in|HTTP(?: Error)? 401/i.test(details)) return 'access';
-  if (/429|rate.?limit/i.test(details)) return 'rate-limit';
-  if (/\b403 Forbidden\b|\bHTTP(?: Error)? 403\b/i.test(details)) return 'forbidden';
+  if (['access','rate-limit','network','forbidden','missing-tool','outdated-tool','storage','unverified'].includes(error?.code)) return error.code;
+  if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || error?.killReason === 'maxBuffer') return 'extractor';
+  if (error?.code === 'incomplete-media') return 'network';
+  if (/^(?:RateLimitError)$/i.test(structuredError)) return 'rate-limit';
+  if (/^(?:AuthRequired|AuthorizationError)$/i.test(structuredError)) return 'access';
+  const stdoutIssue = structuredStdoutIssue(error?.stdout);
+  if (stdoutIssue && ['outdated-tool','missing-tool','rate-limit','access','forbidden','profile-unverified','storage'].includes(stdoutIssue)) {
+    return stdoutIssue;
+  }
+  if (RATE_LIMIT_PATTERN.test(details)) return 'rate-limit';
+  if (ACCESS_PATTERN.test(details)) return 'access';
+  if (/\b403 Forbidden\b|\bHTTP(?:\/[\d.]+)?(?: Error)?\s+403\b/i.test(details)) return 'forbidden';
   if (/^NotFoundError Requested user could not be found\b|^KeyError ['"]username['"]$/i.test(details)) return 'profile-unverified';
   if (/no space|enospc/i.test(details)) return 'storage';
+  if (stdoutIssue === 'network') return 'network';
+  if (error?.name === 'TimeoutError' || error?.killReason === 'timeout' || error?.code === 'ETIMEDOUT') return 'network';
   if (/network|connection|timeout|timed out|permission|resolve host|operation not permitted/i.test(details)) return 'network';
   return 'extractor';
 }
 
-async function enumerate(account, scope, url, cookieFile, signal, probe=false) {
+function buildEnumerateArgs(account, url, cookieFile, probe=false) {
   const args = ['--config-ignore','--no-download','--no-colors','--http-timeout',probe?'8':'20','-R',probe?'0':'1',
     '-o','extractor.twitter.text-tweets=true','-o','extractor.twitter.replies=true',
     '-o','extractor.twitter.retweets=false','-o','extractor.twitter.quoted=false',
     '-o','extractor.twitter.articles=false','-o','extractor.tiktok.audio=false',
     '-o','output.private=true','-J'];
-  if (account.platform==='X' && (url.startsWith('https://x.com/search?') || (!probe && !account.until))) args.push('-o','extractor.twitter.ratelimit=abort');
+  if (account.platform==='X' && (probe || String(url||'').startsWith('https://x.com/search?') || !account.until)) {
+    args.push('-o','extractor.twitter.ratelimit=abort');
+  }
   if (cookieFile) args.push('-o','extractor.cookies-update=false','--cookies',cookieFile);
-  if (probe) args.push('--post-range','1-3');
+  if (probe) {
+    args.push('--post-range','1-3');
+    if (account.platform==='X') {
+      args.push(
+        '-o','extractor.twitter.retries-api=0',
+        '-o','extractor.twitter.showreplies=false',
+        '-o','extractor.twitter.showmore=false',
+        '-o','extractor.twitter.limit=10'
+      );
+    }
+  }
+  return args;
+}
+
+async function enumerate(account, scope, url, cookieFile, signal, probe=false) {
+  if (account.platform === 'X') await ensureXGalleryDlVersion(signal);
+  const args = buildEnumerateArgs(account, url, cookieFile, probe);
   let environment;
   if (process.platform==='darwin' && account.platform==='TikTok' && /^https:\/\/www\.tiktok\.com\/@[^/]+\/photo\/\d+$/.test(url)) {
     const name='gallery_dl-1.32.21-py3-none-any.whl';
@@ -303,11 +432,33 @@ async function enumerate(account, scope, url, cookieFile, signal, probe=false) {
     const archive=roots.map(root=>path.join(root,'tools','macos',name)).find(existsSync);
     if (archive) environment={PYTHONPATH:[archive,process.env.PYTHONPATH].filter(Boolean).join(path.delimiter)};
   }
-  const {stdout, stderr} = await command('gallery-dl',[...args,'--',url],signal,probe?25000:480000,environment);
-  const rows = decode(stdout);
-  if (!Array.isArray(rows)) throw new Error('Invalid extractor response');
+  let stdout, stderr, exitError = null;
+  try {
+    ({stdout, stderr} = await command('gallery-dl',[...args,'--',url],signal,probe?25000:480000,environment));
+  } catch (error) {
+    if (error.toolError || ['abort','maxBuffer','timeout'].includes(error.killReason) ||
+        error.name === 'AbortError' || error.name === 'TimeoutError' ||
+        error.code === 'ENOENT' || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      throw error;
+    }
+    stdout = error.stdout;
+    stderr = error.stderr || '';
+    exitError = error;
+  }
+  let rows;
+  try {
+    rows = decode(stdout);
+  } catch (decodeError) {
+    if (exitError) throw exitError;
+    throw decodeError;
+  }
+  if (!Array.isArray(rows)) {
+    if (exitError) throw exitError;
+    throw new Error('Invalid extractor response');
+  }
   const errors = rows.filter(r=>r[0]===-1).map(r=>toolIssue(r[1]));
-  if (/\b(error|critical)\b/i.test(stderr) || /login required|authenticated cookies|429/i.test(stderr)) errors.push(toolIssue({stderr}));
+  if (/\b(error|critical)\b/i.test(stderr) || /login required|authenticated cookies/i.test(stderr) || RATE_LIMIT_PATTERN.test(stderr)) errors.push(toolIssue({stderr}));
+  if (exitError && !errors.length) errors.push(toolIssue(exitError));
   const posts = normalize(account,scope,rows);
   if (!posts.length && rows.some(r=>[2,3,6].includes(r[0]))) errors.push('unverified');
   return {posts, errors:[...new Set(errors)]};
@@ -347,7 +498,7 @@ async function findTikTokAlbum(post,signal) {
 
 async function publicFallback(account, signal, probe=false) {
   if (account.platform === 'X') {
-    return enumerate(account,'posts','https://x.com/'+account.handle+'/tweets',null,signal,probe);
+    return enumerate(account,'posts','https://x.com/'+account.handle+'/posts',null,signal,probe);
   }
   const args = ['--ignore-config','--flat-playlist','--no-progress','--no-warnings','--socket-timeout','12','--retries','0','--dump-json'];
   if (probe) args.push('--playlist-items','1:3');
@@ -357,4 +508,8 @@ async function publicFallback(account, signal, probe=false) {
   return result;
 }
 
-module.exports = {sites, own, target, routes, decode, normalize, command, toolIssue, enumerate, mediaURL, tiktokPlaylist, publicFallback, findTikTokAlbum};
+module.exports = {
+  MIN_X_GALLERY_DL_VERSION, sites, own, target, routes, decode, normalize, command,
+  parseVersion, versionAtLeast, galleryDlVersion, ensureXGalleryDlVersion, resetGalleryDlVersionCache,
+  toolIssue, buildEnumerateArgs, enumerate, mediaURL, tiktokPlaylist, publicFallback, findTikTokAlbum
+};

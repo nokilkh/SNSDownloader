@@ -81,16 +81,48 @@ function pastedXSnapshot(authToken, csrfToken) {
 }
 
 function accessStatus(result, error) {
-  if (error) return error.killed || error.name === 'TimeoutError' ? 'timeout' : toolIssue(error);
+  if (error) {
+    if (error.name === 'AbortError' || error.code === 'ABORT_ERR' || error.killReason === 'abort') {
+      return 'aborted';
+    }
+    if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || error.killReason === 'maxBuffer') {
+      return 'extractor';
+    }
+    const isTimeout = error.killReason === 'timeout' || error.name === 'TimeoutError' || (error.killed && !error.killReason);
+    if (isTimeout) {
+      const issue = toolIssue({
+        code: error.code === 'ETIMEDOUT' ? undefined : error.code,
+        error: error.error,
+        stdout: error.stdout,
+        stderr: error.stderr,
+        message: error.message
+      });
+      return ['rate-limit', 'access', 'forbidden', 'missing-tool', 'outdated-tool'].includes(issue) ? issue : 'timeout';
+    }
+    return toolIssue(error);
+  }
   const { posts, errors } = result;
   if (posts.length) return errors.length ? 'partial-access' : 'connected';
-  return ['missing-tool','rate-limit','tiktok-empty-body','access','network','forbidden','ig-web-bootstrap','ig-web-query','ig-web-identity',
+  return ['missing-tool','outdated-tool','rate-limit','tiktok-empty-body','access','network','timeout','forbidden','ig-web-bootstrap','ig-web-query','ig-web-identity',
     'ig-web-unverified','profile-unverified','extractor','unverified','reels-unverified','stories-unverified','highlights-unverified'].find(issue => errors.includes(issue)) || 'empty';
 }
 
 function shouldTrySavedLogin(result) {
-  if (result.errors.some(issue => ['rate-limit','network','missing-tool'].includes(issue))) return false;
+  if (result.errors.some(issue => ['rate-limit','network','missing-tool','outdated-tool'].includes(issue))) return false;
   return result.errors.includes('access') || !result.posts.length;
+}
+
+const FALLBACK_OVERRIDE_STATUSES = ['aborted','missing-tool','outdated-tool','rate-limit','network','timeout'];
+const FALLBACK_CRITICAL_ERRORS = ['missing-tool','outdated-tool','rate-limit'];
+
+function fallbackStatus(primaryStatus, result, error) {
+  const candidate = error ? accessStatus(null, error) : (result ? accessStatus(result) : null);
+  return candidate && FALLBACK_OVERRIDE_STATUSES.includes(candidate) ? candidate : primaryStatus;
+}
+
+function criticalResultError(result) {
+  if (!Array.isArray(result?.errors)) return null;
+  return FALLBACK_CRITICAL_ERRORS.find(issue => result.errors.includes(issue)) || null;
 }
 
 async function checkAccountAccess(account, read, readPublicVideos) {
@@ -103,22 +135,31 @@ async function checkAccountAccess(account, read, readPublicVideos) {
   } catch(error) {
     status = accessStatus(null,error);
   }
-  if (['rate-limit','network','missing-tool'].includes(status)) return status;
+  if (['aborted','rate-limit','network','missing-tool','outdated-tool'].includes(status)) return status;
   if (account.platform==='TikTok') {
+    if (!readPublicVideos) return status;
     try {
-      const videos=await readPublicVideos?.();
+      const videos=await readPublicVideos();
+      const critical=criticalResultError(videos);
+      if (critical) return critical;
       if (videos?.posts.length) return status==='tiktok-empty-body'?'videos-empty-body':'videos-access';
-    } catch {}
-    return status;
+      return fallbackStatus(status, videos, null);
+    } catch(error) {
+      return fallbackStatus(status, null, error);
+    }
   }
   if(status==='timeout')return status;
-  const alternate = account.platform==='X' ? ['posts','https://x.com/'+account.handle+'/tweets'] : reels;
+  const alternate = account.platform==='X' ? ['posts','https://x.com/'+account.handle+'/posts'] : reels;
   if (!alternate) return status;
   try {
     const other = await read(...alternate);
+    const critical = criticalResultError(other);
+    if (critical) return critical;
     if (other.posts.length) return account.platform==='X'?'posts-access':'reels-access';
-  } catch {}
-  return status;
+    return fallbackStatus(status, other, null);
+  } catch(error) {
+    return fallbackStatus(status, null, error);
+  }
 }
 
 module.exports = { MAX_COOKIE_FILE_BYTES, importCookieSnapshot, pastedXSnapshot, loginSnapshot, accessStatus, shouldTrySavedLogin, checkAccountAccess };

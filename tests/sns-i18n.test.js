@@ -81,4 +81,90 @@ assert.deepEqual(
   'English and Japanese translation keys must match'
 );
 
+// 5. Verify #job-status aria-live boundary and trilingual cooldown formatters / DOM sync.
+assert.match(html,/<span id="job-status" aria-live="polite"><\/span><span id="job-countdown" hidden><\/span>/);
+assert.match(html,/<div id="job-cooldown" class="hint" hidden><\/div>/);
+const cooldownStart=appSource.indexOf('function clearCooldownTimer(){');
+const cooldownEnd=appSource.indexOf('function renderTargets(){');
+assert.ok(cooldownStart>0 && cooldownEnd>cooldownStart,'Could not locate cooldown helpers in app.js');
+const domElements=new Map([
+  ['job-status',{textContent:'',hidden:false,dataset:{}}],
+  ['job-countdown',{textContent:'',hidden:true,dataset:{}}],
+  ['job-cooldown',{textContent:'',hidden:true,dataset:{}}],
+  ['report-x-cooldown',{textContent:'',hidden:false,dataset:{accountKey:'X:demo',until:'2026-12-13T00:15:00.000Z',span:' (2026-12-01 – 2026-12-13 HKT)'}}]
+]);
+const uiSandbox={
+  IntersectionObserver:class { observe(){} unobserve(){} disconnect(){} },
+  Intl,
+  Date,
+  setInterval:()=>1,
+  clearInterval:()=>{},
+  document:{
+    querySelectorAll:()=>[],
+    getElementById:id=>domElements.get(id)||null
+  }
+};
+const uiHelpers=vm.runInNewContext(
+  appSource.slice(0,sliceEnd)+'\n'+appSource.slice(cooldownStart,cooldownEnd)+
+  '\n({state,formatCooldownCountdown,cooldownStatusLabel,cooldownCountdownSuffix,cooldownReportMessage,isAccountCooldownPaused,jobStatusLabel,secondaryCooldownText,updateCooldownDisplay})',
+  uiSandbox
+);
+const baseNow=Date.parse('2026-12-13T00:00:00.000Z');
+const targetUntil='2026-12-13T00:15:00.000Z';
+assert.equal(uiHelpers.formatCooldownCountdown(targetUntil,baseNow),'15:00');
+assert.equal(uiHelpers.formatCooldownCountdown(targetUntil,baseNow+12000),'14:48');
+assert.equal(uiHelpers.formatCooldownCountdown(targetUntil,baseNow+901000),'00:00');
+assert.equal(uiHelpers.formatCooldownCountdown('not-a-date',baseNow),null);
+const seenActive=new Set(),seenPaused=new Set(),seenReport=new Set(),seenPausedReport=new Set();
+for(const lang of ['zh-Hant','en','ja']){
+  uiHelpers.state.lang=lang;
+  const activeLabel=uiHelpers.cooldownStatusLabel(false);
+  const pausedLabel=uiHelpers.cooldownStatusLabel(true);
+  const activeSuffix=uiHelpers.cooldownCountdownSuffix(targetUntil,false,baseNow+30000);
+  const pausedSuffix=uiHelpers.cooldownCountdownSuffix(targetUntil,true,baseNow+30000);
+  const reportMsg=uiHelpers.cooldownReportMessage(targetUntil,'',false,baseNow+30000);
+  const pausedReportMsg=uiHelpers.cooldownReportMessage(targetUntil,'',true,baseNow+30000);
+  assert.ok(activeLabel && pausedLabel && activeLabel!==pausedLabel);
+  assert.match(activeSuffix,/14:30/);
+  assert.match(pausedSuffix,/14:30/);
+  assert.match(reportMsg,/14:30/);
+  assert.match(pausedReportMsg,/14:30/);
+  assert.notEqual(reportMsg,pausedReportMsg);
+  assert.doesNotMatch(pausedReportMsg,/自動重試|auto-retrying|自動再試行/);
+  seenActive.add(activeLabel);
+  seenPaused.add(pausedLabel);
+  seenReport.add(reportMsg);
+  seenPausedReport.add(pausedReportMsg);
+}
+assert.equal(seenActive.size,3,'Cooldown active label must differ across zh-Hant, en, ja');
+assert.equal(seenPaused.size,3,'Cooldown paused label must differ across zh-Hant, en, ja');
+assert.equal(seenReport.size,3,'Cooldown report copy must differ across zh-Hant, en, ja');
+assert.equal(seenPausedReport.size,3,'Paused cooldown report copy must differ across zh-Hant, en, ja');
+
+uiHelpers.state.lang='en';
+uiHelpers.state.accounts=[{key:'X:demo',platform:'X',handle:'demo'}];
+uiHelpers.state.job={
+  phase:'saving',paused:false,stopping:false,
+  cooldown:{accountKey:'X:demo',handle:'demo',platform:'X',until:targetUntil},
+  cooldownUntil:targetUntil
+};
+domElements.get('job-status').textContent=uiHelpers.jobStatusLabel(uiHelpers.state.job);
+uiHelpers.updateCooldownDisplay(baseNow+60000);
+assert.equal(domElements.get('job-status').textContent,'Saving posts and media');
+assert.equal(domElements.get('job-countdown').hidden,true);
+assert.equal(domElements.get('job-cooldown').hidden,false);
+assert.match(domElements.get('job-cooldown').textContent,/@demo/);
+assert.match(domElements.get('job-cooldown').textContent,/14:00/);
+assert.match(domElements.get('report-x-cooldown').textContent,/14:00/);
+assert.match(domElements.get('report-x-cooldown').textContent,/auto-retrying/);
+uiHelpers.state.job.paused=true;
+domElements.get('job-status').textContent=uiHelpers.jobStatusLabel(uiHelpers.state.job);
+uiHelpers.updateCooldownDisplay(baseNow+65000);
+assert.equal(domElements.get('job-status').textContent,'Waiting for current file to finish');
+assert.match(domElements.get('job-cooldown').textContent,/Paused/);
+assert.match(domElements.get('job-cooldown').textContent,/13:55/);
+assert.match(domElements.get('report-x-cooldown').textContent,/Paused/);
+assert.match(domElements.get('report-x-cooldown').textContent,/13:55/);
+assert.doesNotMatch(domElements.get('report-x-cooldown').textContent,/auto-retrying/);
+
 console.log(`SNS i18n checks passed (${requiredKeys.size} required keys verified for zh-Hant, en, ja).`);

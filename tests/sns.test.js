@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { decode, normalize, target, toolIssue, tiktokPlaylist, command } = require('../src/main/sns/sources');
+const { decode, normalize, target, routes, parseVersion, versionAtLeast, ensureXGalleryDlVersion, resetGalleryDlVersionCache, toolIssue, buildEnumerateArgs, enumerate, tiktokPlaylist, command } = require('../src/main/sns/sources');
 const { archive, scan, inside, verified, trashPostFolders } = require('../src/main/sns/archive');
 const { postLink, instagramEmbedPost } = require('../src/main/sns/postLink');
 
@@ -160,8 +160,147 @@ test('IG story and highlight use the same stable story and media IDs', () => {
 
 test('classifies gallery-dl structured errors without exposing upstream text', () => {
   assert.equal(toolIssue({error:'AuthRequired',message:'authenticated cookies needed'}),'access');
+  assert.equal(toolIssue({error:'AbortExtraction',message:"'Could not authenticate you'"}),'access');
+  assert.equal(toolIssue({error:'AuthorizationError',message:'authorization failed'}),'access');
+  assert.equal(toolIssue({stderr:"[twitter][error] AbortExtraction: 'Could not authenticate you'"}),'access');
+  assert.equal(toolIssue({stderr:'login required\nHTTP Error 429 Too Many Requests'}),'rate-limit');
+  assert.equal(toolIssue({stderr:'HTTP/2 429'}),'rate-limit');
+  assert.equal(toolIssue({stderr:'429 Client Error: Too Many Requests'}),'rate-limit');
+  assert.equal(toolIssue({error:'RateLimitError',message:''}),'rate-limit');
+  assert.equal(toolIssue({code:1,stderr:'',stdout:'[[-1,{"error":"HttpError","message":"429 Too Many Requests"}]]'}),'rate-limit');
+  assert.equal(toolIssue({stderr:'item 1429519 failed'}),'extractor');
+  assert.equal(toolIssue({code:'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',killed:true}),'extractor');
+  assert.equal(toolIssue({code:'outdated-tool'}),'outdated-tool');
+  assert.equal(toolIssue({name:'TimeoutError',stderr:''}),'network');
+  assert.equal(toolIssue({name:'TimeoutError',stderr:'HTTP Error 429 Too Many Requests'}),'rate-limit');
   assert.equal(toolIssue({error:'HttpError',message:"'403 Forbidden' for profile"}),'forbidden');
   assert.equal(toolIssue({error:'NotFoundError',message:'Requested user could not be found'}),'profile-unverified');
+});
+
+test('gallery-dl version check enforces >= 1.32.22 for X routes', async () => {
+  assert.deepEqual(parseVersion('1.32.22\n'),[1,32,22]);
+  assert.deepEqual(parseVersion('v1.32.22-dev'),[1,32,22]);
+  assert.equal(parseVersion('[]'),null);
+  assert.equal(versionAtLeast('1.32.22','1.32.22'),true);
+  assert.equal(versionAtLeast('1.33.0','1.32.22'),true);
+  assert.equal(versionAtLeast('1.32.21','1.32.22'),false);
+  assert.equal(versionAtLeast('', '1.32.22'),false);
+
+  const ok = await ensureXGalleryDlVersion(undefined, async (name, args) => {
+    assert.equal(name,'gallery-dl');
+    assert.deepEqual(args,['--version']);
+    return { stdout: '1.32.22\n', stderr: '' };
+  });
+  assert.equal(ok,'1.32.22');
+
+  await assert.rejects(
+    () => ensureXGalleryDlVersion(undefined, async () => ({ stdout: '1.32.21\n', stderr: '' })),
+    err => err.code === 'outdated-tool' && err.version === '1.32.21'
+  );
+  await assert.rejects(
+    () => ensureXGalleryDlVersion(undefined, async () => {
+      throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+    }),
+    err => toolIssue(err) === 'missing-tool'
+  );
+});
+
+test('gallery-dl version cache caches valid builds and invalidates on in-place executable replacement', async t => {
+  if (process.platform === 'win32') return;
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sns-gdl-cache-'));
+  const binPath = path.join(dir, 'gallery-dl');
+  const countPath = path.join(dir, 'calls.txt');
+  const prevPath = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = prevPath;
+    resetGalleryDlVersionCache();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const writeTool = async (versionText, pad = '') => {
+    await fs.writeFile(binPath, `#!/bin/sh\necho x >> "${countPath}"\necho "${versionText}"${pad}\n`, { mode: 0o755 });
+  };
+  const calls = async () => (await fs.readFile(countPath, 'utf8')).trim().split(/\r?\n/).filter(Boolean).length;
+
+  process.env.PATH = `${dir}${path.delimiter}${prevPath || ''}`;
+  resetGalleryDlVersionCache();
+  await writeTool('1.32.21');
+  await assert.rejects(() => ensureXGalleryDlVersion(), err => err.code === 'outdated-tool');
+  assert.equal(await calls(), 1);
+
+  // Upgrading in place must immediately re-check and pass, then cache the passing executable.
+  await writeTool('1.32.22', ' # upgraded');
+  assert.equal(await ensureXGalleryDlVersion(), '1.32.22');
+  assert.equal(await calls(), 2);
+  assert.equal(await ensureXGalleryDlVersion(), '1.32.22');
+  assert.equal(await calls(), 2, 'Cached valid executable should not respawn --version');
+
+  // Downgrading in place at the same PATH must invalidate the cache.
+  await writeTool('1.32.21', ' # downgraded-in-place');
+  await assert.rejects(() => ensureXGalleryDlVersion(), err => err.code === 'outdated-tool');
+  assert.equal(await calls(), 3);
+
+  // Non-executable shadow file earlier in PATH must be ignored (L3-01).
+  const shadowDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sns-gdl-shadow-'));
+  t.after(() => fs.rm(shadowDir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(shadowDir, 'gallery-dl'), 'not executable\n', { mode: 0o644 });
+  await writeTool('1.32.22', ' # executable-behind-shadow');
+  process.env.PATH = `${shadowDir}${path.delimiter}${dir}${path.delimiter}${prevPath || ''}`;
+  resetGalleryDlVersionCache();
+  assert.equal(await ensureXGalleryDlVersion(), '1.32.22');
+});
+
+test('enumerate preserves normalized posts and structured errors on non-zero exit', async t => {
+  if (process.platform === 'win32') return;
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sns-gdl-nonzero-'));
+  const binPath = path.join(dir, 'gallery-dl');
+  const prevPath = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = prevPath;
+    resetGalleryDlVersionCache();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  await fs.writeFile(binPath, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.32.22"; exit 0; fi
+printf '%s' '[[2,{"tweet_id":"501","author":{"name":"Example","id":"77"},"user":{"name":"Example","id":"77"},"content":"Saved before 429","date":"2026-11-01 00:00:00"}],[-1,{"error":"AbortExtraction","message":"Rate limit exceeded"}]]'
+exit 1
+`, { mode: 0o755 });
+  process.env.PATH = `${dir}${path.delimiter}${prevPath || ''}`;
+  resetGalleryDlVersionCache();
+  const result = await enumerate({ platform: 'X', handle: 'Example' }, 'posts', 'https://x.com/Example/tweets', null, undefined, false);
+  assert.equal(result.posts.length, 1);
+  assert.equal(result.posts[0].id, '501');
+  assert.deepEqual(result.errors, ['rate-limit']);
+});
+
+test('X routes target /tweets for gallery-dl 1.32.22 and probe args abort on rate limits', () => {
+  const hasPair = (args, flag, value) => args.some((item, idx) => item === flag && args[idx + 1] === value);
+  assert.deepEqual(routes({platform:'X',handle:'Example'}),[['posts','https://x.com/Example/tweets']]);
+  assert.deepEqual(routes({platform:'TikTok',handle:'example'}),[['posts','https://www.tiktok.com/@example/posts']]);
+
+  const xProbeArgs = buildEnumerateArgs({platform:'X',handle:'Example',until:'2026-01-01'},'https://x.com/Example/tweets','/tmp/cookies.txt',true);
+  for (const [flag, value] of [
+    ['-o','extractor.twitter.ratelimit=abort'],
+    ['--cookies','/tmp/cookies.txt'],
+    ['--post-range','1-3'],
+    ['-o','extractor.twitter.retries-api=0'],
+    ['-o','extractor.twitter.showreplies=false'],
+    ['-o','extractor.twitter.showmore=false'],
+    ['-o','extractor.twitter.limit=10']
+  ]) {
+    assert.ok(hasPair(xProbeArgs, flag, value),`Missing X probe pair: ${flag} ${value}`);
+  }
+
+  const xRangeTimelineArgs = buildEnumerateArgs({platform:'X',handle:'Example',until:'2026-01-01'},'https://x.com/Example/tweets',null,false);
+  assert.equal(hasPair(xRangeTimelineArgs,'-o','extractor.twitter.ratelimit=abort'),false);
+  assert.equal(hasPair(xRangeTimelineArgs,'-o','extractor.twitter.retries-api=0'),false);
+
+  const xFullTimelineArgs = buildEnumerateArgs({platform:'X',handle:'Example'},'https://x.com/Example/tweets',null,false);
+  assert.equal(hasPair(xFullTimelineArgs,'-o','extractor.twitter.ratelimit=abort'),true);
+  assert.equal(hasPair(xFullTimelineArgs,'-o','extractor.twitter.retries-api=0'),false);
+
+  const igProbeArgs = buildEnumerateArgs({platform:'IG',handle:'example'},'https://www.instagram.com/example/posts/',null,true);
+  assert.equal(hasPair(igProbeArgs,'-o','extractor.twitter.ratelimit=abort'),false);
+  assert.equal(hasPair(igProbeArgs,'-o','extractor.twitter.retries-api=0'),false);
 });
 
 test('TikTok playlist accepts owned videos with stable IDs and records incomplete coverage', () => {
@@ -217,11 +356,19 @@ test('archive records mtimeMs for fast skips while retry mode verifies full SHA-
   assert.equal(await verified(repaired.record.folder, repaired.record.media[0]), true);
 });
 
-test('command() terminates spawned process tree cleanly when aborted', async () => {
+test('command() terminates spawned process tree cleanly on abort and timeout with explicit killReason', async () => {
   const controller = new AbortController();
-  const promise = command(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], controller.signal, 30000);
+  const abortPromise = command(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], controller.signal, 30000);
   setTimeout(() => controller.abort(), 50);
-  await assert.rejects(promise, err => err.name === 'AbortError' || err.code === 'ABORT_ERR');
+  await assert.rejects(abortPromise, err => err.name === 'AbortError' && err.killReason === 'abort' && err.killed === true);
+
+  const timeoutPromise = command(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], undefined, 80);
+  await assert.rejects(timeoutPromise, err => err.name === 'TimeoutError' && err.code === 'ETIMEDOUT' && err.killReason === 'timeout' && err.killed === true);
+
+  await assert.rejects(
+    command('definitely-nonexistent-sns-tool-xyz', []),
+    err => err.code === 'ENOENT' && err.toolError === true && toolIssue(err) === 'missing-tool'
+  );
 });
 
 test('trashPostFolders trashes verified post folders and prunes only empty month/year parents', async t => {

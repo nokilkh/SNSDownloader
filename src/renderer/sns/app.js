@@ -136,7 +136,7 @@ const translations={
 };
 let state={accounts:[],lang:'zh-Hant'};
 let tab='accounts',platformFilter='',reportKey=null,editing=null,formPlatform='X',removeKey=null;
-let records=[],selected=null,version=-1,loadSequence=0,refreshTimer=null,libraryDirty=true;
+let records=[],selected=null,version=-1,loadSequence=0,refreshTimer=null,cooldownTimer=null,libraryDirty=true;
 let libraryStatus='idle',matchingPosts=[],visiblePosts=0,postTrigger=null;
 let selectingPosts=false,selectedPostIds=new Set(),lastSelectedPostId=null;
 let pendingDelete=null,deletingPosts=false;
@@ -168,6 +168,7 @@ const labels={
   'photos-unverified':'未能核對完整相片清單。已成功備份的相片與影片將會保留。',
   'tiktok-empty-body':'TikTok 帳戶清單回應無內容，相片清單未能核對。',
   'missing-tool':'找不到下載工具。請安裝 gallery-dl、yt-dlp、ffmpeg 與 ffprobe。',
+  'outdated-tool':'gallery-dl 版本過舊，請更新至 1.32.22 或以上版本後再試。',
   identity:'來源帳戶身份有變更，請確認帳號。','unknown-date':'部分內容日期不明，未能套用日期範圍。',
   unavailable:'未能重新取得部分項目。',unverified:'平台返回的內容未能核對。',
   'unverified-empty':'清單未能確認。暫時未取得貼文。',
@@ -202,6 +203,7 @@ const loginCopy={
   timeout:'下載工具檢查逾時。請稍後按「重新檢查」。',
   unverified:'下載工具未能核對貼文。請稍後按「重新檢查」。',
   network:labels.network,'rate-limit':labels['rate-limit'],'missing-tool':labels['missing-tool'],
+  'outdated-tool':labels['outdated-tool'],
   extractor:labels.extractor,forbidden:'已保留登入資料。平台拒絕下載工具讀取清單（HTTP 403）。',
   'profile-unverified':'已保留登入資料。下載工具仍無法讀取此帳戶的清單。',
   'ig-web-unverified':'已保留登入資料。Instagram Web 未能提供可核對的貼文清單。',
@@ -234,6 +236,7 @@ Object.assign(translations.en,{
   [labels.network]:'Unable to connect to the platform. Check your network and try again.',
   [labels['rate-limit']]:'The platform temporarily limited requests. Try again later.',
   [labels['missing-tool']]:'Download tools not found. Please install gallery-dl, yt-dlp, ffmpeg, and ffprobe.',
+  [labels['outdated-tool']]:'gallery-dl is outdated. Please update to version 1.32.22 or newer and try again.',
   [labels.forbidden]:'The platform denied access (HTTP 403).',
   [labels['profile-unverified']]:'The platform could not provide the listing for this account. Check the handle and login status.',
   [labels['ig-web-unverified']]:'Instagram Web could not provide a verifiable post listing.',
@@ -276,6 +279,7 @@ Object.assign(translations.ja,{
   [labels.network]:'サービスに接続できません。ネットワークを確認してください。',
   [labels['rate-limit']]:'サービスが一時的にリクエストを制限しています。時間をおいて再試行してください。',
   [labels['missing-tool']]:'gallery-dl、yt-dlp、ffmpeg、ffprobe をインストールしてください。',
+  [labels['outdated-tool']]:'gallery-dl のバージョンが古いため、1.32.22 以降に更新してから再度お試しください。',
   [labels.forbidden]:'サービスからアクセスを拒否されました（HTTP 403）。',
   [labels['profile-unverified']]:'投稿一覧を取得できません。アカウント名とログイン状態をご確認ください。',
   [labels['ig-web-unverified']]:'Instagram Web の投稿一覧を確認できませんでした。',
@@ -426,18 +430,27 @@ function renderAccountReport(account){
   panel.replaceChildren(element('h3',tr('查看結果')),m,
     ...reasons.map(reason=>element('p',tr(labels[reason]||reason),'warning')));
   if(report.xHistory){
-    const {state:phase,from,through}=report.xHistory;
-    const messages=pick({
-      'zh-Hant':{cooldown:'X 暫時限流，15 分鐘後自動再試',searched:'已查完日期範圍',
-        searching:'搜尋中',pending:'未查完，下次更新將會繼續',login:'未執行歷史搜尋，請先登入 X'},
-      en:{cooldown:'Rate limited; resuming in 15 minutes',searched:'Finished searching date range',
-        searching:'Searching',pending:'Incomplete; will resume on the next update',login:'Not searched; sign in to X first'},
-      ja:{cooldown:'リクエスト制限。15分後に再開します',searched:'対象期間の検索が終了しました',
-        searching:'検索中',pending:'未完了。次回の更新で再開します',login:'ログインが必要なため未検索です'}
-    });
+    const {state:phase,from,through,until}=report.xHistory;
     const span=from && through?' ('+from+' – '+through+' HKT)':'';
-    const prefix=pick({'zh-Hant':'X 歷史搜尋 · ',en:'X History Search · ',ja:'X 履歴検索 · '});
-    panel.append(element('p',prefix+(messages[phase]||phase)+span,'hint'));
+    if(phase==='cooldown'){
+      const p=element('p',cooldownReportMessage(until,span,isAccountCooldownPaused(account.key)),'hint');
+      p.id='report-x-cooldown';
+      p.dataset.accountKey=account.key;
+      if(until)p.dataset.until=until;
+      if(span)p.dataset.span=span;
+      panel.append(p);
+    }else{
+      const messages=pick({
+        'zh-Hant':{searched:'已查完日期範圍',
+          searching:'搜尋中',pending:'未查完，下次更新將會繼續',login:'未執行歷史搜尋，請先登入 X'},
+        en:{searched:'Finished searching date range',
+          searching:'Searching',pending:'Incomplete; will resume on the next update',login:'Not searched; sign in to X first'},
+        ja:{searched:'対象期間の検索が終了しました',
+          searching:'検索中',pending:'未完了。次回の更新で再開します',login:'ログインが必要なため未検索です'}
+      });
+      const prefix=pick({'zh-Hant':'X 歷史搜尋 · ',en:'X History Search · ',ja:'X 履歴検索 · '});
+      panel.append(element('p',prefix+(messages[phase]||phase)+span,'hint'));
+    }
   }
   if(report.igScan){
     const {pages,posts,stop}=report.igScan;
@@ -487,6 +500,98 @@ function renderAccountReport(account){
   if(list)panel.append(list);
   return panel;
 }
+function clearCooldownTimer(){
+  if(cooldownTimer){clearInterval(cooldownTimer);cooldownTimer=null;}
+}
+function formatCooldownCountdown(until,now=Date.now()){
+  const targetTime=Date.parse(until);
+  if(!Number.isFinite(targetTime))return null;
+  const totalSeconds=Math.max(0,Math.ceil((targetTime-now)/1000));
+  return String(Math.floor(totalSeconds/60)).padStart(2,'0')+':'+String(totalSeconds%60).padStart(2,'0');
+}
+function cooldownStatusLabel(paused=false){
+  return paused
+    ? pick({
+      'zh-Hant':'已暫停（X 冷卻等待中）',
+      en:'Paused (X cooling down)',
+      ja:'一時停止中（X リクエスト制限の待機中）'
+    })
+    : pick({
+      'zh-Hant':'X 暫時限流，冷卻等待中',
+      en:'X temporarily rate-limited; cooling down',
+      ja:'X が一時的にリクエスト制限中です。待機中'
+    });
+}
+function cooldownCountdownSuffix(until,paused=false,now=Date.now()){
+  const countdown=formatCooldownCountdown(until,now);
+  if(!countdown)return '';
+  return paused
+    ? pick({
+      'zh-Hant':`（剩餘 ${countdown}）`,
+      en:` (${countdown} remaining)`,
+      ja:`（残り ${countdown}）`
+    })
+    : pick({
+      'zh-Hant':`（剩餘 ${countdown} 後自動重試）`,
+      en:` (auto-retrying in ${countdown})`,
+      ja:`（残り ${countdown} で自動再試行）`
+    });
+}
+function isAccountCooldownPaused(accountKey){
+  if(!state.job?.paused)return false;
+  if(accountKey && state.job.cooldown?.accountKey)return state.job.cooldown.accountKey===accountKey;
+  return state.job.phase==='cooldown';
+}
+function cooldownReportMessage(until,span='',paused=false,now=Date.now()){
+  const prefix=pick({'zh-Hant':'X 歷史搜尋 · ',en:'X History Search · ',ja:'X 履歴検索 · '});
+  return prefix+cooldownStatusLabel(paused)+cooldownCountdownSuffix(until,paused,now)+span;
+}
+function jobCooldownUntil(j){
+  return j?.cooldown?.until || j?.cooldownUntil || null;
+}
+function jobStatusLabel(j){
+  if(j.stopping)return tr('正在停止');
+  if(j.phase==='paused')return tr('已暫停');
+  if(j.paused && j.phase==='cooldown')return cooldownStatusLabel(true);
+  if(j.paused)return tr('等待目前檔案完成');
+  if(j.phase==='cooldown')return cooldownStatusLabel(false);
+  return tr({reading:j.single?'正在讀取貼文':'正在核對帳戶清單',saving:'正在保存貼文與媒體'}[j.phase]||'正在檢查儲存位置');
+}
+function secondaryCooldownText(j,now=Date.now()){
+  if(!j || j.stopping || j.phase==='cooldown' || !j.cooldown?.until)return '';
+  const handle=j.cooldown.handle || state.accounts.find(a=>a.key===j.cooldown.accountKey)?.handle;
+  const prefix=handle ? `@${handle} · ` : '';
+  return prefix+cooldownStatusLabel(Boolean(j.paused))+cooldownCountdownSuffix(j.cooldown.until,Boolean(j.paused),now);
+}
+function updateCooldownDisplay(now=Date.now()){
+  const j=state.job;
+  const countdownEl=$('job-countdown');
+  const secondaryEl=$('job-cooldown');
+  if(j && !j.stopping && j.phase==='cooldown'){
+    const suffix=cooldownCountdownSuffix(jobCooldownUntil(j),Boolean(j.paused),now);
+    if(countdownEl){
+      countdownEl.textContent=suffix;
+      countdownEl.hidden=!suffix;
+    }
+  }else if(countdownEl){
+    countdownEl.textContent='';
+    countdownEl.hidden=true;
+  }
+  if(secondaryEl){
+    const text=secondaryCooldownText(j,now);
+    secondaryEl.textContent=text;
+    secondaryEl.hidden=!text;
+  }
+  const reportCooldown=$('report-x-cooldown');
+  if(reportCooldown && reportCooldown.dataset.until){
+    reportCooldown.textContent=cooldownReportMessage(
+      reportCooldown.dataset.until,
+      reportCooldown.dataset.span||'',
+      isAccountCooldownPaused(reportCooldown.dataset.accountKey),
+      now
+    );
+  }
+}
 function renderTargets(){
   const hasJob=Boolean(state.job);
   renderBackupForm();
@@ -498,14 +603,35 @@ function renderTargets(){
   $('job').hidden=!hasJob;
   if(hasJob){
     const j=state.job;
-    $('job-status').textContent=tr(j.stopping?'正在停止':j.phase==='paused'?'已暫停':j.paused?'等待目前檔案完成':
-      ({reading:j.single?'正在讀取貼文':'正在核對帳戶清單',saving:'正在保存貼文與媒體'}[j.phase]||'正在檢查儲存位置'));
+    const activeCooldownUntil=jobCooldownUntil(j);
+    const hasActiveCooldown=!j.stopping&&Number.isFinite(Date.parse(activeCooldownUntil));
+    const nextStatus=jobStatusLabel(j);
+    if($('job-status').textContent!==nextStatus)$('job-status').textContent=nextStatus;
+    updateCooldownDisplay();
+    if(hasActiveCooldown){
+      if(!cooldownTimer){
+        cooldownTimer=setInterval(()=>{
+          const current=state.job;
+          if(!current||current.stopping||!Number.isFinite(Date.parse(jobCooldownUntil(current)))){
+            clearCooldownTimer();
+            updateCooldownDisplay();
+            return;
+          }
+          updateCooldownDisplay();
+        },1000);
+      }
+    }else{
+      clearCooldownTimer();
+    }
     const activeHandles=(j.activeKeys?.length?j.activeKeys:(j.active?[j.active]:[]))
       .map(key=>state.accounts.find(a=>a.key===key)?.handle).filter(Boolean);
     $('job-account').textContent=activeHandles.join(' · ');
     $('pause').textContent=tr(j.paused?'繼續更新':'暫停');
     $('pause').disabled=j.stopping;
     $('stop').disabled=j.stopping;
+  }else{
+    clearCooldownTimer();
+    updateCooldownDisplay();
   }
   const list=state.accounts.filter(a=>!platformFilter||platformFilter===a.platform);
   const signature=JSON.stringify({lang:state.lang,hasJob,platformFilter,reportKey,login:state.login,accounts:list});

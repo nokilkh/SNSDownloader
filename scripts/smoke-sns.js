@@ -14,6 +14,10 @@ const row=text=>JSON.stringify([[2,{tweet_id:'1828419307900149793',author:{name:
   user:{name:'Boss',id:'99'},content:text,date:'2024-08-27 13:08:00'}]]);
 fs.writeFileSync(sample,row('初次備份'));
 fs.writeFileSync(path.join(bin,'gallery-dl'),`#!/bin/sh
+if [ "$1" = "--version" ]; then
+  if [ -f "$SNS_SMOKE_FIXTURE.version" ]; then cat "$SNS_SMOKE_FIXTURE.version"; else echo '1.32.22'; fi
+  exit 0
+fi
 for url do :; done
 case "$url" in
   *'/search?'*)
@@ -33,7 +37,24 @@ case "$url" in
     fi
     if [ -f "$SNS_SMOKE_FIXTURE.search" ]; then cat "$SNS_SMOKE_FIXTURE.search"; else echo '[]'; fi
     exit 0 ;;
-  */with_replies)
+  */tweets)
+    if [ -f "$SNS_SMOKE_FIXTURE.timeline-count" ]; then
+      count=$(cat "$SNS_SMOKE_FIXTURE.timeline-count")
+      count=$((count + 1))
+      printf '%s' "$count" > "$SNS_SMOKE_FIXTURE.timeline-count"
+    fi
+    if [ -f "$SNS_SMOKE_FIXTURE.timeline-first" ]; then
+      mv -f "$SNS_SMOKE_FIXTURE.timeline-first" "$SNS_SMOKE_FIXTURE.timeline-first-used"
+      touch "$SNS_SMOKE_FIXTURE.timeline-called"
+      cat "$SNS_SMOKE_FIXTURE.timeline-first-used"
+      exit 0
+    fi
+    if [ -f "$SNS_SMOKE_FIXTURE.timeline-limited-once" ]; then
+      rm -f "$SNS_SMOKE_FIXTURE.timeline-limited-once"
+      touch "$SNS_SMOKE_FIXTURE.timeline-called"
+      printf '%s' '[[-1,{"error":"AbortExtraction","message":"Rate limit exceeded"}]]'
+      exit 0
+    fi
     if [ -f "$SNS_SMOKE_FIXTURE.timeline-limited" ]; then
       touch "$SNS_SMOKE_FIXTURE.timeline-called"
       printf '%s' '[[-1,{"error":"AbortExtraction","message":"Rate limit exceeded"}]]'
@@ -42,8 +63,8 @@ case "$url" in
 esac
 if [ -f "$SNS_SMOKE_FIXTURE.blocked" ]; then
   case "$url" in
-    */with_replies) printf '%s' '[[-1,{"error":"AuthRequired","message":"authenticated cookies needed"}]]'; exit 0 ;;
-    */tweets) [ "$(cat "$SNS_SMOKE_FIXTURE.blocked")" = "all" ] && { printf '%s' '[[-1,{"error":"HttpError","message":"403 Forbidden"}]]'; exit 0; } ;;
+    */tweets) printf '%s' '[[-1,{"error":"AuthRequired","message":"authenticated cookies needed"}]]'; exit 0 ;;
+    */posts) [ "$(cat "$SNS_SMOKE_FIXTURE.blocked")" = "all" ] && { printf '%s' '[[-1,{"error":"HttpError","message":"403 Forbidden"}]]'; exit 0; } ;;
   esac
 fi
 while [ "$#" -gt 0 ]; do
@@ -565,9 +586,12 @@ app.whenReady().then(async()=>{
       '.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture-session\n'+
       '.instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tfixture-csrf\n';
     fs.writeFileSync(cookieFile,igJar);
+    const xJar='# Netscape HTTP Cookie File\n'+
+      '.x.com\tTRUE\t/\tTRUE\t0\tauth_token\tfixture-paste\n'+
+      '.x.com\tTRUE\t/\tTRUE\t0\tct0\tfixture-csrf\n';
     const igBlob=Buffer.from('opaque-ig-fixture');
     safeStorage.encryptString=()=>igBlob;
-    safeStorage.decryptString=()=>igJar;
+    safeStorage.decryptString=blob=>blob.equals(igBlob)?igJar:xJar;
     const liveFetch=global.fetch;
     let igScans=0;
     global.fetch=async (url,options)=>{
@@ -648,7 +672,11 @@ app.whenReady().then(async()=>{
     await until('sns.invoke("state").then(s=>!s.job && s.accounts.find(a=>a.key==="X:range_example")?.result?.phase==="complete")');
     const rangedPosts=(await scan(path.join(fixture,'SNSDownloader'))).filter(post=>post.account==='range_example');
     assert.deepEqual(rangedPosts.map(post=>post.id).sort(),['703','704']);
-    assert.equal((await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example').result.counts.added,2);
+    const rangeResult=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example').result;
+    assert.equal(rangeResult.counts.added,2);
+    assert.equal(rangeResult.counts.skipped,0,'Signed date-range search must not re-save posts a second time');
+    assert.equal(rangeResult.counts.failed,0);
+    assert.equal(rangeResult.counts.limited,0);
     await archive({platform:'X',account:'range_example',accountId:'77',id:'701',kind:'post',
       date:'2026-11-22T16:00:00Z',text:'Previously archived outside the date range',expected:1,media:[]},
       {root:path.join(fixture,'SNSDownloader'),signal:new AbortController().signal});
@@ -684,12 +712,32 @@ app.whenReady().then(async()=>{
       [-1,{error:'AbortExtraction',message:'Rate limit exceeded'}]
     ]));
     await exec('sns.invoke("start","X:range_example",false)');
-    const stopDuringCooldown=async()=>{
-      await until('sns.invoke("state").then(s=>s.accounts.find(a=>a.key==="X:range_example").result.xHistory?.state==="cooldown")');
+    const stopDuringCooldown=async(checkPauseAndLang=false)=>{
+      await until('sns.invoke("state").then(s=>s.accounts.find(a=>a.key==="X:range_example").result.xHistory?.state==="cooldown" && s.job?.phase==="cooldown" && Boolean(s.job?.cooldownUntil))');
+      await until('!document.querySelector("#job").hidden && !document.querySelector("#job-countdown").hidden && /\\d{2}:\\d{2}/.test(document.querySelector("#job-countdown").textContent)');
+      const cooldownSnapshot=await exec('sns.invoke("state")');
+      assert.equal(cooldownSnapshot.job.phase,'cooldown');
+      assert.equal(cooldownSnapshot.job.cooldown?.accountKey,'X:range_example');
+      assert.ok(Number.isFinite(Date.parse(cooldownSnapshot.job.cooldownUntil)));
+      assert.equal(await exec('/\\d{2}:\\d{2}/.test(document.querySelector("#job-status").textContent)'),false,'Countdown digits must stay outside aria-live #job-status');
+      assert.match(await exec('document.querySelector("#job-status").textContent'),/限流|リクエスト制限|rate-limited/);
+      if(checkPauseAndLang){
+        await exec(`(() => { const lang=document.querySelector('#language'); lang.value='zh-Hant'; lang.dispatchEvent(new Event('change')); })()`);
+        await until('document.documentElement.lang==="zh-Hant" && document.querySelector("#job-status").textContent.includes("限流") && /\\d{2}:\\d{2}/.test(document.querySelector("#job-countdown").textContent)');
+        // Verify pausing during cooldown shows paused cooldown copy (not "等待目前檔案完成") and preserves countdown.
+        await exec('sns.invoke("control","pause")');
+        await until('document.querySelector("#job-status").textContent.includes("已暫停") && document.querySelector("#job-status").textContent.includes("冷卻") && !document.querySelector("#job-countdown").hidden');
+        assert.equal(await exec('document.querySelector("#job-status").textContent.includes("等待目前檔案完成")'),false);
+        await exec('sns.invoke("control","resume")');
+        await until('document.querySelector("#job-status").textContent.includes("限流")');
+      }
       await exec('sns.invoke("control","stop")');
       await until('sns.invoke("state").then(s=>!s.job)');
     };
-    await stopDuringCooldown();
+    await stopDuringCooldown(true);
+    const stoppedAfterRange=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example').result;
+    assert.equal(stoppedAfterRange.xHistory.state,'pending');
+    assert.equal(stoppedAfterRange.xHistory.until,undefined,'Stopping during cooldown must clear stale until timestamp');
     assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(post=>post.id==='804'));
     assert.equal(fs.existsSync(sample+'.timeline-called'),false,'Rate-limited search must stop discovery');
     // The archive already contains 2018 records. Automatic history must still search newer gaps.
@@ -731,7 +779,115 @@ app.whenReady().then(async()=>{
     assert.equal(sinceOnlyState.phase,'complete');
     assert.equal(sinceOnlyState.xHistory.state,'searched');
     assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(p=>p.id==='902'));
-    console.log('SNS desktop: all-range and since-only X search found older posts and resumed interrupted history.');
+    // Verify timeline rate-limit waits out cooldown and actually retries /tweets (H2).
+    process.env.SNS_X_COOLDOWN_MS='150';
+    try{
+      await exec(`sns.invoke('save-account','X','timeline_retry',${JSON.stringify(recentSince)},null,null)`);
+      fs.writeFileSync(sample+'.search','[]');
+      fs.writeFileSync(sample+'.timeline-count','0');
+      fs.writeFileSync(sample+'.timeline-limited','1');
+      await exec('sns.invoke("start","X:timeline_retry",false)');
+      await until('sns.invoke("state").then(s=>!s.job)');
+      const stillLimited=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:timeline_retry').result;
+      assert.equal(Number(fs.readFileSync(sample+'.timeline-count','utf8')),2,'Timeline rate-limit must retry /tweets after cooldown');
+      assert.notEqual(stillLimited.phase,'complete','Repeated timeline rate-limit must never report complete');
+      assert.ok(stillLimited.reasons.includes('rate-limit'));
+
+      fs.rmSync(sample+'.timeline-limited',{force:true});
+      fs.writeFileSync(sample+'.timeline-count','0');
+      fs.writeFileSync(sample+'.timeline-limited-once','1');
+      fs.writeFileSync(sample,JSON.stringify([
+        [2,{tweet_id:'903',author:{name:'timeline_retry',id:'91'},
+          content:'Recovered after timeline cooldown',date:new Date(Date.now()-86400000).toISOString().slice(0,19).replace('T',' ')}],
+        [2,{tweet_id:'904',author:{name:'timeline_retry',id:'91'},
+          content:'Before since boundary',date:new Date(Date.now()-40*86400000).toISOString().slice(0,19).replace('T',' ')}]
+      ]));
+      await exec('sns.invoke("start","X:timeline_retry",false)');
+      await until('sns.invoke("state").then(s=>!s.job)');
+      const recovered=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:timeline_retry').result;
+      assert.equal(Number(fs.readFileSync(sample+'.timeline-count','utf8')),2,JSON.stringify(recovered));
+      assert.equal(recovered.phase,'complete',JSON.stringify(recovered));
+      assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(p=>p.id==='903'));
+
+      // H-01 & H-02: First attempt returns an old pinned post + partial post 905 before 429;
+      // retry returns only recent post 905 with richer text -> must re-archive 905 AND still run scanHistory for gap post 906.
+      await exec(`sns.invoke('save-account','X','timeline_merge',${JSON.stringify(recentSince)},null,null)`);
+      fs.writeFileSync(sample+'.timeline-count','0');
+      const recentTs=new Date(Date.now()-86400000).toISOString().slice(0,19).replace('T',' ');
+      const midTs=new Date(Date.now()-15*86400000).toISOString().slice(0,19).replace('T',' ');
+      const pinnedOldTs=new Date(Date.now()-50*86400000).toISOString().slice(0,19).replace('T',' ');
+      fs.writeFileSync(sample+'.timeline-first',JSON.stringify([
+        [2,{tweet_id:'9040',author:{name:'timeline_merge',id:'92'},content:'Pinned old tweet',date:pinnedOldTs}],
+        [2,{tweet_id:'905',author:{name:'timeline_merge',id:'92'},content:'',date:recentTs}],
+        [-1,{error:'AbortExtraction',message:'Rate limit exceeded'}]
+      ]));
+      fs.writeFileSync(sample,JSON.stringify([
+        [2,{tweet_id:'905',author:{name:'timeline_merge',id:'92'},content:'Enriched after retry',date:recentTs}]
+      ]));
+      fs.writeFileSync(sample+'.search',JSON.stringify([
+        [2,{tweet_id:'906',author:{name:'timeline_merge',id:'92'},content:'Found by history backfill',date:midTs}]
+      ]));
+      await exec('sns.invoke("start","X:timeline_merge",false)');
+      await until('sns.invoke("state").then(s=>!s.job)');
+      const mergedResult=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:timeline_merge').result;
+      assert.equal(mergedResult.phase,'complete',JSON.stringify(mergedResult));
+      assert.equal(mergedResult.counts.added,2,JSON.stringify(mergedResult));
+      assert.equal(mergedResult.counts.versions,1,JSON.stringify(mergedResult));
+      assert.equal(mergedResult.counts.skipped,0,JSON.stringify(mergedResult));
+      assert.equal(mergedResult.counts.failed,0,JSON.stringify(mergedResult));
+      assert.equal(mergedResult.counts.limited,0,JSON.stringify(mergedResult));
+      assert.deepEqual(mergedResult.postIssues,[]);
+      const mergedArchive=await scan(path.join(fixture,'SNSDownloader'));
+      assert.equal(mergedArchive.find(p=>p.id==='905')?.text,'Enriched after retry','Retry must re-archive richer data for already-seen post ID');
+      assert.ok(mergedArchive.some(p=>p.id==='906'),'Old pinned post from failed attempt must not skip history backfill');
+
+      // H3-01: Successful first timeline with an old pinned post at index 0 must still backfill historical gaps.
+      await exec(`sns.invoke('save-account','X','pinned_first',${JSON.stringify(recentSince)},null,null)`);
+      fs.writeFileSync(sample,JSON.stringify([
+        [2,{tweet_id:'910',author:{name:'pinned_first',id:'93'},content:'Pinned old tweet',date:pinnedOldTs}],
+        [2,{tweet_id:'911',author:{name:'pinned_first',id:'93'},content:'Recent tweet',date:recentTs}]
+      ]));
+      fs.writeFileSync(sample+'.search',JSON.stringify([
+        [2,{tweet_id:'912',author:{name:'pinned_first',id:'93'},content:'Backfilled despite pinned old tweet',date:midTs}]
+      ]));
+      await exec('sns.invoke("start","X:pinned_first",false)');
+      await until('sns.invoke("state").then(s=>!s.job)');
+      const pinnedResult=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:pinned_first').result;
+      assert.equal(pinnedResult.phase,'complete',JSON.stringify(pinnedResult));
+      assert.equal(pinnedResult.xHistory?.state,'searched');
+      assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(p=>p.id==='912'),'Pinned old post at index 0 must not skip history backfill');
+
+      // M-01: Pause spanning cooldown expiry must clear stale xHistory.until and hold retry until resumed.
+      process.env.SNS_X_COOLDOWN_MS='200';
+      fs.writeFileSync(sample+'.timeline-count','0');
+      fs.writeFileSync(sample+'.timeline-limited-once','1');
+      fs.writeFileSync(sample,JSON.stringify([
+        [2,{tweet_id:'907',author:{name:'timeline_retry',id:'91'},content:'After pause resume',date:recentTs}],
+        [2,{tweet_id:'908',author:{name:'timeline_retry',id:'91'},content:'Older post',date:pinnedOldTs}]
+      ]));
+      await exec('sns.invoke("start","X:timeline_retry",false)');
+      await until('sns.invoke("state").then(s=>s.job?.phase==="cooldown")');
+      await exec('sns.invoke("control","pause")');
+      await until('sns.invoke("state").then(s=>s.job?.phase==="paused" && !s.job?.cooldown)');
+      const heldState=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:timeline_retry').result;
+      assert.equal(Number(fs.readFileSync(sample+'.timeline-count','utf8')),1,'Retry must wait until resumed after cooldown expires');
+      assert.equal(heldState.xHistory.state,'pending');
+      assert.equal(heldState.xHistory.until,undefined,'Cooldown expiry while paused must clear stale xHistory.until');
+      await exec('sns.invoke("control","resume")');
+      await until('sns.invoke("state").then(s=>!s.job)');
+      const resumedResult=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:timeline_retry').result;
+      assert.equal(Number(fs.readFileSync(sample+'.timeline-count','utf8')),2);
+      assert.equal(resumedResult.phase,'complete',JSON.stringify(resumedResult));
+      assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(p=>p.id==='907'));
+    }finally{
+      delete process.env.SNS_X_COOLDOWN_MS;
+      fs.rmSync(sample+'.timeline-limited',{force:true});
+      fs.rmSync(sample+'.timeline-limited-once',{force:true});
+      fs.rmSync(sample+'.timeline-first',{force:true});
+      fs.rmSync(sample+'.timeline-first-used',{force:true});
+      fs.rmSync(sample+'.timeline-count',{force:true});
+    }
+    console.log('SNS desktop: all-range, since-only X search, and timeline cooldown retry passed.');
     console.log('SNS desktop: prior flows, signed-in Instagram Web, and X historical date search passed.');
   } catch(error){console.error(error);process.exitCode=1;}
   finally{

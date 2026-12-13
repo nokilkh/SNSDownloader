@@ -9,7 +9,7 @@ const projectRoot = path.resolve(__dirname, '..');
 const toolsDir = path.join(projectRoot, 'resources', 'tools', 'windows');
 const ytDlpVersion = '2026.08.19';
 const ytdlpBase = `https://github.com/yt-dlp/yt-dlp/releases/download/${ytDlpVersion}/`;
-const galleryDlVersion = 'v1.32.21';
+const galleryDlVersion = 'v1.32.22';
 const galleryDlBase = `https://github.com/mikf/gallery-dl/releases/download/${galleryDlVersion}/`;
 const denoVersion = 'v2.9.7';
 const denoBase = `https://github.com/denoland/deno/releases/download/${denoVersion}/`;
@@ -110,7 +110,12 @@ async function main() {
     }
     assertExecutable(galleryDlPath, 'gallery-dl');
     await download(`https://raw.githubusercontent.com/mikf/gallery-dl/${galleryDlVersion}/LICENSE`, path.join(toolsDir, 'LICENSE-GALLERY-DL.txt'));
-    execFileSync(galleryDlPath, ['--version'], { stdio: 'inherit' });
+    const actualGalleryDlVersion = execFileSync(galleryDlPath, ['--version'], { encoding: 'utf8' }).trim();
+    console.log(`gallery-dl ${actualGalleryDlVersion}`);
+    const normalizeExactVersion = value => String(value || '').trim().split(/\s+/)[0].replace(/^v/i, '');
+    if (normalizeExactVersion(actualGalleryDlVersion) !== normalizeExactVersion(galleryDlVersion)) {
+      throw new Error(`Unexpected gallery-dl version: expected ${galleryDlVersion}, got ${actualGalleryDlVersion}`);
+    }
 
     const denoName='deno-x86_64-pc-windows-msvc.zip';
     const denoZip=path.join(tempDir,denoName),denoSums=path.join(tempDir,'deno-sums.txt');
