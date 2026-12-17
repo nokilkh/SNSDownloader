@@ -1,7 +1,11 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const https = require('https');
+const {pipeline}=require('node:stream/promises');
+const {Readable,Transform}=require('node:stream');
+const {validateManifest,checkRoutes}=require('./check-gallery-routes');
+const {sha256}=require('../src/main/sns/galleryRoutes');
+const manifest=require('./windows-tools.json');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
@@ -9,43 +13,85 @@ const projectRoot = path.resolve(__dirname, '..');
 const toolsDir = path.join(projectRoot, 'resources', 'tools', 'windows');
 const ytDlpVersion = '2026.08.19';
 const ytdlpBase = `https://github.com/yt-dlp/yt-dlp/releases/download/${ytDlpVersion}/`;
-const galleryDlVersion = 'v1.32.22';
-const galleryDlBase = `https://github.com/mikf/gallery-dl/releases/download/${galleryDlVersion}/`;
 const denoVersion = 'v2.9.7';
 const denoBase = `https://github.com/denoland/deno/releases/download/${denoVersion}/`;
 const ffmpegBase = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/';
 const ffmpegAsset = 'ffmpeg-master-latest-win64-gpl.zip';
 const ffmpegUrl = ffmpegBase + ffmpegAsset;
 
-function download(url, destination, redirects = 0) {
-  if (redirects > 5) throw new Error(`Too many redirects while downloading ${url}`);
+function checkLocation(location,origin){
+  const url=new URL(location);
+  const valid=origin==='codeberg.org'?
+    url.hostname===origin && /^\/(?:mikf\/gallery-dl\/releases\/download\/|attachments\/)/.test(url.pathname):
+    [origin,'release-assets.githubusercontent.com','objects.githubusercontent.com'].includes(url.hostname);
+  if(!valid || url.protocol!=='https:' || url.port || url.username || url.password)throw Error('Disallowed asset origin');
+  return url;
+}
 
-  return new Promise((resolve, reject) => {
-    const request = https.get(url, { headers: { 'User-Agent': 'SNSDownloader-build' } }, response => {
-      if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
-        response.resume();
-        download(new URL(response.headers.location, url).toString(), destination, redirects + 1)
-          .then(resolve)
-          .catch(reject);
-        return;
-      }
+async function download(url,destination,{fetcher=fetch,limit=256*1024*1024,expected,timeout=120000}={}){
+  const host=new URL(url).hostname;
+  const signal=AbortSignal.timeout(timeout);
+  if(!['github.com','raw.githubusercontent.com','codeberg.org'].includes(host))throw Error('Disallowed asset origin');
+  for(let i=0;i<=5;i++){
+    const checked=checkLocation(url,host);
+    const response=await fetcher(checked,{redirect:'manual',signal,headers:{'Accept-Encoding':'identity'}});
+    if([301,302,303,307,308].includes(response.status)){
+      await response.body?.cancel();
+      const target=response.headers.get('location');
+      if(!target)throw Error('Invalid redirect');
+      url=new URL(target,checked).href;
+      continue;
+    }
+    const length=Number(response.headers.get('content-length'));
+    if(response.status!==200 || !response.body || length>limit){
+      await response.body?.cancel();
+      throw Error('Asset unavailable or too large');
+    }
+    const hash=crypto.createHash('sha256');
+    let bytes=0;
+    const bounded=new Transform({transform(chunk,_,done){
+      bytes+=chunk.length;
+      if(bytes>limit)return done(Error('Asset too large'));
+      hash.update(chunk);
+      done(null,chunk);
+    }});
+    await pipeline(Readable.fromWeb(response.body),bounded,fs.createWriteStream(destination,{flags:'w',mode:0o600}),{signal});
+    if(!bytes || (length && bytes!==length))throw Error('Truncated asset');
+    const digest=hash.digest('hex');
+    if(expected && digest!==expected)throw Error('Asset checksum mismatch');
+    return digest;
+  }
+  throw Error('Too many redirects');
+}
 
-      if (response.statusCode !== 200) {
-        response.resume();
-        reject(new Error(`Download failed with HTTP ${response.statusCode}: ${url}`));
-        return;
-      }
+// The bundled wheel and the locally inspected 1.32.22 Python distribution
+// carry identical license bytes. Only extract the license, never run the wheel.
+function galleryLicense(){
+  return execFileSync(require('7zip-bin').path7za,['e','-so',
+    path.join(projectRoot,'resources/tools/macos/gallery_dl-1.32.21-py3-none-any.whl'),
+    'gallery_dl-1.32.21.dist-info/licenses/LICENSE'],{timeout:10000});
+}
 
-      const output = fs.createWriteStream(destination);
-      response.pipe(output);
-      output.on('finish', () => output.close(resolve));
-      output.on('error', reject);
-      response.on('error', reject);
-    });
-
-    request.setTimeout(120000, () => request.destroy(new Error(`Download timed out: ${url}`)));
-    request.on('error', reject);
-  });
+async function prepareGallery(dir,{data=manifest,fetcher,runner,license=galleryLicense,isolated=false}={}){
+  const entry=validateManifest(data,{release:!isolated});
+  const target=path.join(dir,entry.file);
+  const tmp=fs.mkdtempSync(path.join(dir,'.gallery-'));
+  try{
+    const file=path.join(tmp,entry.file);
+    if(fs.existsSync(target) && fs.lstatSync(target).isFile() && await sha256(target)===entry.sha256)
+      fs.copyFileSync(target,file);
+    else await download(entry.url,file,{expected:entry.sha256,limit:64*1024*1024,fetcher});
+    const name='LICENSE-GALLERY-DL.txt';
+    const licensePath=path.join(tmp,name);
+    fs.writeFileSync(licensePath,license());
+    if(await sha256(licensePath)!==entry.licenseSha256)throw Error('License checksum mismatch');
+    const evidence=await checkRoutes(file,entry,runner);
+    if(!isolated){
+      fs.renameSync(licensePath,path.join(dir,name));
+      fs.renameSync(file,target);
+    }
+    return evidence;
+  }finally{fs.rmSync(tmp,{recursive:true,force:true,maxRetries:3});}
 }
 
 function findFile(root, filename) {
@@ -72,8 +118,11 @@ async function main() {
   }
 
   fs.mkdirSync(toolsDir, { recursive: true });
+  const isolated=process.argv.includes('--verify-only');
+  console.log(await prepareGallery(toolsDir,{isolated}));
+  if(isolated)return;
   const ytDlpPath = path.join(toolsDir, 'yt-dlp.exe');
-  const galleryDlPath = path.join(toolsDir, 'gallery-dl.exe');
+
   const ffmpegPath = path.join(toolsDir, 'ffmpeg.exe');
   const ffprobePath = path.join(toolsDir, 'ffprobe.exe');
   const denoPath = path.join(toolsDir, 'deno.exe');
@@ -84,38 +133,14 @@ async function main() {
     await download(ytdlpBase+'SHA2-256SUMS',sums);
     const expected=fs.readFileSync(sums,'utf8').split(/\r?\n/).map(line=>line.trim().split(/\s+/)).find(parts=>parts[1]==='yt-dlp.exe')?.[0];
     if(!/^[a-f0-9]{64}$/.test(expected || '')) throw new Error('yt-dlp checksum missing');
-    const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-    if (!fs.existsSync(ytDlpPath) || sha(ytDlpPath)!==expected) {
+    if (!fs.existsSync(ytDlpPath) || await sha256(ytDlpPath)!==expected) {
       const downloadedYtDlp = path.join(tempDir, 'yt-dlp.exe');
       console.log('Downloading yt-dlp for the Windows package...');
       await download(ytdlpBase+'yt-dlp.exe', downloadedYtDlp);
-      if(sha(downloadedYtDlp)!==expected) throw new Error('yt-dlp checksum mismatch');
+      if(await sha256(downloadedYtDlp)!==expected) throw new Error('yt-dlp checksum mismatch');
       fs.copyFileSync(downloadedYtDlp, ytDlpPath);
     }
     assertExecutable(ytDlpPath, 'yt-dlp');
-
-    const galleryDlSums = path.join(tempDir, 'gallery-dl-sums.txt');
-    await download(galleryDlBase + 'gallery-dl.exe.sha256', galleryDlSums).catch(() => download(galleryDlBase + 'SHA256SUMS', galleryDlSums));
-    const galleryDlExpected = fs.readFileSync(galleryDlSums, 'utf8')
-      .split(/\r?\n/)
-      .map(line => line.trim().split(/\s+/))
-      .find(parts => parts.length === 1 || parts[1]?.replace(/^\*/, '') === 'gallery-dl.exe')?.[0]?.toLowerCase();
-    if (!/^[a-f0-9]{64}$/.test(galleryDlExpected || '')) throw new Error('gallery-dl checksum missing');
-    if (!fs.existsSync(galleryDlPath) || sha(galleryDlPath) !== galleryDlExpected) {
-      const downloadedGalleryDl = path.join(tempDir, 'gallery-dl.exe');
-      console.log('Downloading gallery-dl for the Windows package...');
-      await download(galleryDlBase + 'gallery-dl.exe', downloadedGalleryDl);
-      if (sha(downloadedGalleryDl) !== galleryDlExpected) throw new Error('gallery-dl checksum mismatch');
-      fs.copyFileSync(downloadedGalleryDl, galleryDlPath);
-    }
-    assertExecutable(galleryDlPath, 'gallery-dl');
-    await download(`https://raw.githubusercontent.com/mikf/gallery-dl/${galleryDlVersion}/LICENSE`, path.join(toolsDir, 'LICENSE-GALLERY-DL.txt'));
-    const actualGalleryDlVersion = execFileSync(galleryDlPath, ['--version'], { encoding: 'utf8' }).trim();
-    console.log(`gallery-dl ${actualGalleryDlVersion}`);
-    const normalizeExactVersion = value => String(value || '').trim().split(/\s+/)[0].replace(/^v/i, '');
-    if (normalizeExactVersion(actualGalleryDlVersion) !== normalizeExactVersion(galleryDlVersion)) {
-      throw new Error(`Unexpected gallery-dl version: expected ${galleryDlVersion}, got ${actualGalleryDlVersion}`);
-    }
 
     const denoName='deno-x86_64-pc-windows-msvc.zip';
     const denoZip=path.join(tempDir,denoName),denoSums=path.join(tempDir,'deno-sums.txt');
@@ -123,7 +148,7 @@ async function main() {
     await download(denoBase+denoName,denoZip);
     // Windows release assets use PowerShell Get-FileHash output, unlike Unix sha256sum.
     const denoHashes=fs.readFileSync(denoSums,'utf8').match(/\b[a-f0-9]{64}\b/gi) || [];
-    if(denoHashes.length!==1 || sha(denoZip)!==denoHashes[0].toLowerCase()) throw new Error('Deno checksum mismatch');
+    if(denoHashes.length!==1 || await sha256(denoZip)!==denoHashes[0].toLowerCase()) throw new Error('Deno checksum mismatch');
     const denoExtract=path.join(tempDir,'deno');
     execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',
       `Expand-Archive -LiteralPath '${denoZip.replace(/'/g,"''")}' -DestinationPath '${denoExtract.replace(/'/g,"''")}'`],{stdio:'inherit'});
@@ -135,7 +160,7 @@ async function main() {
     execFileSync(denoPath,['--version'],{stdio:'inherit'});
     execFileSync(ytDlpPath,['--ignore-config','--js-runtimes',`deno:${denoPath}`,'--version'],{stdio:'inherit'});
 
-    if (!fs.existsSync(ffmpegPath) || !fs.existsSync(ffprobePath)) {
+    {
       const ffmpegSums = path.join(tempDir, 'ffmpeg-sums.txt');
       await download(ffmpegBase + 'checksums.sha256', ffmpegSums);
       const ffmpegExpected = fs.readFileSync(ffmpegSums, 'utf8')
@@ -148,7 +173,7 @@ async function main() {
       const extractDir = path.join(tempDir, 'ffmpeg');
       console.log('Downloading ffmpeg for the Windows package...');
       await download(ffmpegUrl, ffmpegZip);
-      if (sha(ffmpegZip) !== ffmpegExpected) throw new Error('ffmpeg checksum mismatch');
+      if (await sha256(ffmpegZip) !== ffmpegExpected) throw new Error('ffmpeg checksum mismatch');
       fs.mkdirSync(extractDir, { recursive: true });
       execFileSync('powershell.exe', [
         '-NoProfile',
@@ -162,19 +187,23 @@ async function main() {
       if (!extractedFfmpeg || !extractedFfprobe) {
         throw new Error('The downloaded ffmpeg archive does not contain ffmpeg.exe and ffprobe.exe.');
       }
+      const license=findFile(extractDir,'LICENSE.txt') || findFile(extractDir,'COPYING.GPLv3');
+      if(!license || !fs.readFileSync(license,'utf8').includes('GNU GENERAL PUBLIC LICENSE'))throw Error('Missing FFmpeg license');
+      fs.copyFileSync(license,path.join(toolsDir,'LICENSE-FFMPEG.txt'));
       fs.copyFileSync(extractedFfmpeg, ffmpegPath);
       fs.copyFileSync(extractedFfprobe, ffprobePath);
     }
 
     assertExecutable(ffmpegPath, 'ffmpeg');
     assertExecutable(ffprobePath, 'ffprobe');
-    console.log(`Windows media tools ready in ${toolsDir}`);
+    console.log('Windows media tools verified');
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
-main().catch(error => {
+module.exports={download,prepareGallery,galleryLicense};
+if(require.main===module)main().catch(error => {
   console.error(error.message);
   process.exitCode = 1;
 });

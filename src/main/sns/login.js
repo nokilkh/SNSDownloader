@@ -1,4 +1,4 @@
-const { sites, own, routes, toolIssue } = require('./sources');
+const { sites, own, routes,resolveXRoutes, toolIssue } = require('./sources');
 
 const MAX_COOKIE_FILE_BYTES = 1024 * 1024;
 const jarHeader = '# Netscape HTTP Cookie File';
@@ -33,8 +33,13 @@ function loginSnapshot(cookies, platform, now = Date.now()/1000, importLegacy = 
 }
 
 function importCookieSnapshot(content, platform, now = Date.now()/1000) {
+  if (!['X','IG'].includes(platform)) throw new Error('invalid-cookie-file');
+  return parseSnapshot(content,platform,now);
+}
+
+function parseSnapshot(content, platform, now) {
   const invalid = () => new Error('invalid-cookie-file');
-  if (!['X','IG'].includes(platform) || Buffer.byteLength(content) > MAX_COOKIE_FILE_BYTES) throw invalid();
+  if (!Object.hasOwn(sites,platform) || typeof content!=='string' || Buffer.byteLength(content) > MAX_COOKIE_FILE_BYTES) throw invalid();
   const source = content.trimStart();
   let cookies;
   if (platform === 'X' && /^[\[{]/.test(source)) {
@@ -80,7 +85,42 @@ function pastedXSnapshot(authToken, csrfToken) {
   return snapshot;
 }
 
-function accessStatus(result, error) {
+// Re-parse saved data too. A required cookie that was valid at capture time
+// can expire while the app is closed or while a verification is in flight.
+function sessionSnapshot(platform, content, now = Date.now()/1000) {
+  if (!content) return {status:'anonymous'};
+  try {
+    return {status:'saved',content:parseSnapshot(content,platform,now)};
+  } catch {
+    try {
+      parseSnapshot(content,platform,0);
+      return {status:'expired'};
+    } catch { return {status:'unverified'}; }
+  }
+}
+
+function hasVerifiedAccess(evidence) {
+  return evidence?.sessionValid===true && evidence.authenticatedEvidence===true &&
+    evidence.downloadAccessVerified===true;
+}
+
+function combineAccessEvidence(publicStatus, authenticatedStatus, evidence={}) {
+  if(['connected','authenticated-access'].includes(publicStatus))publicStatus='unverified';
+  const verified=authenticatedStatus==='authenticated-access' && hasVerifiedAccess(evidence);
+  const publicAccess=publicStatus==='public-access'?'available':publicStatus || 'unverified';
+  const authenticatedAccess=verified?'available':
+    ['authenticated-access','connected','public-access','anonymous',undefined].includes(authenticatedStatus)
+      ? 'unverified' : authenticatedStatus;
+  let status=verified?'authenticated-access':authenticatedAccess;
+  const readable=['public-access','videos-access','videos-empty-body'].includes(publicStatus);
+  if(!verified && (status==='unverified' || (readable && ['empty','tiktok-empty-body','extractor'].includes(status))))
+    status=publicStatus || 'unverified';
+  return {publicAccess,authenticatedAccess,status,sessionValid:evidence.sessionValid===true,
+    authenticatedEvidence:evidence.authenticatedEvidence===true,
+    downloadAccessVerified:evidence.downloadAccessVerified===true};
+}
+
+function accessStatus(result, error, context={accessMode:'public'}) {
   if (error) {
     if (error.name === 'AbortError' || error.code === 'ABORT_ERR' || error.killReason === 'abort') {
       return 'aborted';
@@ -101,8 +141,15 @@ function accessStatus(result, error) {
     }
     return toolIssue(error);
   }
-  const { posts, errors } = result;
-  if (posts.length) return errors.length ? 'partial-access' : 'connected';
+  const { posts=[], errors=[] } = result || {};
+  if (context.expired || errors.includes('expired'))return 'expired';
+  if (posts.length) {
+    const blocker=['rate-limit','network','timeout','missing-tool','outdated-tool','aborted'].find(code=>errors.includes(code));
+    if(blocker)return blocker;
+    if(errors.length)return 'partial-access';
+    if(context.accessMode==='public')return 'public-access';
+    return context.accessMode==='authenticated' && hasVerifiedAccess(context)?'authenticated-access':'unverified';
+  }
   return ['missing-tool','outdated-tool','rate-limit','tiktok-empty-body','access','network','timeout','forbidden','ig-web-bootstrap','ig-web-query','ig-web-identity',
     'ig-web-unverified','profile-unverified','extractor','unverified','reels-unverified','stories-unverified','highlights-unverified'].find(issue => errors.includes(issue)) || 'empty';
 }
@@ -125,17 +172,17 @@ function criticalResultError(result) {
   return FALLBACK_CRITICAL_ERRORS.find(issue => result.errors.includes(issue)) || null;
 }
 
-async function checkAccountAccess(account, read, readPublicVideos) {
-  const [primary, reels] = routes(account);
+async function checkAccountAccess(account, read, readPublicVideos, context) {
+  const [primary, reels] = routes(account,context?.capabilities);
   let status;
   try {
     const result = await read(...primary);
-    status = accessStatus(result);
+    status = accessStatus(result,null,context);
     if (result.posts.length) return status;
   } catch(error) {
     status = accessStatus(null,error);
   }
-  if (['aborted','rate-limit','network','missing-tool','outdated-tool'].includes(status)) return status;
+  if (['expired','aborted','rate-limit','network','missing-tool','outdated-tool'].includes(status)) return status;
   if (account.platform==='TikTok') {
     if (!readPublicVideos) return status;
     try {
@@ -149,7 +196,7 @@ async function checkAccountAccess(account, read, readPublicVideos) {
     }
   }
   if(status==='timeout')return status;
-  const alternate = account.platform==='X' ? ['posts','https://x.com/'+account.handle+'/posts'] : reels;
+  const alternate = account.platform==='X' ? ['posts',resolveXRoutes(account,context?.capabilities).fallback] : reels;
   if (!alternate) return status;
   try {
     const other = await read(...alternate);
@@ -162,4 +209,4 @@ async function checkAccountAccess(account, read, readPublicVideos) {
   }
 }
 
-module.exports = { MAX_COOKIE_FILE_BYTES, importCookieSnapshot, pastedXSnapshot, loginSnapshot, accessStatus, shouldTrySavedLogin, checkAccountAccess };
+module.exports = { sessionSnapshot, hasVerifiedAccess, combineAccessEvidence, MAX_COOKIE_FILE_BYTES, importCookieSnapshot, pastedXSnapshot, loginSnapshot, accessStatus, shouldTrySavedLogin, checkAccountAccess };

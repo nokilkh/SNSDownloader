@@ -25,16 +25,19 @@
   <備份位置>/X/MomokoHashimoto/2024/08/2024-08-27_210800__1828419307900149793/
   ```
 
+- 每批載入 60 篇。搜尋涵蓋全部最新內文及 ALT，開啟詳情時才載入所選版本。「全選目前結果」涵蓋所有符合條件的貼文，包括尚未顯示的項目。確認數量後，每批最多處理 250 篇，逐篇核對後移至系統垃圾桶。已變更或失敗的項目會保留。
+- 影片會比較音軌、解像度、幀率與位元率。最高品質無法核實時，會保留可用檔案並顯示限制。
+
 ### 環境與工具需求
 
-- **Node.js**（建議 v20 以上）
+- **Node.js**（開發與測試使用 v22）
 - 外部下載工具：`gallery-dl`、`yt-dlp`、`ffmpeg`、`ffprobe`
   - **macOS**：執行前可用以下指令確認工具已安裝並位於 `PATH`：
     ```sh
     command -v gallery-dl yt-dlp ffmpeg ffprobe
     ```
     macOS 單篇 TikTok 相冊會使用隨 App 附帶的 `gallery-dl 1.32.21` wheel 並由現有 Python 版 `gallery-dl` 啟動。
-  - **Windows**：需確保 `gallery-dl` 可從 `PATH` 執行（Windows 安裝包仍待完整驗證）。
+  - **Windows**：開發時請將工具加入 `PATH`。x64 安裝包使用經校驗的內附工具。`scripts/windows-tools.json` 的 `gallery-dl` 仍是 `candidate`，暫停 Windows 打包及正式發佈。
 
 ### 快速開始
 
@@ -45,20 +48,28 @@ npm start
 
 1. **新增帳戶**：在「備份帳戶」新增平台帳號、設定備份日期範圍，並確認儲存位置。
 2. **設定登入**：
-   - **X**：在 Chrome 登入 `x.com` → 開啟開發人員工具 → `Application` → `Storage` → `Cookies` → `https://x.com` → 複製 `auth_token` 與 `ct0` 的 Value → 貼入 App「設定 → 貼上 X 登入資料」並按「儲存並測試讀取」。
+   - **X**：在 Chrome 登入 `x.com` → 開啟開發人員工具 → `Application` → `Storage` → `Cookies` → `https://x.com` → 複製 `auth_token` 與 `ct0` 的 Value → 貼入 App「設定 → 貼上 X 登入資料」並按「驗證並儲存」。
    - **Instagram / TikTok**：開啟 App 內建登入視窗登入（Instagram 亦可匯入 Netscape TXT）。
 3. **開始備份**：按「更新」或「更新全部帳戶」，或使用「貼上連結備份」單篇補抓。
 4. **瀏覽內容**：切至「已下載內容」即可離線搜尋、篩選與檢視貼文及媒體。
 
 ### 開發、測試與打包
 
+X 需要 `gallery-dl` 1.32.22 或以上。程式會離線檢查實際回覆路由，無法核實時會標記備份不完整。請先安裝 FFmpeg 和 ffprobe。CI 使用 Python 3.12，請以 `SNS_TEST_PYTHON` 指定已安裝測試套件的 Python。
+
 ```sh
+python -m pip install yt-dlp==2026.08.19 gallery-dl==1.32.22
+npm run test:plugin
+npm run check:routes -- --system
 npm test                 # 執行單元測試
 npm run test:desktop     # 執行桌面端冒煙測試（使用臨時資料與模擬擷取）
 npm run check:release    # 檢查發佈設定
 npm run build:mac        # 打包 macOS（需於 macOS 執行）
 npm run build:win        # 打包 Windows
+npm run check:packages
 ```
+
+Windows 可執行 `node scripts/prepare-windows-tools.js --verify-only`，隔離核對下載來源、SHA-256、x64、版本、授權檔及實際路由。驗證不會更新 manifest。`v*` 標籤須通過兩個平台的測試、桌面驗證、ASAR、資源及成品雜湊核對才會發佈。
 
 ### 免責聲明與授權
 
@@ -88,16 +99,19 @@ npm run build:win        # 打包 Windows
   <backup-dir>/X/MomokoHashimoto/2024/08/2024-08-27_210800__1828419307900149793/
   ```
 
+- The library loads 60 cards at a time. Search covers full current text and ALT across all pages. Open a post to load a particular version. **Select All Matching Posts** includes unseen results. After you confirm the count, the app checks each folder and moves it to Trash in batches of up to 250. Changed or failed items stay in place.
+- Video checks compare audio, resolution, frame rate and bitrate. The app keeps usable files and reports any uncertainty about the highest quality.
+
 ### Requirements
 
-- **Node.js** (v20+ recommended)
+- **Node.js** (v22 for development and testing)
 - External media tools: `gallery-dl`, `yt-dlp`, `ffmpeg`, `ffprobe`
   - **macOS**: Verify tool availability on your `PATH`:
     ```sh
     command -v gallery-dl yt-dlp ffmpeg ffprobe
     ```
     Single-post TikTok photo albums on macOS use the bundled `gallery-dl 1.32.21` wheel launched via your existing Python `gallery-dl`.
-  - **Windows**: Ensure `gallery-dl` is available on `PATH` (Windows installer packaging is still pending full verification).
+  - **Windows**: Put the tools on `PATH` for development. The x64 build requires verified bundled tools. The `gallery-dl` entry in `scripts/windows-tools.json` is a `candidate`, which blocks Windows packaging and release.
 
 ### Quick Start
 
@@ -108,20 +122,28 @@ npm start
 
 1. **Add an Account**: Open **Accounts**, add an X / Instagram / TikTok handle, choose a date range, and confirm the storage location.
 2. **Sign In**:
-   - **X**: Sign in to `x.com` in Chrome → open DevTools → `Application` → `Storage` → `Cookies` → `https://x.com` → copy the `Value` of `auth_token` and `ct0` → paste them in **Settings → Paste X Login** and click **Save and Test**.
+   - **X**: Sign in to `x.com` in Chrome → open DevTools → `Application` → `Storage` → `Cookies` → `https://x.com` → copy the `Value` of `auth_token` and `ct0` → paste them in **Settings → Paste X Login** and click **Verify and Save**.
    - **Instagram / TikTok**: Use the built-in login window (or import Netscape TXT for Instagram).
 3. **Run Backup**: Click **Update** or **Update All Accounts**, or back up individual posts by pasting a URL.
 4. **Browse Offline**: Switch to **Downloaded** to search, filter, and view archived posts and media.
 
 ### Development, Testing & Building
 
+X requires `gallery-dl` 1.32.22 or later. An offline check verifies the reply route. Unverified coverage is reported as incomplete. Install FFmpeg and ffprobe first. CI uses Python 3.12. Set `SNS_TEST_PYTHON` to the interpreter with the test dependencies.
+
 ```sh
+python -m pip install yt-dlp==2026.08.19 gallery-dl==1.32.22
+npm run test:plugin
+npm run check:routes -- --system
 npm test                 # Run unit tests
 npm run test:desktop     # Run desktop smoke tests (uses temp data & mocked fetch)
 npm run check:release    # Verify release configuration
 npm run build:mac        # Build macOS package (run on macOS)
 npm run build:win        # Build Windows package
+npm run check:packages
 ```
+
+On Windows, `node scripts/prepare-windows-tools.js --verify-only` checks the download source, SHA-256, x64 architecture, version, license file and actual routes in isolation. It leaves the manifest unchanged. A `v*` release requires both platforms to pass tests, desktop smoke, ASAR and resource checks, followed by artifact digest verification.
 
 ### Disclaimer & License
 
@@ -151,16 +173,19 @@ Licensed under the [MIT License](LICENSE) (Copyright (c) 2026 nokilkh).
   <保存先>/X/MomokoHashimoto/2024/08/2024-08-27_210800__1828419307900149793/
   ```
 
+- 一覧は 60 件ずつ読み込みます。検索対象は全投稿の最新の本文と ALT です。詳細を開くと選んだ版を読み込みます。「絞り込み結果をすべて選択」には未表示の投稿も含まれます。件数の確認後、最大 250 件ずつ処理し、各フォルダーを再確認してからゴミ箱に移します。変更された投稿や移動に失敗した投稿は残ります。
+- 動画の音声、解像度、フレームレート、ビットレートを比較します。最高画質を確認できない場合は取得できたファイルを保持し、その旨を表示します。
+
 ### 動作要件
 
-- **Node.js**（v20 以上推奨）
+- **Node.js**（開発・テスト環境は v22）
 - 外部ダウンロードツール：`gallery-dl`、`yt-dlp`、`ffmpeg`、`ffprobe`
   - **macOS**：起動前に `PATH` 上で利用可能か確認してください：
     ```sh
     command -v gallery-dl yt-dlp ffmpeg ffprobe
     ```
     macOS での単一 TikTok フォト投稿は、アプリ同梱の `gallery-dl 1.32.21` wheel を既存の Python 版 `gallery-dl` から起動して処理します。
-  - **Windows**：`PATH` から実行可能な `gallery-dl` を別途用意してください（Windows インストーラーは検証中です）。
+  - **Windows**：開発時は各ツールを `PATH` に追加してください。x64 ビルドには検証済みのツールを同梱します。`scripts/windows-tools.json` の `gallery-dl` は `candidate` のため、Windows のビルドと正式リリースを停止しています。
 
 ### クイックスタート
 
@@ -171,20 +196,28 @@ npm start
 
 1. **アカウントを追加**：「バックアップアカウント」で対象アカウントを追加し、バックアップ期間と保存先を確認します。
 2. **ログイン設定**：
-   - **X**：Chrome で `x.com` にログイン → デベロッパーツール → `Application` → `Storage` → `Cookies` → `https://x.com` → `auth_token` と `ct0` の Value をコピー → アプリの「設定 → X ログイン情報を貼り付け」に貼り付けて「保存してテスト」を押します。
+   - **X**：Chrome で `x.com` にログイン → デベロッパーツール → `Application` → `Storage` → `Cookies` → `https://x.com` → `auth_token` と `ct0` の Value をコピー → アプリの「設定 → X ログイン情報を貼り付け」に貼り付けて「確認して保存」を押します。
    - **Instagram / TikTok**：内蔵ログインウィンドウからログインします（Instagram は Netscape TXT インポートも可）。
 3. **バックアップ実行**：「更新」または「すべてのアカウントを更新」を押すか、URL を貼り付けて単一投稿を保存します。
 4. **オフライン閲覧**：「ダウンロード済み」タブで投稿やメディアを検索・フィルタリングして閲覧できます。
 
 ### 開発・テスト・ビルド
 
+X には `gallery-dl` 1.32.22 以降が必要です。返信取得の経路をオフラインで検証し、確認できない場合はバックアップを未完了と表示します。事前に FFmpeg と ffprobe をインストールしてください。CI では Python 3.12 を使用します。テスト用パッケージをインストールした Python を `SNS_TEST_PYTHON` に指定してください。
+
 ```sh
+python -m pip install yt-dlp==2026.08.19 gallery-dl==1.32.22
+npm run test:plugin
+npm run check:routes -- --system
 npm test                 # ユニットテストを実行
 npm run test:desktop     # デスクトップのスモークテストを実行（一時データ・モック取得を使用）
 npm run check:release    # リリース設定を確認
 npm run build:mac        # macOS パッケージをビルド（macOS 上で実行）
 npm run build:win        # Windows パッケージをビルド
+npm run check:packages
 ```
+
+Windows では `node scripts/prepare-windows-tools.js --verify-only` で配布元、SHA-256、x64、バージョン、ライセンスファイル、実際の取得経路を隔離環境で検証できます。マニフェストは変更されません。`v*` タグでの公開には両 OS のテスト、デスクトップ動作確認、ASAR、リソースおよび成果物のハッシュ検証が必要です。
 
 ### 免責事項・ライセンス
 

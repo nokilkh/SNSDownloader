@@ -7,6 +7,7 @@ const { createHash } = require('node:crypto');
 const { mapLimit, createSemaphore } = require('../src/main/sns/concurrency');
 const { probeImage, probeMp4 } = require('../src/main/sns/mediaProbe');
 const { downloadMedia } = require('../src/main/sns/mediaDownload');
+const {png,sample}=require('./sns-fixtures');
 const { archive, scan, transfer } = require('../src/main/sns/archive');
 const { normalize, target } = require('../src/main/sns/sources');
 
@@ -197,7 +198,7 @@ test('archive skips rewriting unchanged files, respects verifiedSet on retry, an
     inFlight++;
     peak = Math.max(peak, inFlight);
     await new Promise(resolve => setTimeout(resolve, 20));
-    const data = makePng(100 * media.order, 100);
+    const data = png(100 * media.order, 100);
     await fs.writeFile(file, data);
     inFlight--;
     return { width: 100 * media.order, height: 100, quality: 'best', ext: 'png', bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') };
@@ -252,39 +253,32 @@ test('X progressive mp4 video gets directBest and transfer tries direct first be
     [2, { tweet_id: '555', author: { id: '99', name: 'Boss' }, user: { id: '99' }, content: 'clip' }],
     [3, 'https://video.twimg.com/ext_tw_video/555/pu/vid/1280x720/clip.mp4', {
       tweet_id: '555', author: { id: '99', name: 'Boss' }, user: { id: '99' },
-      num: 1, extension: 'mp4', type: 'video', width: 1280, height: 720
+      num: 1, extension: 'mp4', type: 'video', width: 1280, height: 720, hasAudio:true,
+      variants:[{width:1280,height:720,urls:['https://video.twimg.com/ext_tw_video/555/pu/vid/1280x720/clip.mp4']}]
     }]
   ]);
   assert.equal(post.media[0].directBest, true);
   assert.equal(post.media[0].videoUseTool, true);
 
-  // Verify transfer() tries direct MP4 first and skips both yt-dlp and ffprobe when valid MP4 matches resolution.
+  // A validated direct file skips yt-dlp. FFprobe and FFmpeg still check the stream.
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sns-direct-first-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const mp4Bytes = makeMinimalMp4({ width: 1280, height: 720, codec: 'avc1', withAudio: true });
+  const mp4Bytes = sample('mp4',1280,720);
   const oldFetch = global.fetch;
-  const oldPath = process.env.PATH;
-  const spyLog = path.join(dir, 'spawns.log');
-  const fakeBin = path.join(dir, 'bin');
-  await fs.mkdir(fakeBin);
-  for (const tool of ['yt-dlp', 'ffprobe']) {
-    await fs.writeFile(path.join(fakeBin, tool), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(spyLog)}, ${JSON.stringify(tool + '\n')});\nprocess.exit(1);\n`, { mode: 0o755 });
-  }
-  process.env.PATH = fakeBin;
+  let calls=0;
   global.fetch = async () => new Response(mp4Bytes, { headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(mp4Bytes.length) } });
   try {
     const outFile = path.join(dir, 'clip.part');
-    const res = await transfer(post.media[0], outFile, new AbortController().signal, null);
+    const res = await transfer(post.media[0], outFile, new AbortController().signal, null,{runTool:async()=>{calls++;throw Error('unexpected');}});
     assert.equal(res.source, 'direct');
     assert.equal(res.quality, 'best');
     assert.equal(res.width, 1280);
     assert.equal(res.height, 720);
     assert.equal(res.hasAudio, true);
     assert.equal(res.sha256, createHash('sha256').update(mp4Bytes).digest('hex'));
-    await assert.rejects(fs.stat(spyLog), { code: 'ENOENT' }, 'neither yt-dlp nor ffprobe should be spawned');
+    assert.equal(calls,0);
   } finally {
     global.fetch = oldFetch;
-    process.env.PATH = oldPath;
   }
 });
 
@@ -297,44 +291,120 @@ test('transfer falls back to yt-dlp when directBest video returns 403 or low res
     postUrl: 'https://www.tiktok.com/@sample/video/7709134472410631445',
     videoUseTool: true, directBest: true, width: 1080, height: 1920
   };
-  const hiResMp4 = makeMinimalMp4({ width: 1080, height: 1920, codec: 'avc1', withAudio: true });
-  const loResMp4 = makeMinimalMp4({ width: 540, height: 960, codec: 'avc1', withAudio: true });
-  const fakeBin = path.join(dir, 'bin');
-  await fs.mkdir(fakeBin);
-  const ytCalls = path.join(dir, 'yt-calls.log');
-  await fs.writeFile(path.join(fakeBin, 'yt-dlp'), `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(ytCalls)}, 'called\\n');
-const outIdx = args.indexOf('-o');
-const outPath = args[outIdx + 1].replace('%(ext)s', 'mp4');
-fs.writeFileSync(outPath, Buffer.from(${JSON.stringify(hiResMp4.toString('base64'))}, 'base64'));
-process.stdout.write(JSON.stringify({ filepath: outPath, width: 1080, height: 1920 }) + '\\n');
-`, { mode: 0o755 });
-
-  const oldFetch = global.fetch;
-  const oldPath = process.env.PATH;
-  process.env.PATH = fakeBin + path.delimiter + (oldPath || '');
+  const hiResMp4 = sample('mp4',1080,1920);
+  const loResMp4 = sample('mp4',540,960);
+  const video=path.join(dir,'sample.mp4');
+  await fs.writeFile(video,hiResMp4);
+  let calls=0;
+  const runTool=async(_tool,args,signal)=>{
+    calls++;
+    return require('../src/main/sns/sources').runFile(process.execPath,
+      [path.join(__dirname,'fixtures','fake-ytdlp.js'),...args],{signal,env:{...process.env,SNS_TEST_VIDEO:video}});
+  };
+  const oldFetch=global.fetch;
   try {
     // Case 1: direct 403 -> cleans up and falls back to yt-dlp
     global.fetch = async () => new Response(null, { status: 403 });
     const f1 = path.join(dir, 'case1.part');
-    const r1 = await transfer(media, f1, new AbortController().signal, null);
+    const r1 = await transfer(media, f1, new AbortController().signal, null,{runTool});
     assert.equal(r1.source, 'yt-dlp');
     assert.equal(r1.quality, 'best');
 
     // Case 2: direct returns low-resolution mp4 -> upgrades via yt-dlp
     global.fetch = async () => new Response(loResMp4, { headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(loResMp4.length) } });
     const f2 = path.join(dir, 'case2.part');
-    const r2 = await transfer(media, f2, new AbortController().signal, null);
+    const r2 = await transfer(media, f2, new AbortController().signal, null,{runTool});
     assert.equal(r2.source, 'yt-dlp');
     assert.equal(r2.quality, 'best');
     assert.equal(r2.width, 1080);
 
-    const logLines = (await fs.readFile(ytCalls, 'utf8')).trim().split('\n');
-    assert.equal(logLines.length, 2);
+    assert.equal(calls,2);
   } finally {
     global.fetch = oldFetch;
-    process.env.PATH = oldPath;
+  }
+});
+
+const {replacePostStats,archivePages}=require('../src/main/sns/concurrency');
+const {createCounts}=require('../src/main/sns/backupResult');
+const {runFileStream}=require('../src/main/sns/sources');
+test('10,000 synthetic IG posts are drained in bounded windows and workers settle on error',async()=>{
+  const items=Array.from({length:10000},(_,i)=>({platform:'IG',id:String(i)}));
+  let max=0,active=0,done=0;
+  await archivePages(items,async item=>{
+    active++;await Promise.resolve();
+    assert.equal(item.platform,'IG');done++;active--;
+  },{onSize:n=>max=Math.max(max,n)});
+  assert.equal(max,4);
+  assert.equal(active,0);
+  assert.equal(done,10000);
+  await assert.rejects(archivePages(items,async item=>{
+    if(item.id==='0')throw Error('storage');
+    active++;await new Promise(resolve=>setImmediate(resolve));active--;
+  }),/storage/);
+  assert.equal(active,0);
+});
+test('100,000 incremental replacements, including repaired failures, agree with one full recount',()=>{
+  const stats=new Map(),totals=createCounts();
+  stats.values=()=>assert.fail('full scan during update');
+  for(let i=0;i<100000;i++){
+    const key=i%10001;
+    replacePostStats(key,{added:1,skipped:i%3,versions:i%2,upgraded:i%4,failed:i<50000?1:0,limited:i%7},stats,totals);
+  }
+  const expected=createCounts();
+  for(const entry of Map.prototype.values.call(stats))for(const field in expected)expected[field]+=entry[field];
+  assert.deepEqual(totals,expected);
+  assert.equal(totals.added,10001);
+  assert.equal(totals.failed,0);
+});
+for(const format of ['array','jsonl'])test(format+' streams complete rows and rejects partial output, malformed data, oversized records and nonzero exit',async()=>{
+  const rows=[[2,{text:'文字 [\\"x],'}],[-1,{error:'RateLimitError'}]];
+  const first=JSON.stringify(rows[0]);
+  const str=format==='array'?JSON.stringify(rows):rows.map(r=>JSON.stringify(r)).join('\n');
+  const partial=format==='array'?'['+first+',[-1,{':first+'\n{"bad":';
+  for(const [output,exit,limit,expected] of [[str,0,8192,2],[partial,0,8192,1],[str,1,8192,2],
+    ['bad',0,8192,0],[str,0,5,0]]){
+    const seen=[];
+    const run=runFileStream(process.execPath,['-e',
+      'for(const b of Buffer.from(process.argv[1]))process.stdout.write(Buffer.from([b]));process.exitCode=Number(process.argv[2])',
+      output,String(exit)],{format,maxRecordBytes:limit,onRecord:async row=>{await Promise.resolve();seen.push(row);}});
+    if(output===str && !exit && limit>5)await run;
+    else await assert.rejects(run);
+    assert.deepEqual(seen,rows.slice(0,expected));
+  }
+});
+test('large streamed output applies backpressure, rolls stderr and preserves early rate-limit evidence',async()=>{
+  let count=0,pending=0;
+  const result=await runFileStream(process.execPath,['-e',String.raw`
+    process.stderr.write('HTTP 429\n'+'x'.repeat(600000)+'tail');
+    process.stdout.write(('{"text":"'+ 'x'.repeat(160)+'"}\n').repeat(10000));
+  `],{format:'jsonl',stderrLimit:4096,onRecord:async()=>{
+    assert.equal(++pending,1);await Promise.resolve();count++;pending--;
+  }});
+  assert.equal(result.stdout,'');
+  assert.equal(count,10000);
+  assert.equal(result.rateLimited,true);
+  assert.equal(result.stderrTruncated,true);
+  assert.equal(result.stderr.length,4096);
+  assert.ok(result.stderr.endsWith('tail'));
+});
+
+test('a partial gallery listing retains valid posts without claiming a clean exit',async()=>{
+  const {enumerate}=require('../src/main/sns/sources');
+  const first=JSON.stringify([2,{author:{name:'example',id:'17'},tweet_id:'1',content:'partial'}]);
+  for(const [output,diagnostic,code,issue] of [
+    ['['+first+',','',0,'extractor'],
+    ['['+first+',[-1,{"error":"RateLimitError"}]]','',1,'rate-limit'],
+    ['['+first+']','error '+'x'.repeat(5000),0,'extractor'],
+    ['['+first+']','',1,'extractor']
+  ]){
+    const runner=(_,args,signal,timeout,env,stream)=>args.includes('--version')?{stdout:'1.32.22'}:
+      runFileStream(process.execPath,['-e',
+        'process.stdout.write(process.argv[1]);process.stderr.write(process.argv[2]);process.exitCode=Number(process.argv[3]);',
+        output,diagnostic,String(code)],{...stream,signal,timeout,stderrLimit:2048});
+    const result=await enumerate(target('X','example'),'posts','https://x.com/example/tweets',null,
+      new AbortController().signal,false,runner);
+    assert.equal(result.posts[0].text,'partial');
+    assert.ok(result.errors.includes(issue));
+    assert.equal(result.coverage.reachedEnd,false);
   }
 });

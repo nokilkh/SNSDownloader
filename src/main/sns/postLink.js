@@ -1,4 +1,7 @@
-const {target, enumerate, mediaURL} = require('./sources');
+const {sourceText,mergePost}=require('./contentMerge');
+const {target,enumerate,mediaURL,toolIssue,decode}=require('./sources');
+const {instagramWebStory,instagramWebLinkedPost,shortcodeId}=require('./instagramWeb');
+const {listingCoverage}=require('./coverage');
 
 function postLink(value) {
   const uri = new URL(value.trim());
@@ -35,7 +38,7 @@ function instagramEmbedPost(html, shortcode, url = 'https://www.instagram.com/p/
   for (const [literal] of html.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
     if (!literal.includes('shortcode_media') || !literal.includes('gql_data')) continue;
     try {
-      const candidate = JSON.parse(JSON.parse(literal))?.gql_data?.shortcode_media;
+      const candidate = decode(JSON.parse(literal))?.gql_data?.shortcode_media;
       if (candidate?.shortcode === shortcode) {item=candidate;break;}
     } catch {}
   }
@@ -68,24 +71,18 @@ function instagramEmbedPost(html, shortcode, url = 'https://www.instagram.com/p/
   const timestamp = Number(item.taken_at_timestamp);
   const date = new Date(timestamp*1000);
   return {platform:'IG',account:handle,accountId,id,date:timestamp>0 && Number.isFinite(+date)?date.toISOString():null,
-    text:item.edge_media_to_caption?.edges?.[0]?.node?.text || '',kind:url.includes('/reel/')?'reel':'post',
-    url,media,expected:entries.length,memberships:[]};
+    ...sourceText(item.edge_media_to_caption?.edges?.[0]?.node?.text,{sourceKind:'embed'}),
+    sourceKind:'embed',contentVerified:false,kind:url.includes('/reel/')?'reel':'post',
+    url,media,expected:Math.max(entries.length,Number(item.edge_sidecar_to_children?.count)||0),memberships:[]};
 }
 
-async function readLinkedPost(link, signal, cookieFile) {
-  if (link.platform !== 'IG') {
-    const result = await enumerate(link.account,'posts',link.url,cookieFile,signal);
-    const post = result.posts.find(item=>item.id===link.id);
-    if (!post || (link.url.includes('/photo/') && !post.media.some(media=>media.type==='image'))) {
-      throw Object.assign(new Error('unverified'),{code:result.errors[0] || 'unverified'});
-    }
-    return post;
-  }
+async function readEmbed(link,signal,fetch) {
   const response = await fetch(link.url+'embed/',{
     signal:AbortSignal.any([signal,AbortSignal.timeout(20000)]),redirect:'error'
   });
   if (!response.ok) {
     await response.body?.cancel();
+    if(response.status>=500 || response.status===408)throw new Error('network');
     throw new Error('HTTP '+response.status);
   }
   const chunks = [];
@@ -98,4 +95,97 @@ async function readLinkedPost(link, signal, cookieFile) {
   return instagramEmbedPost(Buffer.concat(chunks).toString('utf8'),link.id,link.url);
 }
 
-module.exports = {postLink, instagramEmbedPost, readLinkedPost};
+function linkedCandidate(link,result,accounts) {
+  const errors=new Set(result.errors||[]);
+  const posts=result.post?[result.post]:result.posts||[];
+  const post=posts.find(item=>{
+    if(item.platform!==link.platform || !/^\d+$/.test(item.accountId) || !item.account)return false;
+    const name=item.account.toLowerCase();
+    const known=accounts.find(a=>a.platform===link.platform && (a.handle.toLowerCase()===name || a.accountId===item.accountId));
+    if(known && known.handle.toLowerCase()!==name)return false;
+    if((known?.accountId && known.accountId!==item.accountId) ||
+       (link.account && (link.account.handle.toLowerCase()!==name ||
+         (link.account.accountId && link.account.accountId!==item.accountId))))return false;
+    if(link.platform==='IG' && link.kind!=='story'){
+      if(item.id!==shortcodeId(link.id) || item.url!==link.url)return false;
+      if(link.url.includes('/reel/') && !item.media.some(m=>m.type==='video'))return false;
+    }else if(item.id!==link.id)return false;
+    if(link.platform==='TikTok'){
+      const photo=link.url.includes('/photo/');
+      if(item.url?.includes('/photo/')!==photo || !item.media.every(m=>m.type===(photo?'image':'video')))return false;
+    }
+    return item.media.length || (link.platform==='X' && Boolean(item.text));
+  });
+  if(!post){
+    if(!errors.size)errors.add(posts.length?'identity':'unverified');
+  }else if(!post.date || post.contentMissing || post.expected>post.media.length ||
+    (link.platform==='IG' && post.media.some(m=>!m.width || !m.height))){
+    errors.add('post-incomplete');
+  }
+  if(post && result.coverage && ['partial','unverified'].includes(result.coverage.state) &&
+    result.coverage.stop!=='target' && !errors.size)errors.add('post-incomplete');
+  return {post:post||null,errors:[...errors]};
+}
+
+async function readLinkedPost(link,signal,cookieFile,options={}) {
+  const {accounts=[],fetcher=fetch,enumerate:read=enumerate}=options;
+  const account=accounts.find(a=>a.key===link.account?.key) || link.account;
+  const login=()=>options.jar || options.getLogin?.();
+  const stopped=['rate-limit','network','missing-tool','outdated-tool','storage'];
+  let best=null,errors=[],secUid,sequence=0;
+  async function attempt(fn) {
+    signal.throwIfAborted();
+    let result;
+    try{result=await fn();}
+    catch(error){
+      signal.throwIfAborted();
+      result={errors:[error instanceof TypeError?'network':toolIssue(error)]};
+    }
+    if(result.secUid)secUid=result.secUid;
+    const candidate=linkedCandidate(link,result,accounts);
+    let post=candidate.post;
+    if(post && !candidate.errors.length && post.sourceKind!=='embed'){
+      post={...post,sourceKind:'detail',contentVerified:true};
+    }
+    if(post && best && (best.accountId!==post.accountId || best.id!==post.id)){
+      errors.push('identity');
+      return false;
+    }
+    if(post && !candidate.errors.length && (!best || (post.media.length>=(best.expected||best.media.length) &&
+        best.media.every(m=>post.media.some(n=>n.id===m.id))))){
+      best=mergePost(best,post,{observedSequence:++sequence});
+      errors=errors.filter(issue=>!['access','forbidden','unverified','extractor','tiktok-empty-body',
+        'photos-unverified','post-incomplete','profile-unverified'].includes(issue));
+      return false;
+    }
+    if(post && best && !candidate.errors.length)errors.push('post-incomplete');
+    if(post)best=mergePost(best,{...post,contentVerified:false},{observedSequence:++sequence});
+    errors.push(...candidate.errors);
+    return !errors.some(issue=>stopped.includes(issue));
+  }
+  if(link.platform==='IG'){
+    if(link.kind==='story'){
+      await attempt(()=>instagramWebStory(account,link.id,login(),signal,options));
+    }else if(await attempt(async()=>({post:await readEmbed(link,signal,fetcher)}))){
+      const jar=login();
+      if(jar)await attempt(()=>instagramWebLinkedPost(link,jar,signal,options));
+      else if(!best)errors.push('access');
+    }
+  }else{
+    const tiktok=link.platform==='TikTok';
+    const creator=options.creatorPosts || require('./tiktokWeb').creatorPosts;
+    const web=options.webPosts || require('./tiktokWeb').webPosts;
+    let more=!tiktok || await attempt(()=>creator(account,signal,{id:link.id}));
+    if(more)more=await attempt(()=>read(account,'posts',link.url,cookieFile,signal));
+    if(more && !cookieFile){
+      const jar=login();
+      if(tiktok)more=await attempt(()=>web(account,jar,signal,{id:link.id}));
+      if(more && jar && options.withJar)await attempt(()=>options.withJar(jar,file=>read(account,'posts',link.url,file,signal)));
+    }
+  }
+  errors=[...new Set(errors)];
+  return {post:best,errors,coverage:listingCoverage('post',{resolved:best?1:0,failed:best?0:1,
+    stop:best?'end':'unverified',errors}),...(secUid?{secUid}:{})};
+}
+
+module.exports={postLink,instagramEmbedPost,readLinkedPost};

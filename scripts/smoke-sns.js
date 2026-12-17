@@ -4,94 +4,98 @@ const path=require('node:path');
 const os=require('node:os');
 const {app,BrowserWindow,Menu,dialog,safeStorage,clipboard,shell}=require('electron');
 
-const fixture=fs.mkdtempSync(path.join(os.tmpdir(),'sns-desktop-'));
+const fixture=process.env.SNS_SMOKE_ROOT;
+if(!fixture || !process.env.SNS_SMOKE_NODE || path.dirname(fixture)!==path.resolve(os.tmpdir()) ||
+    !/^sns-desktop-\w+$/.test(path.basename(fixture)))throw Error('Use npm run test:desktop');
+const restore=[require('./run-smoke').offlineSmoke(app,global)];
+for(const [target,fields] of [[safeStorage,['isEncryptionAvailable','encryptString','decryptString','getSelectedStorageBackend']],
+  [dialog,['showOpenDialog','showMessageBox']],[clipboard,['readText','writeText']],[shell,['openExternal','trashItem']]]){
+  for(const field of fields){
+    const original=target[field];
+    restore.push(()=>{target[field]=original;});
+  }
+}
 app.setPath('userData',fixture);
+app.setPath('sessionData',fixture);
+shell.openExternal=async()=>{throw Error('offline');};
+shell.trashItem=async()=>{throw Error('unexpected-trash');};
+clipboard.readText=()=>{throw Error('unexpected-clipboard');};
+clipboard.writeText=()=>{throw Error('unexpected-clipboard');};
 app.setPath('downloads',fixture);
-const bin=path.join(fixture,'bin');
-fs.mkdirSync(bin);
+app.setPath('temp',fixture);
 const sample=path.join(fixture,'sample.json');
 const row=text=>JSON.stringify([[2,{tweet_id:'1828419307900149793',author:{name:'Boss',id:'99'},
   user:{name:'Boss',id:'99'},content:text,date:'2024-08-27 13:08:00'}]]);
 fs.writeFileSync(sample,row('初次備份'));
-fs.writeFileSync(path.join(bin,'gallery-dl'),`#!/bin/sh
-if [ "$1" = "--version" ]; then
-  if [ -f "$SNS_SMOKE_FIXTURE.version" ]; then cat "$SNS_SMOKE_FIXTURE.version"; else echo '1.32.22'; fi
-  exit 0
-fi
-for url do :; done
-case "$url" in
-  *'/search?'*)
-    case " $* " in *' --cookies '*) ;; *) exit 4 ;; esac
-    printf '%s' "$*" > "$SNS_SMOKE_FIXTURE.search-args"
-    printf '%s' "$url" > "$SNS_SMOKE_FIXTURE.search-url"
-    if [ -f "$SNS_SMOKE_FIXTURE.auto-old" ]; then
-      from=\${url##*since%3A}
-      from=\${from%%\\&*}
-      from=\${from%%%20*}
-      until=\${url##*until%3A}
-      until=\${until%%\\&*}
-      if [ "$from" '<' '2018-10-01' ] && [ "$until" '>' '2018-09-30' ]; then
-        cat "$SNS_SMOKE_FIXTURE.auto-old"
-      else echo '[]'; fi
-      exit 0
-    fi
-    if [ -f "$SNS_SMOKE_FIXTURE.search" ]; then cat "$SNS_SMOKE_FIXTURE.search"; else echo '[]'; fi
-    exit 0 ;;
-  */tweets)
-    if [ -f "$SNS_SMOKE_FIXTURE.timeline-count" ]; then
-      count=$(cat "$SNS_SMOKE_FIXTURE.timeline-count")
-      count=$((count + 1))
-      printf '%s' "$count" > "$SNS_SMOKE_FIXTURE.timeline-count"
-    fi
-    if [ -f "$SNS_SMOKE_FIXTURE.timeline-first" ]; then
-      mv -f "$SNS_SMOKE_FIXTURE.timeline-first" "$SNS_SMOKE_FIXTURE.timeline-first-used"
-      touch "$SNS_SMOKE_FIXTURE.timeline-called"
-      cat "$SNS_SMOKE_FIXTURE.timeline-first-used"
-      exit 0
-    fi
-    if [ -f "$SNS_SMOKE_FIXTURE.timeline-limited-once" ]; then
-      rm -f "$SNS_SMOKE_FIXTURE.timeline-limited-once"
-      touch "$SNS_SMOKE_FIXTURE.timeline-called"
-      printf '%s' '[[-1,{"error":"AbortExtraction","message":"Rate limit exceeded"}]]'
-      exit 0
-    fi
-    if [ -f "$SNS_SMOKE_FIXTURE.timeline-limited" ]; then
-      touch "$SNS_SMOKE_FIXTURE.timeline-called"
-      printf '%s' '[[-1,{"error":"AbortExtraction","message":"Rate limit exceeded"}]]'
-      exit 0
-    fi ;;
-esac
-if [ -f "$SNS_SMOKE_FIXTURE.blocked" ]; then
-  case "$url" in
-    */tweets) printf '%s' '[[-1,{"error":"AuthRequired","message":"authenticated cookies needed"}]]'; exit 0 ;;
-    */posts) [ "$(cat "$SNS_SMOKE_FIXTURE.blocked")" = "all" ] && { printf '%s' '[[-1,{"error":"HttpError","message":"403 Forbidden"}]]'; exit 0; } ;;
-  esac
-fi
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--cookies" ]; then
-    mode=$(stat -c '%a' "$2" 2>/dev/null || stat -f '%Lp' "$2")
-    [ "$mode" = "600" ] || exit 3
-    grep -q 'auth_token' "$2" && grep -q 'ct0' "$2" || exit 4
-    printf '%s' "$2" > "$SNS_SMOKE_FIXTURE.probe"
-    break
-  fi
-  shift
-done
-cat "$SNS_SMOKE_FIXTURE"
-`,{mode:0o755});
-process.env.SNS_SMOKE_FIXTURE=sample;
-process.env.PATH=bin+path.delimiter+process.env.PATH;
-const timeout=setTimeout(()=>{console.error('SNS smoke timed out');app.exit(1);},25000);
+const sources=require('../src/main/sns/sources');
+const enumerate=sources.enumerate;
+const command=sources.command;
+for(const field of ['publicFallback','findTikTokAlbum','command']){
+  const original=sources[field];
+  restore.push(()=>{sources[field]=original;});
+  sources[field]=async()=>{throw Error('offline');};
+}
+sources.command=async(name,...args)=>{
+  if(!['ffmpeg','ffprobe'].includes(name))throw Error('offline');
+  return command(name,...args);
+};
+const {createGalleryRunner}=require('../tests/fixtures/fake-gallery');
+const runner=createGalleryRunner(sample,process.env.SNS_SMOKE_NODE);
+sources.enumerate=(account,scope,url,jar,signal,probe)=>enumerate(account,scope,url,jar,signal,probe,runner);
+const checkRoutes=sources.ensureXGalleryDlCapabilities;
+restore.push(()=>{sources.ensureXGalleryDlCapabilities=checkRoutes;});
+sources.ensureXGalleryDlCapabilities=async()=>({x:{profile:'combined-tweets',repliesIncluded:true}});
+let stage='startup',finishing=false,step=0;
+const timeout=setTimeout(()=>finishSmoke(1,'timeout'),180000);
+async function finishSmoke(code,reason='failed'){
+  if(finishing)return;
+  finishing=true;
+  clearTimeout(timeout);
+  console.log('SNS smoke '+stage+' '+(code?reason:'passed')+' '+step);
+  const deadline=setTimeout(()=>app.exit(1),10000);
+  // Main's before-quit handler aborts jobs, drains children and destroys remote
+  // windows. Restore the adapters only once no task can touch live services.
+  app.once('will-quit',()=>{
+    clearTimeout(deadline);
+    for(const reset of restore)reset();
+    if(!code)fs.writeFileSync(path.join(fixture,'passed'),'ok');
+  });
+  for(const win of BrowserWindow.getAllWindows())if(!win.isDestroyed())win.destroy();
+  app.quit();
+}
+const history=require('../src/main/sns/xHistory');
+const tiktok=require('../src/main/sns/tiktokWeb');
+for(const [obj,key] of [[history,'getCooldownMs'],[tiktok,'creatorPosts']]){
+  const previous=obj[key];restore.push(()=>{obj[key]=previous;});
+}
+restore.push(()=>{sources.enumerate=enumerate;});
+let testCooldown=history.getCooldownMs();
+history.getCooldownMs=()=>testCooldown;
+// Install only synthetic viewer and public-list adapters before loading main.
+const remote=require('../src/main/sns/remoteWindow');
+const realViewer=remote.verifyXViewer;
+restore.push(()=>{remote.verifyXViewer=realViewer;});
+let viewerChecks=0;
+remote.verifyXViewer=async(account,jar,signal)=>{
+  signal.throwIfAborted();
+  viewerChecks++;
+  return account.handle==='Boss' && jar.includes('fixture-paste') && jar.includes('fixture-csrf');
+};
+require('../src/main/sns/tiktokWeb').creatorPosts=async account=>({
+  posts:[{account:account.handle,platform:'TikTok',accountId:'77',id:'11'}],errors:[]
+});
 require('../'+require('../package.json').main);
 
 app.whenReady().then(async()=>{
   const win=BrowserWindow.getAllWindows()[0];
-  async function until(script) {
-    for(let i=0;i<115;i++){
+  async function until(script,ms=15000) {
+    step++;
+    const end=Date.now()+ms;
+    while(!finishing && Date.now()<end){
       try{if(await win.webContents.executeJavaScript(script))return;}catch{}
       await new Promise(resolve=>setTimeout(resolve,100));
     }
-    throw new Error('Timed out waiting for '+script);
+    throw Error('timeout');
   }
   const exec=script=>win.webContents.executeJavaScript(script);
   try{
@@ -133,8 +137,11 @@ app.whenReady().then(async()=>{
       document.querySelector('#account-form').requestSubmit();`);
     await until('document.querySelector("#targets").textContent.includes("@Boss")');
     assert.equal((await exec("sns.invoke('state')")).accounts[0].result,undefined);
+    stage='login';
     const cookieFile=path.join(fixture,'fake-cookies.txt');
     safeStorage.isEncryptionAvailable=()=>true;
+    // Until the signed fixtures are installed, test anonymous verification.
+    safeStorage.decryptString=()=>{throw Error('fixture unavailable');};
     safeStorage.getSelectedStorageBackend=()=>undefined;
     const stateFile=path.join(fixture,'sns-settings.json');
     dialog.showOpenDialog=async()=>({canceled:false,filePaths:[cookieFile]});
@@ -144,8 +151,9 @@ app.whenReady().then(async()=>{
     const showPaste='[...document.querySelectorAll("#logins section:first-child button")].find(b=>b.textContent==="貼上 X 登入資料").click()';
     await exec(showPaste);
     assert.equal(await exec('document.querySelectorAll("#x-paste-dialog input[type=password]").length'),2);
-    await exec('document.querySelector("#x-auth-token").value="fixture-cancel";document.querySelector("#x-paste-cancel").click();');
-    await until('!document.querySelector("#x-auth-token").value');
+    const cleared='![...document.querySelectorAll("#x-paste-dialog input")].some(input=>input.value)';
+    await exec('document.querySelector("#x-auth-token").value="fixture-cancel";document.querySelector("#x-csrf-token").value="fixture-cancel";document.querySelector("#x-paste-cancel").click();');
+    await until(cleared);
     await exec(showPaste);
     const submitPaste=(auth,csrf)=>exec(
       'document.querySelector("#x-auth-token").value='+JSON.stringify(auth)+';'+
@@ -153,6 +161,7 @@ app.whenReady().then(async()=>{
     );
     await submitPaste('bad value','fixture-csrf');
     await until('!document.querySelector("#x-paste-error").hidden');
+    await until(cleared);
     assert.equal(JSON.parse(fs.readFileSync(stateFile)).credentials?.X,undefined);
     const pasteBlob=Buffer.from('opaque-paste-fixture');
     safeStorage.encryptString=jar=>{
@@ -161,14 +170,22 @@ app.whenReady().then(async()=>{
       return pasteBlob;
     };
     await submitPaste('fixture-paste','fixture-csrf');
-    await until('!document.querySelector("#x-paste-dialog").open && !document.querySelector("#x-auth-token").value');
-    await until('sns.invoke("state").then(s=>s.login.X==="connected" && !s.accounts[0]?.result)');
+    await until('!document.querySelector("#x-paste-dialog").open && '+cleared);
+    await until('sns.invoke("state").then(s=>s.login.X==="authenticated-access" && !s.job && !s.accounts[0]?.result)');
+    assert.equal(viewerChecks,1);
+    await exec('sns.invoke("save-account","TikTok","sample")');
+    await exec('sns.invoke("check-login","TikTok")');
+    await until('sns.invoke("state").then(s=>s.login.TikTok==="public-access" && !s.job && !s.accounts[1]?.result)');
+    await until('document.querySelector("#logins section:last-child p")?.textContent==="公開貼文可以讀取，登入狀態尚未確認。"');
+    assert.equal(await exec('document.querySelector("#logins section:last-child p").matches(".warning,.success")'),false);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile)).credentials.TikTok,undefined);
+    await exec('sns.invoke("remove-account","TikTok:sample")');
     const settings=fs.readFileSync(stateFile,'utf8');
     assert.equal(JSON.parse(settings).credentials.X,pasteBlob.toString('base64'));
     assert.doesNotMatch(settings,/fixture-paste|fixture-csrf/);
     await exec('document.querySelector("[data-tab=accounts]").click()');
     await exec('document.querySelector("#update-all").click()');
-    await until('sns.invoke("state").then(s=>!s.job && s.accounts[0]?.result?.phase==="complete")');
+    await until('sns.invoke("state").then(s=>!s.job && s.accounts[0]?.result?.phase==="partial" && s.accounts[0].result.reasons.includes("x-date-unverified"))');
     const archiveFile=path.join(fixture,'SNSDownloader','X','Boss','2024','08','2024-08-27_210800__1828419307900149793','index.md');
     assert.match(fs.readFileSync(archiveFile,'utf8'),/初次備份/);
     await until('!document.querySelector("#update-all").disabled');
@@ -176,7 +193,7 @@ app.whenReady().then(async()=>{
     await exec('document.querySelector("#update-all").click()');
     await until('sns.invoke("state").then(s=>!s.job && s.accounts[0]?.result?.counts.versions===1)');
     const {archive}=require('../src/main/sns/archive');
-    const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jpZkAAAAASUVORK5CYII=','base64');
+    const png=require('../tests/sns-fixtures').png();
     await archive({platform:'X',account:'Boss',accountId:'99',id:'123',date:'2024-08-26T00:00:00Z',text:'圖片樣本\n'+'長貼文內容\n'.repeat(120),kind:'post',
       media:[{id:'a',type:'image',order:1,alt:'原始圖片 ALT',altState:'present'},
         {id:'b',type:'image',order:2,altState:'unknown'}]},{
@@ -186,38 +203,24 @@ app.whenReady().then(async()=>{
         return {ext:'png',quality:'best',width:1,height:1};
       }
     });
-    for(const post of [
-      {platform:'IG',account:'Boss',id:'124',date:'2024-08-27T16:00:00Z',text:'跨午夜混合媒體',media:[
-        {id:'a',type:'image',order:1,alt:'IG 圖片描述',altState:'present'},{id:'b',type:'video',order:2}
-      ]},
-      {platform:'TikTok',account:'ArchiveOnly',id:'125',date:'2024-08-27T15:59:59Z',text:'最後一秒影片',media:[
-        {id:'a',type:'video',order:1}
-      ]},
-      {platform:'IG',account:'NoDate',id:'126',date:null,text:'無日期純文字',media:[]},
-      {platform:'X',account:'Incomplete',id:'127',date:null,text:'媒體資料未取得',expected:1,media:[]}
-    ]){
-      await archive({...post,accountId:post.id,kind:'post'},{
-        root:path.join(fixture,'SNSDownloader'),signal:new AbortController().signal,
-        transfer:async (media,file)=>{
-          if(media.type==='video')throw new Error('fixture video unavailable');
-          fs.writeFileSync(file,png);
-          return {ext:'png',quality:'best',width:1,height:1};
-        }
-      });
-    }
+    await require('../tests/sns-fixtures').seedLibrarySamples(path.join(fixture,'SNSDownloader'));
+    stage='library';
+    const settled=()=>until('document.querySelector("#library-grid").getAttribute("aria-busy")==="false"');
     const cards=()=>exec('[...document.querySelectorAll("#library-grid .post-card")].map(card=>card.textContent)');
     const order=async (...texts)=>{
+      await settled();
       const shown=await cards();
       assert.equal(shown.length,texts.length);
       shown.forEach((card,index)=>assert.ok(card.includes(texts[index]),card));
     };
-    const filter=(id,value)=>exec(`(() => {
+    const filter=async(id,value)=>{await exec(`(() => {
       const input=document.getElementById(${JSON.stringify(id)});
       if(input.type==='checkbox')input.checked=${JSON.stringify(value)};
       else input.value=${JSON.stringify(value)};
       input.dispatchEvent(new Event('input',{bubbles:true}));
     })()`);
-    const count=async n=>assert.match(await exec('document.querySelector("#library-result").textContent'),new RegExp('共 '+n+' 篇貼文'));
+    await settled();};
+    const count=async n=>{await settled();assert.match(await exec('document.querySelector("#library-result").textContent'),new RegExp('共 '+n+' 篇貼文'));};
     const openCard=()=>exec('document.querySelector("#library-grid .post-card").click()');
     const closeCard=()=>exec('document.querySelector("#close-post").click()');
 
@@ -372,10 +375,14 @@ app.whenReady().then(async()=>{
     await exec('document.querySelector("#reload-library").click()');
     await until('document.querySelector("#library-result").textContent.includes("11 篇貼文")');
     const origTrashItem=shell.trashItem;
+    stage='deletion';
     const trashedFolders=[];
-    let failTrash=false;
+    let failTrash=false,releaseTrash;
     shell.trashItem=async targetFolder=>{
       if(failTrash)throw new Error('trash-unavailable');
+      if(!trashedFolders.length)await new Promise(resolve=>{releaseTrash=resolve;});
+      const relative=path.relative(fs.realpathSync(fixture),fs.realpathSync(targetFolder));
+      assert.ok(relative.startsWith('SNSDownloader'+path.sep));
       trashedFolders.push(targetFolder);
       fs.rmSync(targetFolder,{recursive:true,force:false});
     };
@@ -405,6 +412,13 @@ app.whenReady().then(async()=>{
       await exec('document.querySelector("#delete-selected-posts").click()');
       await until('document.querySelector("#delete-posts-dialog").open');
       await exec('document.querySelector("#delete-posts-confirm").click()');
+      await until('sns.invoke("state").then(s=>s.operation.kind==="deleting"&&!s.job)');
+      await until('document.querySelector("[data-account-retry]").disabled && document.querySelector("[data-account-update]").disabled && document.querySelector("#pause").hidden');
+      await assert.rejects(exec('sns.invoke("start",null,false)'),/busy-deleting/);
+      await assert.rejects(exec('sns.invoke("backup-post","https://x.com/Boss/status/1")'),/busy-deleting/);
+      for(let i=0;!releaseTrash && i<100;i++)await new Promise(resolve=>setTimeout(resolve,25));
+      assert.ok(releaseTrash);
+      releaseTrash();
       await until('!document.querySelector("#delete-posts-dialog").open && document.querySelector("#library-result").textContent.includes("1 篇貼文")');
       assert.equal(await exec('document.querySelector("#library-selection-bar").hidden'),true);
       assert.equal(trashedFolders.length,2);
@@ -435,6 +449,7 @@ app.whenReady().then(async()=>{
       await closeCard();
       await count(8);
     }finally{
+      releaseTrash?.();
       shell.trashItem=origTrashItem;
     }
     console.log('SNS library: selection mode, batch trash, detail delete and failure guard passed.');
@@ -448,7 +463,8 @@ app.whenReady().then(async()=>{
     }
     await filter('search','捲動測試');
     await exec('document.querySelector("#reload-library").click()');
-    await until('document.querySelector("#library-result").textContent.includes("125 篇貼文")');
+    stage='pagination';
+    await until('document.querySelector("#library-result").textContent.includes("125 篇貼文")',30000);
     assert.equal((await cards()).length,60);
     await exec('window.scrollTo(0, document.documentElement.scrollHeight / 2)');
     await exec('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())))');
@@ -471,8 +487,22 @@ app.whenReady().then(async()=>{
     await filter('library-sort','oldest');
     assert.equal((await cards()).length,60);
     await exec('document.querySelector("#library-more").click()');
+    await settled();
     assert.equal((await cards()).length,120);
     assert.match(await exec('document.activeElement.textContent'),/捲動測試 060/);
+    stage='language';
+    const cardIds=await exec('[...document.querySelectorAll(".post-card")].map(c=>c.dataset.postId)');
+    for(const [lang,aria,badge] of [['en','Language','Text Only'],['ja','言語','テキストのみ'],['zh-Hant','語言','純文字']]){
+      await exec(`document.querySelector('[data-tab=settings]').click();
+        document.querySelector('#language').value=${JSON.stringify(lang)};
+        document.querySelector('#language').dispatchEvent(new Event('change'))`);
+      await until('document.documentElement.lang==='+JSON.stringify(lang));
+      await exec('document.querySelector("[data-tab=library]").click()');
+      assert.equal(await exec('document.querySelector("#language").getAttribute("aria-label")'),aria);
+      assert.equal(await exec('document.querySelector(".post-card-type").textContent'),badge);
+      assert.deepEqual(await exec('[...document.querySelectorAll(".post-card")].map(c=>c.dataset.postId)'),cardIds);
+    }
+    stage='fallback';
     console.log('SNS library: scroll pagination, end of results and manual continuation passed.');
 
     await exec(`document.querySelector('[data-tab=accounts]').click()`);
@@ -489,11 +519,11 @@ app.whenReady().then(async()=>{
     await until('!document.querySelector("#update-all").disabled');
     await exec('document.querySelector("#update-all").click()');
     await until('sns.invoke("state").then(s=>!s.job && s.accounts[0]?.result?.phase==="partial")');
-    assert.deepEqual(JSON.parse(fs.readFileSync(stateFile,'utf8')).accounts[0].result.postIssues,[
+    assert.deepEqual(JSON.parse(fs.readFileSync(stateFile,'utf8')).accounts[0].result.postIssues.sort((a,b)=>a.url.localeCompare(b.url)),[
       {url:'https://x.com/Boss/status/1828419307900149793',failed:0,limited:1},
       {url:'https://x.com/Boss/status/1828419307900149794',failed:1,limited:0}
     ]);
-    assert.equal(await exec("Array.from(document.querySelectorAll('#targets button')).some(button=>button.textContent==='只補缺漏')"),false);
+    await until('document.querySelector("[data-account-retry]")?.textContent==="只補缺漏" && !document.querySelector("[data-account-retry]").disabled');
     await exec("Array.from(document.querySelectorAll('#targets button')).find(button=>button.textContent==='查看結果').click()");
     const firstLink='https://x.com/Boss/status/1828419307900149793';
     await until('document.querySelector("#report")?.textContent.includes('+JSON.stringify(firstLink)+')');
@@ -503,8 +533,8 @@ app.whenReady().then(async()=>{
     shell.openExternal=async value=>{opened=value;};
     clipboard.writeText=value=>{copied=value;};
     try{
-      await exec("Array.from(document.querySelectorAll('#report button')).find(button=>button.textContent==='開啟原文').click()");
-      await exec("Array.from(document.querySelectorAll('#report button')).find(button=>button.textContent==='複製連結').click()");
+      await exec("Array.from(document.querySelectorAll('#report button')).find(button=>button.textContent==='開啟原文' && button.parentElement.parentElement.textContent.includes('1828419307900149793')).click()");
+      await exec("Array.from(document.querySelectorAll('#report button')).find(button=>button.textContent==='複製連結' && button.parentElement.parentElement.textContent.includes('1828419307900149793')).click()");
       await until('document.querySelector("#report").textContent.includes("已複製連結")');
       assert.equal(opened,firstLink);
       assert.equal(copied,firstLink);
@@ -516,8 +546,12 @@ app.whenReady().then(async()=>{
     await until('!document.querySelector("#update-all").disabled');
     fs.writeFileSync(sample+'.blocked','all');
     await exec('document.querySelector("#update-all").click()');
-    await until('!document.querySelector("#update-all").disabled && document.querySelector("#targets").textContent.includes("未能備份")');
-    assert.deepEqual(JSON.parse(fs.readFileSync(stateFile,'utf8')).accounts[0].result.postIssues,[]);
+    // The two archived captions still exist and were verified locally.
+    await until('sns.invoke("state").then(s=>!s.job && s.accounts[0].result.phase==="partial" && s.accounts[0].result.reasons.includes("forbidden"))');
+    await until('!document.querySelector("#update-all").disabled && document.querySelector("#targets").textContent.includes("部分完成")');
+    const retained=JSON.parse(fs.readFileSync(stateFile,'utf8')).accounts[0].result.postIssues;
+    assert.deepEqual(retained.map(item=>item.url).sort(),[firstLink,'https://x.com/Boss/status/1828419307900149794']);
+    assert.equal(retained.reduce((sum,item)=>sum+item.failed+item.limited,0),2);
     assert.match(await exec('document.querySelector("#report").textContent'),/未取得原文連結/);
     await exec("Array.from(document.querySelectorAll('#targets button')).find(button=>button.textContent==='查看結果').click()");
     assert.equal(await exec('document.querySelector("#report")'),null);
@@ -528,7 +562,14 @@ app.whenReady().then(async()=>{
       dialog.showMessageBox=async (_parent,options)=>{resolve(options);};
       Menu.getApplicationMenu().items.find(item=>item.label==='檔案').submenu.items[1].click();
     });
-    assert.equal(linkResult.type,'info');
+    assert.equal(linkResult.type,'warning','A known missing image must not disappear on a text-only reread');
+    fs.writeFileSync(sample,JSON.stringify([[2,{tweet_id:'1828419307900149795',author:{name:'Boss',id:'99'},
+      content:'Partial linked post',date:'2024-08-27 13:10:00'}],[-1,{message:'HTTP 429'}]]));
+    let partialDialog;
+    dialog.showMessageBox=async (_parent,options)=>{partialDialog=options;};
+    await exec("sns.invoke('backup-post','https://x.com/Boss/status/1828419307900149795')");
+    assert.equal(partialDialog.type,'warning');
+    assert.match(partialDialog.message,/限制請求/);
     assert.match(fs.readFileSync(archiveFile,'utf8'),/直接備份貼文/);
     await assert.rejects(exec("sns.invoke('backup-post','https://example.com/post/1')"),/invalid-post-link/);
     fs.writeFileSync(sample,JSON.stringify([[3,'https://pbs.twimg.com/media/snsfixture.png',{
@@ -540,7 +581,7 @@ app.whenReady().then(async()=>{
     global.fetch=async url=>{
       assert.equal(String(url),'https://pbs.twimg.com/media/snsfixture.png?name=orig');
       transfers++;
-      const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jpZkAAAAASUVORK5CYII=','base64');
+
       return new Response(png,{headers:{'content-type':'image/png','content-length':String(png.length)}});
     };
     try {
@@ -582,22 +623,22 @@ app.whenReady().then(async()=>{
       document.querySelector('#remove-confirm').click();`);
     await until('sns.invoke("state").then(s=>!s.accounts.length)');
     assert.ok(fs.existsSync(archiveFile));
+    stage='instagram';
     const igJar='# Netscape HTTP Cookie File\n'+
       '.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture-session\n'+
       '.instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tfixture-csrf\n';
-    fs.writeFileSync(cookieFile,igJar);
+    fs.writeFileSync(cookieFile,igJar,{mode:0o600});
     const xJar='# Netscape HTTP Cookie File\n'+
       '.x.com\tTRUE\t/\tTRUE\t0\tauth_token\tfixture-paste\n'+
       '.x.com\tTRUE\t/\tTRUE\t0\tct0\tfixture-csrf\n';
     const igBlob=Buffer.from('opaque-ig-fixture');
     safeStorage.encryptString=()=>igBlob;
     safeStorage.decryptString=blob=>blob.equals(igBlob)?igJar:xJar;
-    const liveFetch=global.fetch;
     let igScans=0;
     global.fetch=async (url,options)=>{
       const address=String(url);
       if(address==='https://www.instagram.com/'){
-        return new Response('["DTSGInitialData",[],{"token":"fixture-page"}] ["LSD",[],{"token":"fixture-lsd"}] {"IG_USER_EIMU":"123"}');
+        return new Response('["DTSGInitialData",[],{"token":"fixture-page"}] ["LSD",[],{"token":"fixture-lsd"}] {"IG_USER_EIMU":"987"}');
       }
       if(address==='https://www.instagram.com/api/graphql'){
         igScans++;
@@ -621,14 +662,16 @@ app.whenReady().then(async()=>{
         }}});
       }
       if(address==='https://scontent.cdninstagram.com/igfixture.png'){
-        const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jpZkAAAAASUVORK5CYII=','base64');
+
         return new Response(png,{headers:{'content-type':'image/png','content-length':String(png.length)}});
       }
-      return liveFetch(url,options);
+      throw new Error('Unexpected fixture request');
     };
     await exec('sns.invoke("save-account","IG","example")');
     Menu.getApplicationMenu().items.find(item=>item.label==='ファイル').submenu.items[0].submenu.items[0].click();
-    await until('sns.invoke("state").then(s=>s.login.IG==="connected")');
+    await until('sns.invoke("state").then(s=>s.login.IG==="authenticated-access" && !s.job && !s.accounts[0].result)');
+    assert.equal(igScans,1);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile)).credentials.IG,igBlob.toString('base64'));
     await exec('sns.invoke("start","IG:example",false)');
     await until('sns.invoke("state").then(s=>!s.job && s.accounts[0]?.result?.counts?.added===1)');
     const igResult=await exec('sns.invoke("state")');
@@ -667,9 +710,11 @@ app.whenReady().then(async()=>{
     fs.rmSync(sample+'.blocked',{force:true});
     fs.writeFileSync(sample,JSON.stringify(['2026-11-22 16:00:00','2026-11-21 15:59:59','2026-11-21 16:00:00','2026-11-22 15:59:59']
       .map((date,index)=>[2,{tweet_id:String(701+index),author:{name:'range_example',id:'77'},content:'Range fixture '+index,date}])));
-    fs.copyFileSync(sample,sample+'.search');
+    const rangeSearch=sample+'.search.range_example';
+    fs.copyFileSync(sample,rangeSearch);
     await exec('sns.invoke("start","X:range_example",false)');
     await until('sns.invoke("state").then(s=>!s.job && s.accounts.find(a=>a.key==="X:range_example")?.result?.phase==="complete")');
+    stage='history';
     const rangedPosts=(await scan(path.join(fixture,'SNSDownloader'))).filter(post=>post.account==='range_example');
     assert.deepEqual(rangedPosts.map(post=>post.id).sort(),['703','704']);
     const rangeResult=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example').result;
@@ -677,18 +722,79 @@ app.whenReady().then(async()=>{
     assert.equal(rangeResult.counts.skipped,0,'Signed date-range search must not re-save posts a second time');
     assert.equal(rangeResult.counts.failed,0);
     assert.equal(rangeResult.counts.limited,0);
-    await archive({platform:'X',account:'range_example',accountId:'77',id:'701',kind:'post',
+    const retrySelector='[data-account-retry="X:range_example"]';
+    const btnRetry='document.querySelector('+JSON.stringify(retrySelector)+')';
+    await until(btnRetry+'?.disabled');
+    const root=path.join(fixture,'SNSDownloader');
+    const outside=(await archive({platform:'X',account:'range_example',accountId:'77',id:'701',kind:'post',
       date:'2026-11-22T16:00:00Z',text:'Previously archived outside the date range',expected:1,media:[]},
-      {root:path.join(fixture,'SNSDownloader'),signal:new AbortController().signal});
-    await exec('sns.invoke("start","X:range_example",true)');
-    await until('sns.invoke("state").then(s=>!s.job)');
-    const afterRetry=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example');
-    assert.equal(afterRetry.result.counts.limited,0,'Retry must not count gaps outside the selected dates');
-    assert.equal((await scan(path.join(fixture,'SNSDownloader'))).find(post=>post.account==='range_example' && post.id==='701').missing,1);
+      {root,signal:new AbortController().signal})).record;
+    const outsideFile=path.join(outside.folder,'metadata.json');
+    const outsideBefore=fs.readFileSync(outsideFile);
+    const ids=async()=> (await scan(root)).filter(p=>p.accountId==='77').map(p=>p.id).sort();
+    const beforeIds=await ids();
+    const oldFetch=global.fetch,originalRows=fs.readFileSync(sample);
+    let retryTransfers=0,release;
+    global.fetch=async url=>{
+      retryTransfers++;
+      assert.equal(String(url),'https://pbs.twimg.com/media/retry.png?name=orig');
+      await new Promise(resolve=>{release=resolve;});
+      return new Response(png,{headers:{'content-type':'image/png','content-length':String(png.length)}});
+    };
+    try{
+      await exec('sns.invoke("start","X:range_example",true)');
+      await until('sns.invoke("state").then(s=>!s.job)');
+      const afterRetry=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example');
+      assert.equal(afterRetry.result.reason,'no-retry-items');
+      assert.equal(afterRetry.result.counts.limited,0);
+      assert.equal(afterRetry.result.success,rangeResult.success);
+      assert.deepEqual(fs.readFileSync(outsideFile),outsideBefore);
+      assert.deepEqual(await ids(),beforeIds);
+      assert.equal(retryTransfers,0);
+
+      await archive({platform:'X',account:'range_example',accountId:'77',id:'707',kind:'post',
+        date:'2026-11-22T09:00:00Z',text:'Retry target',expected:1,media:[]},{root});
+      const retryRows=JSON.stringify(['707','708'].map(tweet_id=>[3,'https://pbs.twimg.com/media/retry.png',{
+        tweet_id,author:{name:'range_example',id:'77'},content:'Retry target',date:'2026-11-22 09:00:00',
+        description:'ALT',extension:'png',width:1,height:1,count:1
+      }]));
+      fs.writeFileSync(sample,retryRows);
+      fs.writeFileSync(rangeSearch,retryRows);
+      await exec('sns.invoke("retry-index")');
+      await until(btnRetry+'?.disabled===false');
+      const size=win.getSize();
+      win.setSize(820,size[1]);
+      for(const [lang,label] of [['en','Retry Missing Items'],['ja','未完了分のみ再試行'],['zh-Hant','只補缺漏']]){
+        await exec(`(()=>{const el=document.querySelector('#language');el.value=${JSON.stringify(lang)};el.dispatchEvent(new Event('change'));})()`);
+        await until(btnRetry+'.textContent==='+JSON.stringify(label));
+        assert.ok(await exec(`(()=>{const b=${btnRetry};return !b.disabled && b.scrollWidth<=b.clientWidth && b.getBoundingClientRect().right<=innerWidth;})()`));
+      }
+      win.setSize(...size);
+      await exec(btnRetry+'.click()');
+      await until('sns.invoke("state").then(s=>s.job?.retry===true && s.job.active==="X:range_example")');
+      await until(btnRetry+'.disabled && document.querySelector("#update-all").disabled');
+      await assert.rejects(exec('sns.invoke("delete-posts",["untrusted"])'),/busy/);
+      for(let i=0;!release && i<100;i++)await new Promise(resolve=>setTimeout(resolve,25));
+      assert.ok(release);
+      release();
+      await until('sns.invoke("state").then(s=>!s.operation.busy)');
+      await until(btnRetry+'.disabled && !document.querySelector("#update-all").disabled');
+      assert.deepEqual(await ids(),[...beforeIds,'707'].sort());
+      assert.equal(retryTransfers,1);
+      assert.equal((await scan(root)).find(p=>p.accountId==='77' && p.id==='707').missing,0);
+      assert.deepEqual(fs.readFileSync(outsideFile),outsideBefore);
+    }finally{
+      release?.();
+      global.fetch=oldFetch;
+      fs.writeFileSync(sample,originalRows);
+    }
     await exec("sns.invoke('save-account','X','range_example','2018-09-01','X:range_example','2018-09-30')");
+    const changed=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example').result;
+    assert.equal(changed.rangeChanged,true);
+    assert.equal(changed.success,rangeResult.success);
     fs.rmSync(sample+'.search-url',{force:true});
     fs.writeFileSync(sample+'.timeline-limited','');
-    fs.writeFileSync(sample+'.search',JSON.stringify(['2018-08-31 15:59:59','2018-09-30 00:49:56','2018-09-30 16:00:00']
+    fs.writeFileSync(rangeSearch,JSON.stringify(['2018-08-31 15:59:59','2018-09-30 00:49:56','2018-09-30 16:00:00']
       .map((date,index)=>[2,{tweet_id:String(801+index),author:{name:'range_example',id:'77'},content:'Historical fixture '+index,date}])));
     await exec('sns.invoke("start","X:range_example",false)');
     await until('sns.invoke("state").then(s=>!s.job)');
@@ -700,14 +806,14 @@ app.whenReady().then(async()=>{
     assert.deepEqual(historical.map(post=>post.id),['802']);
     const historicalState=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example');
     assert.equal(historicalState.result.counts.added,1);
-    fs.writeFileSync(sample+'.search','[]');
+    fs.writeFileSync(rangeSearch,'[]');
     await exec('sns.invoke("start","X:range_example",false)');
     await until('sns.invoke("state").then(s=>!s.job)');
     const empty=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example').result;
     assert.equal(empty.phase,'failed');
     assert.ok(empty.reasons.includes('x-date-unverified'));
     assert.equal(empty.success,historicalState.result.success);
-    fs.writeFileSync(sample+'.search',JSON.stringify([
+    fs.writeFileSync(rangeSearch,JSON.stringify([
       [2,{tweet_id:'804',author:{name:'range_example',id:'77'},content:'Before 429',date:'2018-09-28 00:00:00'}],
       [-1,{error:'AbortExtraction',message:'Rate limit exceeded'}]
     ]));
@@ -745,7 +851,7 @@ app.whenReady().then(async()=>{
     await exec("sns.invoke('save-account','X','range_example',null,'X:range_example',null)");
     const date=new Date(Date.now()+8*3600000).toISOString().slice(0,7)+'-01T00:00:00.000Z';
     const oldRow=[2,{tweet_id:'805',author:{name:'range_example',id:'77'},content:'Search-only fixture',date}];
-    fs.writeFileSync(sample+'.search',JSON.stringify([oldRow,[-1,{message:'Rate limit exceeded'}]]));
+    fs.writeFileSync(rangeSearch,JSON.stringify([oldRow,[-1,{message:'Rate limit exceeded'}]]));
     await exec('sns.invoke("start","X:range_example",false)');
     await stopDuringCooldown();
     const stateAfter=async()=>(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:range_example').result;
@@ -762,7 +868,13 @@ app.whenReady().then(async()=>{
       content:'Historical search-only post',date:'2018-09-30 11:00:00'}]]));
     await exec('sns.invoke("start","X:range_example",false)');
     await until('sns.invoke("state").then(s=>!s.job)');
-    assert.equal((await stateAfter()).xHistory.state,'searched');
+    const withKnownGap=await stateAfter();
+    assert.equal(new URL(fs.readFileSync(sample+'.search-url','utf8')).searchParams.get('q'),
+      'from:range_example since:2006-03-20 until:2006-04-01','All-range search must cross empty months to the X floor');
+    assert.equal(withKnownGap.phase,'partial');
+    assert.equal(withKnownGap.xHistory.state,'pending');
+    assert.ok(withKnownGap.reasons.includes('history-pending'));
+    assert.ok(withKnownGap.postIssues.some(item=>item.url?.endsWith('/701')));
     assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(p=>p.id==='806'));
     // Verify since-only X accounts backfill older posts back to the since floor instead of stopping at the timeline cap.
     const recentSince=new Date(Date.now()-35*86400000).toISOString().slice(0,10);
@@ -771,7 +883,7 @@ app.whenReady().then(async()=>{
     fs.rmSync(sample+'.auto-old',{force:true});
     fs.writeFileSync(sample,JSON.stringify([[2,{tweet_id:'901',author:{name:'since_only',id:'88'},
       content:'Timeline post',date:new Date(Date.now()-86400000).toISOString().slice(0,19).replace('T',' ')}]]));
-    fs.writeFileSync(sample+'.search',JSON.stringify([[2,{tweet_id:'902',author:{name:'since_only',id:'88'},
+    fs.writeFileSync(sample+'.search.since_only',JSON.stringify([[2,{tweet_id:'902',author:{name:'since_only',id:'88'},
       content:'Backfilled since-only post',date:oldSinceDate.slice(0,19).replace('T',' ')}]]));
     await exec('sns.invoke("start","X:since_only",false)');
     await until('sns.invoke("state").then(s=>!s.job)');
@@ -780,18 +892,24 @@ app.whenReady().then(async()=>{
     assert.equal(sinceOnlyState.xHistory.state,'searched');
     assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(p=>p.id==='902'));
     // Verify timeline rate-limit waits out cooldown and actually retries /tweets (H2).
-    process.env.SNS_X_COOLDOWN_MS='150';
+    testCooldown=300;
     try{
       await exec(`sns.invoke('save-account','X','timeline_retry',${JSON.stringify(recentSince)},null,null)`);
-      fs.writeFileSync(sample+'.search','[]');
+      fs.writeFileSync(sample+'.search.timeline_retry','[]');
       fs.writeFileSync(sample+'.timeline-count','0');
       fs.writeFileSync(sample+'.timeline-limited','1');
       await exec('sns.invoke("start","X:timeline_retry",false)');
+      await until('sns.invoke("state").then(s=>s.job?.phase==="cooldown")');
+      for(let i=0;i<100 && Number(fs.readFileSync(sample+'.timeline-count','utf8'))<2;i++){
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      await until('sns.invoke("state").then(s=>s.job?.phase==="cooldown" && s.job.cooldown?.accountKey==="X:timeline_retry")');
+      assert.ok(Number(fs.readFileSync(sample+'.timeline-count','utf8'))>=2);
+      await exec('sns.invoke("control","stop")');
       await until('sns.invoke("state").then(s=>!s.job)');
       const stillLimited=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:timeline_retry').result;
-      assert.equal(Number(fs.readFileSync(sample+'.timeline-count','utf8')),2,'Timeline rate-limit must retry /tweets after cooldown');
-      assert.notEqual(stillLimited.phase,'complete','Repeated timeline rate-limit must never report complete');
-      assert.ok(stillLimited.reasons.includes('rate-limit'));
+      assert.equal(stillLimited.phase,'stopped');
+      assert.equal(stillLimited.xHistory.state,'pending');
 
       fs.rmSync(sample+'.timeline-limited',{force:true});
       fs.writeFileSync(sample+'.timeline-count','0');
@@ -810,7 +928,7 @@ app.whenReady().then(async()=>{
       assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(p=>p.id==='903'));
 
       // H-01 & H-02: First attempt returns an old pinned post + partial post 905 before 429;
-      // retry returns only recent post 905 with richer text -> must re-archive 905 AND still run scanHistory for gap post 906.
+      // retry revises confirmed empty text (905), fills an unknown (907), and must still backfill 906.
       await exec(`sns.invoke('save-account','X','timeline_merge',${JSON.stringify(recentSince)},null,null)`);
       fs.writeFileSync(sample+'.timeline-count','0');
       const recentTs=new Date(Date.now()-86400000).toISOString().slice(0,19).replace('T',' ');
@@ -819,19 +937,21 @@ app.whenReady().then(async()=>{
       fs.writeFileSync(sample+'.timeline-first',JSON.stringify([
         [2,{tweet_id:'9040',author:{name:'timeline_merge',id:'92'},content:'Pinned old tweet',date:pinnedOldTs}],
         [2,{tweet_id:'905',author:{name:'timeline_merge',id:'92'},content:'',date:recentTs}],
+        [2,{tweet_id:'907',author:{name:'timeline_merge',id:'92'},date:recentTs}],
         [-1,{error:'AbortExtraction',message:'Rate limit exceeded'}]
       ]));
       fs.writeFileSync(sample,JSON.stringify([
-        [2,{tweet_id:'905',author:{name:'timeline_merge',id:'92'},content:'Enriched after retry',date:recentTs}]
+        [2,{tweet_id:'905',author:{name:'timeline_merge',id:'92'},content:'Enriched after retry',date:recentTs}],
+        [2,{tweet_id:'907',author:{name:'timeline_merge',id:'92'},content:'First confirmed text',date:recentTs}]
       ]));
-      fs.writeFileSync(sample+'.search',JSON.stringify([
+      fs.writeFileSync(sample+'.search.timeline_merge',JSON.stringify([
         [2,{tweet_id:'906',author:{name:'timeline_merge',id:'92'},content:'Found by history backfill',date:midTs}]
       ]));
       await exec('sns.invoke("start","X:timeline_merge",false)');
       await until('sns.invoke("state").then(s=>!s.job)');
       const mergedResult=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:timeline_merge').result;
       assert.equal(mergedResult.phase,'complete',JSON.stringify(mergedResult));
-      assert.equal(mergedResult.counts.added,2,JSON.stringify(mergedResult));
+      assert.equal(mergedResult.counts.added,3,JSON.stringify(mergedResult));
       assert.equal(mergedResult.counts.versions,1,JSON.stringify(mergedResult));
       assert.equal(mergedResult.counts.skipped,0,JSON.stringify(mergedResult));
       assert.equal(mergedResult.counts.failed,0,JSON.stringify(mergedResult));
@@ -839,6 +959,9 @@ app.whenReady().then(async()=>{
       assert.deepEqual(mergedResult.postIssues,[]);
       const mergedArchive=await scan(path.join(fixture,'SNSDownloader'));
       assert.equal(mergedArchive.find(p=>p.id==='905')?.text,'Enriched after retry','Retry must re-archive richer data for already-seen post ID');
+      assert.equal(mergedArchive.find(p=>p.id==='905')?.versions[0]?.textState,'empty');
+      assert.equal(mergedArchive.find(p=>p.id==='907')?.text,'First confirmed text');
+      assert.equal(mergedArchive.find(p=>p.id==='907')?.versions.length,0);
       assert.ok(mergedArchive.some(p=>p.id==='906'),'Old pinned post from failed attempt must not skip history backfill');
 
       // H3-01: Successful first timeline with an old pinned post at index 0 must still backfill historical gaps.
@@ -847,7 +970,7 @@ app.whenReady().then(async()=>{
         [2,{tweet_id:'910',author:{name:'pinned_first',id:'93'},content:'Pinned old tweet',date:pinnedOldTs}],
         [2,{tweet_id:'911',author:{name:'pinned_first',id:'93'},content:'Recent tweet',date:recentTs}]
       ]));
-      fs.writeFileSync(sample+'.search',JSON.stringify([
+      fs.writeFileSync(sample+'.search.pinned_first',JSON.stringify([
         [2,{tweet_id:'912',author:{name:'pinned_first',id:'93'},content:'Backfilled despite pinned old tweet',date:midTs}]
       ]));
       await exec('sns.invoke("start","X:pinned_first",false)');
@@ -858,7 +981,8 @@ app.whenReady().then(async()=>{
       assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(p=>p.id==='912'),'Pinned old post at index 0 must not skip history backfill');
 
       // M-01: Pause spanning cooldown expiry must clear stale xHistory.until and hold retry until resumed.
-      process.env.SNS_X_COOLDOWN_MS='200';
+      testCooldown=500; // Allow several 100 ms IPC polls to observe cooldown before pausing.
+      fs.rmSync(sample+'.search-url',{force:true});
       fs.writeFileSync(sample+'.timeline-count','0');
       fs.writeFileSync(sample+'.timeline-limited-once','1');
       fs.writeFileSync(sample,JSON.stringify([
@@ -878,9 +1002,11 @@ app.whenReady().then(async()=>{
       const resumedResult=(await exec('sns.invoke("state")')).accounts.find(a=>a.key==='X:timeline_retry').result;
       assert.equal(Number(fs.readFileSync(sample+'.timeline-count','utf8')),2);
       assert.equal(resumedResult.phase,'complete',JSON.stringify(resumedResult));
-      assert.ok((await scan(path.join(fixture,'SNSDownloader'))).some(p=>p.id==='907'));
+      assert.equal(resumedResult.xHistory.state,'searched');
+      assert.match(new URL(fs.readFileSync(sample+'.search-url','utf8')).searchParams.get('q'),/^from:timeline_retry /);
+      assert.ok((await scan(root)).some(p=>p.accountId==='91' && p.id==='907' && p.text==='After pause resume'));
     }finally{
-      delete process.env.SNS_X_COOLDOWN_MS;
+      testCooldown=900000;
       fs.rmSync(sample+'.timeline-limited',{force:true});
       fs.rmSync(sample+'.timeline-limited-once',{force:true});
       fs.rmSync(sample+'.timeline-first',{force:true});
@@ -889,10 +1015,8 @@ app.whenReady().then(async()=>{
     }
     console.log('SNS desktop: all-range, since-only X search, and timeline cooldown retry passed.');
     console.log('SNS desktop: prior flows, signed-in Instagram Web, and X historical date search passed.');
-  } catch(error){console.error(error);process.exitCode=1;}
-  finally{
-    clearTimeout(timeout);
-    app.exit(process.exitCode||0);
-    fs.rmSync(fixture,{recursive:true,force:true,maxRetries:3,retryDelay:50});
+    await finishSmoke(0);
+  }catch(error){
+    await finishSmoke(1,error.message==='timeout'?'timeout':error.code==='ERR_ASSERTION'?'assertion':'failed');
   }
-});
+}).catch(()=>finishSmoke(1));

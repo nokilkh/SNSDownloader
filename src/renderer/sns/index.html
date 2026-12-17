@@ -6,6 +6,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src sns-media:; media-src sns-media:; base-uri 'none'; form-action 'none'">
 <title>SNS Downloader</title>
 <link rel="stylesheet" href="styles.css">
+<script defer src="uiText.js"></script>
 <script defer src="app.js"></script>
 </head>
 <body>
@@ -16,7 +17,7 @@
     <button data-tab="library" aria-pressed="false" data-t>已下載內容</button>
     <button data-tab="settings" aria-pressed="false" data-t>設定</button>
   </nav>
-  <select id="language" aria-label="Language"><option value="zh-Hant">繁體中文</option><option value="en">English</option><option value="ja">日本語</option></select>
+  <select id="language"><option value="zh-Hant">繁體中文</option><option value="en">English</option><option value="ja">日本語</option></select>
 </header>
 <main>
   <p id="notice" role="status" hidden></p>
@@ -132,14 +133,15 @@
 <dialog id="x-paste-dialog" aria-labelledby="x-paste-title">
   <form id="x-paste-form" autocomplete="off">
     <h2 id="x-paste-title" data-t>貼上 X 登入資料</h2>
-    <p class="hint" data-t>在 Chrome 登入 x.com，開啟開發人員工具 → Application → Storage → Cookies → https://x.com。按 Name 尋找 auth_token 與 ct0，分別複製 Value，貼入下方同名欄位，再按「儲存並測試讀取」。</p>
+    <p class="hint" data-t>在 Chrome 登入 x.com，開啟開發人員工具 → Application → Storage → Cookies → https://x.com。按 Name 尋找 auth_token 與 ct0，分別複製 Value，貼入下方同名欄位，再按「驗證並儲存」。</p>
+    <p class="hint" data-t>登入資料通過驗證後才會儲存。驗證失敗時，原有登入資料會保留。</p>
     <fieldset>
       <label>auth_token<input id="x-auth-token" type="password" required spellcheck="false" autofocus></label>
       <label>ct0<input id="x-csrf-token" type="password" required spellcheck="false"></label>
     </fieldset>
     <p id="x-paste-error" class="warning" role="alert" hidden></p>
     <div class="actions">
-      <button id="x-paste-submit" class="primary" data-t>儲存並測試讀取</button>
+      <button id="x-paste-submit" class="primary" data-t>驗證並儲存</button>
       <button id="x-paste-cancel" type="button" data-t>取消</button>
     </div>
   </form>

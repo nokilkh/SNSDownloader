@@ -1,5 +1,9 @@
 const {setTimeout:delay}=require('node:timers/promises');
-const {decode,mediaURL,normalize}=require('./sources');
+const {mapLimit}=require('./concurrency');
+const {mergePost}=require('./contentMerge');
+const {decode,mediaURL,normalize,target}=require('./sources');
+const {listingCoverage}=require('./coverage');
+const fullScan={requireEnd:true,allowKnownCutoff:false,allowDateCutoff:false};
 
 const origin='https://www.instagram.com';
 const timelineField='xdt_api__v1__feed__user_timeline_graphql_connection';
@@ -112,7 +116,7 @@ function graphqlConnection(payload) {
     const value=queue.shift();
     if(!value || typeof value!=='object' || seen.has(value))continue;
     seen.add(value);
-    if(Array.isArray(value.edges) && typeof value.page_info?.has_next_page==='boolean')return value;
+    if(Array.isArray(value.edges))return value;
     if(seen.size>40)break;
     for(const child of Object.values(value))if(child && typeof child==='object')queue.push(child);
   }
@@ -137,34 +141,40 @@ function bestVariant(item) {
   const variants=choices.filter(choice=>mediaURL(choice?.url)).sort((a,b)=>(b.width*b.height||0)-(a.width*a.height||0));
   if(!variants.length)return null;
   const [best]=variants;
-  return {url:best.url,width:best.width,height:best.height,ext:video?'mp4':'jpg',fallback:variants.slice(1).map(choice=>choice.url)};
+  return {variants:video?variants:undefined,hasAudio:item.has_audio,url:best.url,width:best.width,height:best.height,ext:video?'mp4':'jpg',fallback:variants.slice(1).map(choice=>choice.url)};
 }
 
+const mediaId=node=>String(node?.pk || String(node?.id||'').split('_')[0]);
+const ownerId=user=>user?.pk && user?.id && String(user.pk)!==String(user.id)?'':String(user?.pk || user?.id || '');
+function matchesOwner(user,account) {
+  return ownerId(user)===account.accountId && (!user?.username ||
+    String(user.username).toLowerCase()===account.handle.toLowerCase());
+}
 function storyRows(reel,account,highlight) {
-  const owner=reel?.user||{};
-  const ownerId=String(owner.pk||owner.id||'');
-  const reelId=String(reel?.id||'').split(':').pop();
-  if(account.accountId && ownerId && ownerId!==String(account.accountId))return [];
-  const username=typeof owner.username==='string' && owner.username ? owner.username :
-    ownerId && ownerId===String(account.accountId) ? account.handle : '';
   const items=Array.isArray(reel?.items)?reel.items:[];
-  const rows=[];
+  const rows=[],failed=[];
+  const reelId=String(reel.id).split(':').pop();
   for(const [index,item] of items.entries()){
+    const id=mediaId(item);
+    if(!/^\d+$/.test(id)){failed.push({id:null,index,reason:'invalid-id'});continue;}
+    if(!matchesOwner(reel.user,account) || (item.user && !matchesOwner(item.user,account))){
+      failed.push({id,index,reason:'identity'});continue;
+    }
     const media=bestVariant(item);
-    const id=String(item?.pk||String(item?.id||'').split('_')[0]||'');
-    if(!media || !/^\d+$/.test(id))continue;
     const taken=new Date(Number(item.taken_at)*1000);
+    if(!media || !(Number(item.taken_at)>0 && Number.isFinite(+taken))){
+      failed.push({id,index,reason:media?'unknown-date':'invalid-media'});continue;
+    }
     rows.push([3,media.url,{
-      media_id:id,post_id:highlight && /^\d+$/.test(reelId)?reelId:id,
-      ...(highlight?{highlight_title:String(reel?.title||'')}:{}),
-      user:{pk:ownerId||String(account.accountId||''),username},
-      date:Number(item.taken_at)>0 && Number.isFinite(+taken)?taken.toISOString():null,
-      description:typeof item?.caption?.text==='string'?item.caption.text:'',
+      media_id:id,post_id:highlight?reelId:id,
+      ...(highlight?{highlight_title:String(reel.title||'')}:{}),
+      user:{pk:account.accountId,username:account.handle},date:taken.toISOString(),
+      description:item.caption?.text,sourceKind:'web',
       extension:media.ext,width:media.width,height:media.height,num:index+1,count:items.length,
-      _fallback:media.fallback
+      variants:media.variants,hasAudio:media.hasAudio,_fallback:media.fallback
     }]);
   }
-  return rows;
+  return {rows,seen:items.length,failed,skippedForeign:0};
 }
 
 function relayVariables(variables,params=[]) {
@@ -183,10 +193,6 @@ async function waitInterval(baseMs,signal) {
   if(!(baseMs>0))return;
   const jitter=Math.floor(Math.random()*Math.min(1000,Math.max(1,Math.floor(baseMs*0.4))));
   await delay(baseMs+jitter,undefined,{signal});
-}
-
-function isPinnedNode(node) {
-  return (Array.isArray(node?.timeline_pinned_user_ids) && node.timeline_pinned_user_ids.length>0) || Boolean(node?.is_pinned);
 }
 
 async function scanOpsFromHtml(session,html,signal,targetName) {
@@ -238,7 +244,7 @@ async function scanOpsFromHtml(session,html,signal,targetName) {
   }
   for(let index=1;index<hrefs.length && !hasTarget();index+=4){
     signal.throwIfAborted();
-    await Promise.all(hrefs.slice(index,index+4).map(scanOne));
+    await mapLimit(hrefs.slice(index,index+4),4,scanOne,{signal});
   }
 }
 
@@ -287,13 +293,14 @@ async function resolveOp(session,account,signal,op,{forceRefresh=false}={}) {
   return {docId:op.docId,params:op.params,fromCache:false};
 }
 
-async function openSession(account,jar,signal,{fetcher,userAgent,sessionBox,opCache}) {
-  if(sessionBox?.current && sessionBox.jar===jar && sessionBox.handle===account.handle.toLowerCase()){
+async function openSession(account,jar,signal,{fetcher=fetch,userAgent,sessionBox,opCache}={}) {
+  const handle=account?.handle?.toLowerCase() || '';
+  if(sessionBox?.current && sessionBox.jar===jar && sessionBox.handle===handle){
     if(opCache)sessionBox.current.opCache=opCache;
     return sessionBox.current;
   }
-  if(!/^[a-z\d_][a-z\d_.]{0,29}$/i.test(account.handle))throw new Error(invalid);
-  const cookies=igCookies(jar);
+  if(account && !/^[a-z\d_][a-z\d_.]{0,29}$/i.test(handle))throw new Error(invalid);
+  const cookies=igCookies(jar || '');
   if(!cookies.get('sessionid') || !cookies.get('csrftoken'))throw new Error('access');
   const headers=()=>({
     accept:'*/*',...(userAgent?{'user-agent':userAgent}:{}),
@@ -304,11 +311,11 @@ async function openSession(account,jar,signal,{fetcher,userAgent,sessionBox,opCa
   const tokens={
     fb_dtsg:home.match(/"DTSGInitialData",\[\],\{[^{}]*"token":"([^"]+)"/)?.[1],
     lsd:home.match(/"LSD",\[\],\{[^{}]*"token":"([^"]+)"/)?.[1],
-    av:home.match(/"IG_USER_EIMU":"?(\d+)/)?.[1]
+    av:home.match(/"IG_USER_EIMU"\s*:\s*("?)(0|[1-9]\d*)\1(?=\s*[,}])/)?.[2]
   };
   if(tokens.av==='0')throw new Error('access');
   if(Object.values(tokens).some(value=>!value))throw new Error(bootstrapFailure);
-  const session={cookies,headers,tokens,fetcher,jar,handle:account.handle.toLowerCase(),home,ops:new Map(),scannedBundles:new Set(),scannedHome:false,scannedProfile:false,opCache};
+  const session={cookies,headers,tokens,fetcher,jar,handle,home,ops:new Map(),scannedBundles:new Set(),scannedHome:false,scannedProfile:false,opCache};
   if(sessionBox)Object.assign(sessionBox,{jar,handle:session.handle,current:session});
   return session;
 }
@@ -327,7 +334,7 @@ async function graphqlPage(session,account,signal,stage,docId,variables) {
 async function apiGet(session,account,signal,url,stage) {
   if(!session.cookies.get('sessionid') || !session.cookies.get('csrftoken'))throw new Error('access');
   const raw=await readResponse(session.fetcher,url,{headers:{...session.headers(),'x-ig-app-id':appId,'x-asbd-id':asbdId,
-    'x-requested-with':'XMLHttpRequest',referer:origin+'/'+account.handle+'/'}},signal,session.cookies,stage);
+    'x-requested-with':'XMLHttpRequest',referer:account.referer || origin+'/'+account.handle+'/'}},signal,session.cookies,stage);
   try{return decode(raw.replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/,''));}
   catch{throw new Error(stage);}
 }
@@ -335,6 +342,7 @@ async function apiGet(session,account,signal,url,stage) {
 function rowsForNode(node,account) {
   const postId=String(node?.pk || '');
   const ownerId=String(node?.user?.pk || node?.user?.id || '');
+  if(node?.user?.id && String(node.user.id)!==ownerId)return [];
   const owner=node?.user?.username;
   if(!/^\d+$/.test(postId) || !/^\d+$/.test(ownerId) || !/^[\w-]+$/.test(node?.code || '') ||
     typeof owner!=='string' || owner.toLowerCase()!==account.handle.toLowerCase() ||
@@ -345,7 +353,7 @@ function rowsForNode(node,account) {
   const taken=new Date(Number(node.taken_at)*1000);
   const base={post_id:postId,post_shortcode:node.code,user:{pk:ownerId,username:owner},
     date:Number(node.taken_at)>0 && Number.isFinite(+taken)?taken.toISOString():null,
-    description:typeof node.caption?.text==='string'?node.caption.text:'',
+    description:node.caption?.text,sourceKind:'web',
     count:Math.max(children.length,Number(node.carousel_media_count)||0)};
   const rows=[[2,base]];
   for(const [index,child] of children.entries()){
@@ -357,7 +365,7 @@ function rowsForNode(node,account) {
     const variants=choices.filter(item=>mediaURL(item?.url)).sort((a,b)=>(b.width*b.height||0)-(a.width*a.height||0));
     if(!variants.length)continue;
     const [best]=variants;
-    rows.push([3,best.url,{...base,media_id:mediaId,num:index+1,extension:type===2?'mp4':'jpg',
+    rows.push([3,best.url,{...base,media_id:mediaId,num:index+1,extension:type===2?'mp4':'jpg',variants:type===2?variants:undefined,hasAudio:child.has_audio,
       width:best.width,height:best.height,_fallback:variants.slice(1).map(item=>item.url)}]);
   }
   return rows;
@@ -369,7 +377,7 @@ function isForeignCollabNode(node,account,hasVerifiedOwnPosts) {
   const owner=node?.user?.username;
   if(!/^\d+$/.test(postId) || !/^\d+$/.test(ownerId) || !/^[\w-]+$/.test(node?.code || '') || typeof owner!=='string')return false;
   const foreignOwner=owner.toLowerCase()!==account.handle.toLowerCase() || (Boolean(account.accountId) && account.accountId!==ownerId);
-  if(!foreignOwner)return false;
+  if(!foreignOwner || (account.accountId && (account.accountId===ownerId || owner.toLowerCase()===account.handle.toLowerCase())))return false;
   const coauthors=Array.isArray(node.coauthor_producers)?node.coauthor_producers:[];
   const listedCoauthor=coauthors.some(coauthor=>{
     const coId=String(coauthor?.pk || coauthor?.id || '');
@@ -379,27 +387,31 @@ function isForeignCollabNode(node,account,hasVerifiedOwnPosts) {
   return listedCoauthor || hasVerifiedOwnPosts;
 }
 
-async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=fetch,interval=DEFAULT_INTERVAL_MS,userAgent,onScan,onPage,sessionBox,opCache,sinceMs,knownCompleteIds}={}) {
+async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=fetch,interval=DEFAULT_INTERVAL_MS,userAgent,onScan,onPage,sessionBox,opCache,coveragePolicy=fullScan}={}) {
   const posts=new Map();
   const issues=new Set();
-  let cursor,pages=0,stop='end',oldDateStreak=0,knownStreak=0;
+  let cursor,pages=0,stop='end',failed=0,authenticatedEvidence=false;
   const cursors=new Set();
-  const seenCollabs=new Set();
+  const seenCollabs=new Set(),failedIds=new Set();
   try{
     const session=await openSession(account,jar,signal,{fetcher,userAgent,sessionBox,opCache});
     while(true){
       if(pages)await waitInterval(interval,signal);
       const payload=await graphqlPage(session,account,signal,queryFailure,documentId,queryVariables(account.handle,cursor));
       assertPayload(payload);
+      // av is the signed-in actor from the session bootstrap, never the
+      // owner of the target timeline. Reject a session cleared by the query.
+      if(probe)authenticatedEvidence=/^[1-9]\d*$/.test(session.tokens.av) &&
+        Boolean(session.cookies.get('sessionid') && session.cookies.get('csrftoken'));
       const onlyLocationErrors=Array.isArray(payload?.errors) && payload.errors.every(error=>{
         const path=error?.path;
         return Array.isArray(path) && path.length===6 && path[0]===timelineField &&
           path[1]==='edges' && Number.isInteger(path[2]) && path[3]==='node' &&
           path[4]==='location' && path[5]==='profile_pic_url';
       });
-      if(payload?.errors && !onlyLocationErrors)throw new Error(queryFailure);
+      if(payload?.errors && !onlyLocationErrors)issues.add(queryFailure);
       const page=payload?.data?.[timelineField];
-      if(!Array.isArray(page?.edges) || typeof page.page_info?.has_next_page!=='boolean')throw new Error(queryFailure);
+      if(!Array.isArray(page?.edges))throw new Error(queryFailure);
       pages++;
       const parsedEdges=page.edges.map(edge=>({node:edge?.node,post:normalize(account,'posts',rowsForNode(edge?.node,account))[0] || null}));
       const hasVerifiedOwnPosts=posts.size>0 || parsedEdges.some(entry=>Boolean(entry.post));
@@ -412,6 +424,9 @@ async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=fetch,i
             if(!seenCollabs.has(collabId)){seenCollabs.add(collabId);freshCollabs++;}
             continue;
           }
+          const id=mediaId(node);
+          if(/^\d+$/.test(id))failedIds.add(id);
+          else failed++;
           issues.add(identityFailure);
           continue;
         }
@@ -420,27 +435,24 @@ async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=fetch,i
           posts.set(post.id,post);
           pageFresh.push(post);
           fresh++;
+        }else{
+          markDirect([post]);
+          posts.set(post.id,mergePost(posts.get(post.id),post,{observedSequence:pages}));
         }
-        if(!probe && !isPinnedNode(node)){
-          if(Number.isFinite(sinceMs) && post.date){
-            const ts=Date.parse(post.date);
-            if(Number.isFinite(ts))oldDateStreak=ts<sinceMs ? oldDateStreak+1 : 0;
-          }
-          if(knownCompleteIds?.size){
-            knownStreak=knownCompleteIds.has(post.id) ? knownStreak+1 : 0;
-          }
+        if(!post.date || !post.media.length || post.expected>post.media.length){
+          failedIds.add(post.id);
+          issues.add(invalid);
         }
       }
       if(pageFresh.length && onPage)await onPage(pageFresh);
-      if(!fresh && !freshCollabs && (pages===1 || page.edges.length || page.page_info.has_next_page)){
+      if(typeof page.page_info?.has_next_page!=='boolean')throw new Error(queryFailure);
+      if(!fresh && !freshCollabs && (page.edges.length || page.page_info.has_next_page)){
         if(!posts.size && issues.has(identityFailure))throw new Error(identityFailure);
         stop='no-progress';
         throw new Error(pages===1?queryFailure:invalid);
       }
       if(!page.page_info.has_next_page)break;
       if(probe){stop='probe';break;}
-      if(Number.isFinite(sinceMs) && oldDateStreak>=3){stop='date-cutoff';break;}
-      if(knownCompleteIds?.size && pages>=1 && knownStreak>=12){stop='caught-up';break;}
       cursor=page.page_info.end_cursor;
       if(typeof cursor!=='string' || !cursor || cursors.has(cursor)){
         stop='invalid-cursor';
@@ -456,7 +468,10 @@ async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=fetch,i
   }finally{
     onScan?.({pages,posts:posts.size,stop:signal.aborted?'stopped':stop});
   }
-  return {posts:[...posts.values()],errors:[...issues]};
+  const errors=[...issues];
+  return {posts:[...posts.values()],errors,...(probe?{authenticatedEvidence}:{}),coverage:listingCoverage('posts',{
+    pages,stop,errors,resolved:[...posts.keys()].filter(id=>!failedIds.has(id)).length,
+    failed:failed+failedIds.size,failedIds:[...failedIds],skippedForeign:seenCollabs.size})};
 }
 
 function reelsVariables(userId,cursor) {
@@ -469,13 +484,21 @@ function reelsVariables(userId,cursor) {
   return result;
 }
 
-async function instagramWebReels(account,jar,signal,{probe=false,fetcher=fetch,interval=DEFAULT_INTERVAL_MS,userAgent,onScan,onPage,sessionBox,opCache,knownPosts,sinceMs,knownCompleteIds}={}) {
-  const posts=new Map();
+async function mediaInfo(session,account,signal,id,issue) {
+  const info=await apiGet(session,account,signal,origin+'/api/v1/media/'+id+'/info/',issue);
+  assertPayload(info);
+  const full=info?.items?.[0];
+  if(!full || mediaId(full)!==id || !/^\d+$/.test(ownerId(full.user)))throw new Error(issue);
+  return {...full,pk:id};
+}
+
+async function instagramWebReels(account,jar,signal,{probe=false,fetcher=fetch,interval=DEFAULT_INTERVAL_MS,userAgent,
+  onScan,onPage,sessionBox,opCache,knownPosts,coveragePolicy=fullScan}={}) {
+  const posts=new Map(),seenIds=new Set(),failedIds=new Map(),foreignIds=new Set();
   const issue=scopeIssue.reels;
-  const issues=new Set();
-  let cursor='',pages=0,stop='end',hydrated=0,oldDateStreak=0,knownStreak=0;
-  const cursors=new Set();
-  const seenReels=new Set();
+  const issues=new Set(),cursors=new Set();
+  let cursor='',pages=0,stop='end',hydrated=0,invalidIdCount=0;
+  const usable=post=>post?.date && post.media.length && !(post.expected>post.media.length);
   try{
     if(!/^\d+$/.test(account.accountId||''))throw new Error(issue);
     const session=await openSession(account,jar,signal,{fetcher,userAgent,sessionBox,opCache});
@@ -485,62 +508,66 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=fetch,i
       assertPayload(payload);
       const page=graphqlConnection(payload);
       if(!page)throw new Error(issue);
+      if(payload.errors?.length)issues.add(issue);
       pages++;
-      let fresh=0;
+      const before=seenIds.size;
       const pageFresh=[];
       for(const edge of page.edges){
-        const node=edge?.node?.media?.code ? edge.node.media : edge?.node;
-        const postId=String(node?.pk || String(node?.id||'').split('_')[0] || '');
-        if(!/^\d+$/.test(postId)){issues.add(issue);continue;}
-        if(!seenReels.has(postId)){seenReels.add(postId);fresh++;}
-        const ownerId=String(node?.user?.pk || node?.user?.id || '');
-        if(account.accountId && ownerId && ownerId!==String(account.accountId))continue;
-        let resolved=null;
-        if(knownPosts?.has(postId)){
-          resolved={...knownPosts.get(postId),kind:'reel'};
-          if(!posts.has(postId))posts.set(postId,resolved);
-        }else{
-          const directReady=Boolean(node?.taken_at) && (Number(node?.media_type)!==2 || Array.isArray(node?.video_versions));
-          let [post]=directReady ? normalize(account,'reels',rowsForNode({...node,pk:postId},account)) : [];
-          if(!post){
-            if(hydrated && interval>0)await waitInterval(Math.min(interval,800),signal);
-            hydrated++;
-            const info=await apiGet(session,account,signal,origin+'/api/v1/media/'+postId+'/info/',issue);
-            assertPayload(info);
-            const full=Array.isArray(info?.items)?info.items[0]:null;
-            const fullOwner=String(full?.user?.pk || full?.user?.id || '');
-            if(full && account.accountId && fullOwner && fullOwner!==String(account.accountId))continue;
-            if(full)[post]=normalize(account,'reels',rowsForNode(full,account));
+        const node=edge?.node?.media || edge?.node;
+        const id=mediaId(node);
+        if(!/^\d+$/.test(id)){invalidIdCount++;continue;}
+        seenIds.add(id);
+        const user=node?.user;
+        const owner=ownerId(user);
+        if(!matchesOwner(user,account)){
+          if(/^\d+$/.test(owner) && owner!==account.accountId &&
+             user?.username?.toLowerCase()!==account.handle.toLowerCase() && !posts.has(id) && !failedIds.has(id)){
+            foreignIds.add(id);
+          }else{
+            foreignIds.delete(id);
+            failedIds.set(id,issue);
           }
-          if(!post){issues.add(issue);continue;}
-          if(!posts.has(post.id)){markDirect([post]);posts.set(post.id,post);pageFresh.push(post);}
-          resolved=post;
+          continue;
         }
-        if(!probe && resolved && !isPinnedNode(node)){
-          if(Number.isFinite(sinceMs) && resolved.date){
-            const ts=Date.parse(resolved.date);
-            if(Number.isFinite(ts))oldDateStreak=ts<sinceMs ? oldDateStreak+1 : 0;
+        if(foreignIds.delete(id)){failedIds.set(id,issue);continue;}
+        if(posts.has(id) && !failedIds.has(id))continue;
+        try{
+          if(!/^[\w-]+$/.test(node.code||''))throw new Error(issue);
+          const known=knownPosts?.get(id);
+          let post;
+          if(usable(known) && known.id===id && known.accountId===owner &&
+             known.account.toLowerCase()===account.handle.toLowerCase() && known.url?.endsWith('/'+node.code+'/')){
+            const [current]=normalize(account,'reels',rowsForNode({...node,pk:id},account));
+            post=current?mergePost(known,current,{observedSequence:pages}):{...known,kind:'reel'};
+          }else{
+            [post]=normalize(account,'reels',rowsForNode({...node,pk:id},account));
+            if(!usable(post)){
+              if(hydrated++)await waitInterval(Math.min(interval,800),signal);
+              const full=await mediaInfo(session,account,signal,id,issue);
+              if(!matchesOwner(full.user,account) || full.code!==node.code)throw new Error(issue);
+              [post]=normalize(account,'reels',rowsForNode(full,account));
+            }
           }
-          if(knownCompleteIds?.size){
-            knownStreak=knownCompleteIds.has(resolved.id) ? knownStreak+1 : 0;
-          }
+          if(!usable(post))throw new Error(issue);
+          markDirect([post]);
+          posts.set(id,post);
+          failedIds.delete(id);
+          if(!known)pageFresh.push(post);
+        }catch(error){
+          signal.throwIfAborted();
+          failedIds.set(id,error.message==='network'?'network':issue);
+          if(error.message==='rate-limit')throw error;
         }
         if(probe && posts.size)break;
       }
       if(pageFresh.length && onPage)await onPage(pageFresh);
-      if(!page.edges.length){
-        if(page.page_info.has_next_page){stop='no-progress';throw new Error(issue);}
-        break;
-      }
-      if(!fresh){stop='no-progress';throw new Error(issue);}
+      if(typeof page.page_info?.has_next_page!=='boolean')throw new Error(issue);
+      if(probe && (posts.size || page.page_info.has_next_page)){stop='probe';break;}
       if(!page.page_info.has_next_page)break;
-      if(probe){stop='probe';break;}
-      if(Number.isFinite(sinceMs) && oldDateStreak>=3){stop='date-cutoff';break;}
-      if(knownCompleteIds?.size && pages>=1 && knownStreak>=12){stop='caught-up';break;}
+      if(before===seenIds.size && !pageFresh.length){stop='no-progress';throw new Error(issue);}
       cursor=page.page_info.end_cursor;
       if(typeof cursor!=='string' || !cursor || cursors.has(cursor)){
-        stop='invalid-cursor';
-        throw new Error(issue);
+        stop='invalid-cursor';throw new Error(issue);
       }
       cursors.add(cursor);
     }
@@ -552,33 +579,37 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=fetch,i
   }finally{
     onScan?.({pages,posts:posts.size,stop:signal.aborted?'stopped':stop});
   }
-  if(posts.size && ['end','date-cutoff','caught-up'].includes(stop))issues.delete(issue);
-  return {posts:[...posts.values()],errors:[...issues]};
+  if(invalidIdCount || failedIds.size)issues.add(issue);
+  for(const error of failedIds.values())issues.add(error);
+  const errors=[...issues];
+  return {posts:[...posts.values()],errors,coverage:listingCoverage('reels',{pages,stop,errors,
+    seen:seenIds.size+invalidIdCount,resolved:[...posts.keys()].filter(id=>!failedIds.has(id)).length,
+    failed:failedIds.size+invalidIdCount,
+    failedIds:[...failedIds.keys()],skippedForeign:foreignIds.size})};
 }
 
-async function fetchStoriesConnection(session,account,signal,issue,op,reelIds,interval) {
-  const reels=[];
+async function fetchConnection(session,account,signal,issue,op,{interval,onPage,variables,connection}) {
   const cursors=new Set();
-  let cursor=null,pages=0;
+  let cursor=null;
   while(true){
-    if(pages && interval>0)await waitInterval(interval,signal);
-    const variables=relayVariables({
-      after:cursor,initial_reel_id:reelIds[0],reel_ids:reelIds,
-      first:Math.max(3,reelIds.length),last:2
-    },op.params);
-    const payload=await graphqlPage(session,account,signal,issue,op.docId,variables);
+    if(cursor)await waitInterval(interval,signal);
+    const payload=await graphqlPage(session,account,signal,issue,op.docId,relayVariables(variables(cursor),op.params));
     assertPayload(payload);
-    if(Array.isArray(payload?.errors) && payload.errors.length)throw new Error(issue);
-    const page=payload?.data?.xdt_api__v1__feed__reels_media__connection || graphqlConnection(payload);
-    if(!page)throw new Error(issue);
-    pages++;
-    for(const edge of page.edges)if(edge?.node)reels.push(edge.node);
-    if(!page.page_info.has_next_page)break;
+    const page=connection(payload);
+    if(!Array.isArray(page?.edges))throw new Error(issue);
+    await onPage(page.edges);
+    if(payload.errors?.length || typeof page.page_info?.has_next_page!=='boolean')throw new Error(issue);
+    if(!page.page_info.has_next_page)return;
     cursor=page.page_info.end_cursor;
-    if(typeof cursor!=='string' || !cursor || cursors.has(cursor))throw new Error(issue);
+    if(!page.edges.length || typeof cursor!=='string' || !cursor || cursors.has(cursor))throw new Error(issue);
     cursors.add(cursor);
   }
-  return reels;
+}
+
+async function fetchHighlightsTray(session,account,signal,op,{interval,onPage}) {
+  return fetchConnection(session,account,signal,scopeIssue.highlight,op,{interval,onPage,
+    variables:after=>({user_id:account.accountId,...(after?{after}:{})}),
+    connection:payload=>payload?.data?.highlights});
 }
 
 async function runWithOpRetry(session,account,signal,opDef,issue,run) {
@@ -587,102 +618,154 @@ async function runWithOpRetry(session,account,signal,opDef,issue,run) {
     return await run(op);
   }catch(error){
     signal.throwIfAborted();
-    if(!op.fromCache || ['rate-limit','network','access','forbidden'].includes(error.message))throw error;
+    if(!op.fromCache || error.message!==issue)throw error;
     op=await resolveOp(session,account,signal,opDef,{forceRefresh:true});
     return await run(op);
   }
 }
 
 async function readStories(account,jar,signal,options,highlight) {
-  const issue=scopeIssue[highlight?'highlight':'story'];
-  const posts=[];
+  const scope=highlight?'highlight':'story',issue=scopeIssue[scope];
+  const posts=new Map(),issues=new Set(),failedIds=new Set(),titles=new Map();
   const interval=options.interval ?? DEFAULT_INTERVAL_MS;
-  let stop='end',seen=0;
+  let stop='end',seen=0,pages=0,failed=0,hydrated=0,resolved=0;
   try{
     if(!/^\d+$/.test(account.accountId||''))throw new Error(issue);
     const session=await openSession(account,jar,signal,options);
-    let reels=[];
-    if(!highlight){
-      reels=await runWithOpRetry(session,account,signal,storiesGalleryOp,issue,op=>
-        fetchStoriesConnection(session,account,signal,issue,op,[account.accountId],interval));
-    }else{
-      const trayPayload=await runWithOpRetry(session,account,signal,highlightsTrayOp,issue,async trayOp=>{
-        const payload=await graphqlPage(session,account,signal,issue,trayOp.docId,
-          relayVariables({user_id:account.accountId},trayOp.params));
-        assertPayload(payload);
-        if(Array.isArray(payload?.errors) && payload.errors.length)throw new Error(issue);
-        if(!Array.isArray(payload?.data?.highlights?.edges))throw new Error(issue);
-        return payload;
-      });
-      const edges=trayPayload.data.highlights.edges;
-      const titles=new Map();
-      const ids=[];
-      for(const edge of edges){
-        const item=edge?.node;
-        const id=String(item?.id||item?.reel_id||'');
-        if(!/^highlight:\d+$/.test(id))continue;
-        ids.push(id);
-        titles.set(id,item?.title);
-      }
-      if(ids.length){
-        for(let index=0;index<ids.length;index+=5){
-          if(index && interval>0)await waitInterval(Math.min(interval,1000),signal);
-          const batch=ids.slice(index,index+5);
-          const page=await runWithOpRetry(session,account,signal,storiesGalleryOp,issue,op=>
-            fetchStoriesConnection(session,account,signal,issue,op,batch,interval));
-          for(const reel of page){
-            const id=String(reel?.id||'');
-            if(!reel?.title && titles.has(id))reel.title=titles.get(id);
-            if(!reel?.user)reel.user={pk:account.accountId,username:account.handle};
-            reels.push(reel);
-          }
-        }
-      }
-    }
-    let hydrated=0;
-    for(const reel of reels){
-      const reelId=String(reel?.id||'').split(':').pop();
-      if(!reel?.user && reelId===String(account.accountId))reel.user={pk:account.accountId,username:account.handle};
-      const items=Array.isArray(reel?.items)?reel.items:[];
-      seen+=items.length;
-      const resolvedItems=[];
-      for(const item of items){
-        const variant=bestVariant(item);
-        const id=String(item?.pk||String(item?.id||'').split('_')[0]||'');
-        if(variant && !(Number(variant.width)>0 && Number(variant.height)>0) && /^\d+$/.test(id)){
+    const readReel=async reel=>{
+      if(!Array.isArray(reel.items)){issues.add(issue);return;}
+      const user=reel.user || {pk:account.accountId,username:account.handle};
+      if(!matchesOwner(user,account)){issues.add(issue);failed+=reel.items.length;seen+=reel.items.length;return;}
+      const fresh=[];
+      for(let item of reel.items){
+        seen++;
+        const id=mediaId(item),variant=bestVariant(item);
+        let limited=false;
+        if((!item?.user || matchesOwner(item.user,account)) && /^\d+$/.test(id) && (!variant || !(variant.width>0 && variant.height>0) || !item?.taken_at)){
           try{
-            if(hydrated && interval>0)await waitInterval(Math.min(interval,800),signal);
-            hydrated++;
-            const info=await apiGet(session,account,signal,origin+'/api/v1/media/'+id+'/info/',issue);
-            assertPayload(info);
-            const full=Array.isArray(info?.items)?info.items[0]:null;
-            const fullOwner=String(full?.user?.pk||full?.user?.id||'');
-            const fullVariant=full?bestVariant(full):null;
-            if(full && fullVariant && Number(fullVariant.width)>0 && Number(fullVariant.height)>0 && (!account.accountId || !fullOwner || fullOwner===String(account.accountId))){
-              resolvedItems.push(full);
-              continue;
-            }
+            if(hydrated++)await waitInterval(Math.min(interval,800),signal);
+            const full=await mediaInfo(session,account,signal,id,issue);
+            if(!matchesOwner(full.user,account))throw new Error(issue);
+            const better=bestVariant(full);
+            if(better && (!variant || (better.width>0 && better.height>0)))item={...full,caption:full.caption ?? item.caption,taken_at:full.taken_at||item.taken_at};
           }catch(error){
             signal.throwIfAborted();
-            if(error.message==='rate-limit')throw error;
+            limited=error.message==='rate-limit';
+            if(error.message==='network')issues.add('network');
           }
         }
-        resolvedItems.push(item);
+        const parsed=storyRows({...reel,user,items:[item]},account,highlight);
+        const [post]=markDirect(normalize(account,scope,parsed.rows));
+        if(!post || parsed.failed.length){
+          failed++;
+          if(/^\d+$/.test(id))failedIds.add(id);
+          issues.add(issue);
+        }else{
+          resolved++;
+          if(post.media.some(m=>!m.width || !m.height))issues.add(issue);
+          const old=posts.get(post.id);
+          if(old){
+            posts.set(post.id,mergePost(old,post,{observedSequence:resolved}));
+          }else{
+            posts.set(post.id,post);
+            fresh.push(post);
+          }
+        }
+        if(limited)throw new Error('rate-limit');
       }
-      const normalized=markDirect(normalize(account,highlight?'highlight':'story',storyRows({...reel,items:resolvedItems},account,highlight)));
-      posts.push(...normalized);
+      if(fresh.length)await options.onPage?.(fresh);
+    };
+    if(highlight){
+      try{
+        await runWithOpRetry(session,account,signal,highlightsTrayOp,issue,op=>
+          fetchHighlightsTray(session,account,signal,op,{interval,onPage:edges=>{
+            pages++;
+            for(const edge of edges){
+              const id=String(edge?.node?.id||edge?.node?.reel_id||'');
+              if(!/^highlight:\d+$/.test(id)){issues.add(issue);continue;}
+              titles.set(id,edge.node.title);
+            }
+          }}));
+      }catch(error){
+        signal.throwIfAborted();
+        if(!titles.size || ['rate-limit','network','access','forbidden'].includes(error.message))throw error;
+        issues.add(issue);
+        stop=issue;
+      }
     }
-    if(seen && !posts.length)throw new Error(issue);
+    const ids=highlight?[...titles.keys()]:[account.accountId];
+    for(let index=0;index<ids.length;index+=5){
+      if(index)await waitInterval(Math.min(interval,1000),signal);
+      const batch=ids.slice(index,index+5);
+      const returned=new Set();
+      await runWithOpRetry(session,account,signal,storiesGalleryOp,issue,op=>
+        fetchConnection(session,account,signal,issue,op,{interval,
+          variables:after=>({after,initial_reel_id:batch[0],reel_ids:batch,first:Math.max(3,batch.length),last:2}),
+          connection:payload=>payload?.data?.xdt_api__v1__feed__reels_media__connection || graphqlConnection(payload),
+          onPage:async edges=>{
+            pages++;
+            for(const edge of edges){
+              const reel=edge?.node,id=String(reel?.id||'');
+              if(!batch.includes(id)){issues.add(issue);continue;}
+              returned.add(id);
+              await readReel({...reel,title:reel.title || titles.get(id)});
+            }
+          }
+        }));
+      if(highlight && batch.some(id=>!returned.has(id)))issues.add(issue);
+    }
   }catch(error){
     signal.throwIfAborted();
     stop=['rate-limit','network'].includes(error.message)?error.message:issue;
-    return {posts,errors:[stop],scan:{posts:posts.length,stop}};
+    issues.add(stop);
   }
-  return {posts,errors:[],scan:{posts:posts.length,stop}};
+  const errors=[...issues];
+  options.onScan?.({posts:posts.size,pages,stop});
+  return {posts:[...posts.values()],errors,coverage:listingCoverage(scope,{
+    stop,errors,seen,pages,failed,resolved,failedIds:[...failedIds]})};
+}
+
+function linkedResult(post,errors=[]) {
+  if(post && (!post.date || !post.media.length || post.expected>post.media.length ||
+      post.media.some(m=>!m.width || !m.height)))errors.push('post-incomplete');
+  if(post && !errors.length)post={...post,sourceKind:'detail',contentVerified:true};
+  return {post,errors,coverage:listingCoverage('post',{resolved:post?1:0,failed:post?0:1,
+    stop:post?'end':'unverified',errors})};
+}
+
+function shortcodeId(code) {
+  const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  if(!/^[\w-]{1,32}$/.test(code))throw new Error(invalid);
+  let value=0n;
+  for(const char of code)value=value*64n+BigInt(alphabet.indexOf(char));
+  return String(value);
+}
+
+async function instagramWebLinkedPost(link,jar,signal,{fetcher=fetch,userAgent,sessionBox,accounts=[]}={}) {
+  try{
+    const id=shortcodeId(link.id);
+    const session=await openSession(null,jar,signal,{fetcher,userAgent,sessionBox});
+    const reel=link.url.includes('/reel/');
+    const referer=origin+(reel?'/reel/':'/p/')+link.id+'/';
+    const full=await mediaInfo(session,{referer},signal,id,queryFailure);
+    const name=full.user?.username;
+    if(full.code!==link.id || !/^[a-z\d_][a-z\d_.]{0,29}$/i.test(name||''))throw new Error(identityFailure);
+    const account=target('IG',name);
+    account.accountId=ownerId(full.user);
+    const known=link.account || accounts.find(a=>a.key===account.key || (a.platform==='IG' && a.accountId===account.accountId));
+    if(known && (known.handle.toLowerCase()!==account.handle.toLowerCase() ||
+      (known.accountId && known.accountId!==account.accountId)))throw new Error(identityFailure);
+    const [post]=markDirect(normalize(account,reel?'reels':'posts',rowsForNode(full,account)));
+    if(!post?.media.length || (reel && !post.media.some(m=>m.type==='video')))throw new Error(queryFailure);
+    return linkedResult({...post,url:referer});
+  }catch(error){
+    signal.throwIfAborted();
+    return linkedResult(null,[stopCodes.has(error.message)?error.message:invalid]);
+  }
 }
 
 async function instagramWebStory(account,storyId,jar,signal,{fetcher=fetch,userAgent,sessionBox}={}) {
-  if(!/^\d+$/.test(String(storyId||'')))return {post:null,errors:[invalid]};
+  if(!/^\d+$/.test(String(storyId||'')))return linkedResult(null,[invalid]);
   try{
     const session=await openSession(account,jar,signal,{fetcher,userAgent,sessionBox});
     const info=await apiGet(session,account,signal,origin+'/api/v1/media/'+storyId+'/info/',queryFailure);
@@ -694,23 +777,21 @@ async function instagramWebStory(account,storyId,jar,signal,{fetcher=fetch,userA
     const ownerName=typeof owner.username==='string'?owner.username:'';
     if(!/^\d+$/.test(ownerId) || ownerName.toLowerCase()!==account.handle.toLowerCase() ||
       (account.accountId && ownerId!==String(account.accountId)))throw new Error(identityFailure);
-    const [post]=markDirect(normalize(account,'story',storyRows({id:ownerId,user:owner,items:[full]},{...account,accountId:ownerId},false)));
+    const [post]=markDirect(normalize(account,'story',storyRows({id:ownerId,user:owner,items:[full]},{...account,accountId:ownerId},false).rows));
     if(!post || post.id!==String(storyId))throw new Error(queryFailure);
-    return {post,errors:[]};
+    return linkedResult(post);
   }catch(error){
     signal.throwIfAborted();
     const issue=stopCodes.has(error.message)?error.message:invalid;
-    return {post:null,errors:[issue]};
+    return linkedResult(null,[issue]);
   }
 }
 
 async function instagramWebScope(account,jar,signal,options={}) {
   const scope=options.scope;
   if(scope==='reels')return instagramWebReels(account,jar,signal,options);
-  if(scope!=='story' && scope!=='highlight')return {posts:[],errors:[invalid]};
-  const result=await readStories(account,jar,signal,options,scope==='highlight');
-  options.onScan?.({...result.scan,pages:result.scan.stop==='end'||result.posts.length?1:0});
-  return {posts:result.posts,errors:result.errors};
+  if(scope!=='story' && scope!=='highlight')return {posts:[],errors:[invalid],coverage:listingCoverage(scope,{stop:invalid})};
+  return readStories(account,jar,signal,options,scope==='highlight');
 }
 
-module.exports={instagramWebPosts,instagramWebScope,instagramWebStory};
+module.exports={instagramWebPosts,instagramWebScope,instagramWebStory,instagramWebLinkedPost,storyRows,shortcodeId};

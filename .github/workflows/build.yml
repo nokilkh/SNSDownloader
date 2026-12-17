@@ -1,68 +1,111 @@
 name: Build and Release
-
 on:
+  pull_request:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-mac:
-    runs-on: macos-latest
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'npm'
-      - run: npm ci
-      - run: npm run build:mac
-      - uses: actions/upload-artifact@v4
+          node-version: 22
+      - run: node scripts/check-release.js
+
+  validate:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          name: mac-build
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+      - run: python -m pip install yt-dlp==2026.08.19 gallery-dl==1.32.22
+      - if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+      - if: runner.os == 'macOS'
+        run: command -v ffprobe && command -v ffmpeg || brew install ffmpeg
+      - run: npm ci
+      - run: npm run check:release
+      - run: npm test
+      - run: npm run test:plugin
+        env:
+          SNS_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+      - run: npm run check:routes -- --system
+      - run: npm run test:desktop
+      - if: runner.os == 'Windows'
+        run: node scripts/prepare-windows-tools.js --verify-only
+      - if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
+        run: npm run build:win
+      - if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/v')
+        run: npm run build:mac
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: npm run check:packages
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ runner.os }}
           path: |
-            dist/*.dmg
-            dist/*.zip
+            dist/SNS-Downloader-*.dmg
+            dist/SNS-Downloader-*.zip
+            dist/SNS-Downloader-*.exe
+            dist/*-sha256.json
+          if-no-files-found: error
           retention-days: 1
 
-  build-win:
-    runs-on: windows-latest
+  verify:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'npm'
-      - run: npm ci
-      - run: npm run build:win
-      - uses: actions/upload-artifact@v4
+          node-version: 22
+      - uses: actions/download-artifact@v4
         with:
-          name: win-build
-          path: dist/*.exe
-          retention-days: 1
+          pattern: build-*
+          merge-multiple: true
+          path: release-files
+      - run: node scripts/check-release.js --artifacts
 
   release:
-    needs: [build-mac, build-win]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: mac-build
+          pattern: build-*
+          merge-multiple: true
           path: release-files
-      - uses: actions/download-artifact@v4
-        with:
-          name: win-build
-          path: release-files
-      - uses: softprops/action-gh-release@v1
-        if: startsWith(github.ref, 'refs/tags/v')
+      - uses: softprops/action-gh-release@v2
         with:
           name: SNS Downloader ${{ github.ref_name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             release-files/*.dmg
             release-files/*.zip
             release-files/*.exe
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

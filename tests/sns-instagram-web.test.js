@@ -48,7 +48,9 @@ test('returns a partial result for repeated cursors and stops on a login rejecti
   assert.equal(partial.posts.length,1);
   assert.deepEqual(partial.errors,['ig-web-unverified']);
   const denied=await instagramWebPosts(account,jar,signal,{fetcher:async()=>new Response('',{status:403})});
-  assert.deepEqual(denied,{posts:[],errors:['forbidden']});
+  assert.deepEqual(denied.posts,[]);
+  assert.deepEqual(denied.errors,['forbidden']);
+  assert.equal(denied.coverage.state,'unverified');
 });
 
 test('uses a rotated Instagram CSRF cookie and reports the exact failing stage',async()=>{
@@ -64,9 +66,13 @@ test('uses a rotated Instagram CSRF cookie and reports the exact failing stage',
     return new Response('<html>fixture unexpected response</html>');
   }});
   assert.equal(calls,2);
-  assert.deepEqual(result,{posts:[],errors:['ig-web-query']});
+  assert.deepEqual(result.posts,[]);
+  assert.deepEqual(result.errors,['ig-web-query']);
+  assert.equal(result.coverage.state,'unverified');
   const bootstrap=await instagramWebPosts(account,jar,signal,{fetcher:async()=>new Response('<html>fixture missing data</html>')});
-  assert.deepEqual(bootstrap,{posts:[],errors:['ig-web-bootstrap']});
+  assert.deepEqual(bootstrap.posts,[]);
+  assert.deepEqual(bootstrap.errors,['ig-web-bootstrap']);
+  assert.equal(bootstrap.coverage.state,'unverified');
 });
 
 test('full IG backup follows 109 pages while a login probe reads one',async()=>{
@@ -161,7 +167,9 @@ test('reuses one Instagram session for reels, stories and highlights via GraphQL
   assert.equal(hydrated.media[0].urls[0],'https://scontent.cdninstagram.com/best.mp4');
   assert.equal(hydrated.media[0].directBest,true);
   assert.equal(reels.posts.find(post=>post.id==='999999999999999919').kind,'reel');
-  assert.deepEqual(stories,{posts:[],errors:[]});
+  assert.deepEqual(stories.posts,[]);
+  assert.deepEqual(stories.errors,[]);
+  assert.equal(stories.coverage.state,'empty');
   assert.equal(highlights.errors.length,0);
   assert.equal(highlights.posts[0].url,'https://www.instagram.com/stories/example/77/');
   assert.equal(highlights.posts[0].media[0].urls[0],'https://scontent.cdninstagram.com/hl-best.mp4');
@@ -204,7 +212,9 @@ test('an empty extra Instagram list is success and a rejected list stays in that
   const owned={...account,accountId:'123'};
   const empty=await instagramWebScope(owned,jar,signal,{scope:'reels',interval:0,fetcher:async url=>String(url).endsWith('/')?
     new Response(home):Response.json({data:{fetch__XDTUserDict:{connection:{edges:[],page_info:{has_next_page:false}}}}})});
-  assert.deepEqual(empty,{posts:[],errors:[]});
+  assert.deepEqual(empty.posts,[]);
+  assert.deepEqual(empty.errors,[]);
+  assert.equal(empty.coverage.state,'empty');
   const denied=await instagramWebScope(owned,jar,signal,{scope:'story',fetcher:async url=>String(url).endsWith('/')?
     new Response(home):new Response('',{status:403})});
   assert.deepEqual(denied.posts,[]);
@@ -309,7 +319,8 @@ test('falls back to GraphQL story media when media info hydration fails',async()
     throw new Error('unexpected '+address);
   };
   const result=await instagramWebScope(owned,jar,signal,{scope:'story',fetcher,interval:0,sessionBox:{}});
-  assert.deepEqual(result.errors,[]);
+  assert.deepEqual(result.errors,['stories-unverified']);
+  assert.equal(result.coverage.state,'partial');
   assert.equal(result.posts.length,1);
   assert.equal(result.posts[0].id,'4039635806028350651');
   assert.equal(result.posts[0].media[0].width,0);
@@ -348,7 +359,7 @@ test('instagramWebStory fetches a single story by id and rejects mismatched owne
   assert.deepEqual(foreign.errors,['ig-web-identity']);
 });
 
-test('instagramWebPosts supports sinceMs early stop while skipping pinned old posts',async()=>{
+test('instagramWebPosts continues after three old posts to find a newer item on page 3',async()=>{
   const sinceSec=1795000000;
   let pages=0,summary;
   const pagePosts=[];
@@ -375,16 +386,16 @@ test('instagramWebPosts supports sinceMs early stop while skipping pinned old po
           makeNode(6,sinceSec-400)
         ],'c2'));
       }
-      throw new Error('should not fetch page 3 after date-cutoff');
+      return Response.json(page([makeNode(7,sinceSec+500)],null));
     }
   });
   assert.deepEqual(result.errors,[]);
-  assert.equal(pages,2);
-  assert.equal(summary.stop,'date-cutoff');
-  assert.deepEqual(pagePosts,[['1','2','3','4'],['5','6']]);
+  assert.equal(pages,3);
+  assert.equal(summary.stop,'end');
+  assert.deepEqual(pagePosts,[['1','2','3','4'],['5','6'],['7']]);
 });
 
-test('instagramWebPosts supports knownCompleteIds incremental stop while ignoring foreign collabs',async()=>{
+test('instagramWebPosts scans past 12 known posts to a 2019 post after range expansion',async()=>{
   const knownCompleteIds=new Set(Array.from({length:13},(_,i)=>String(200+i)));
   let pages=0,summary;
   const makeNode=(pk)=>({...node,pk:String(pk),taken_at:1795000000});
@@ -398,24 +409,18 @@ test('instagramWebPosts supports knownCompleteIds incremental stop while ignorin
       pages++;
       if(pages===1){
         return Response.json(page([
-          makeNode(999),
           collab,
-          ...Array.from({length:10},(_,i)=>makeNode(200+i))
+          ...Array.from({length:12},(_,i)=>makeNode(200+i))
         ],'c1'));
       }
-      if(pages===2){
-        return Response.json(page([
-          makeNode(210),
-          makeNode(211),
-          makeNode(212)
-        ],'c2'));
-      }
-      throw new Error('should not fetch page 3 after caught-up');
+      return Response.json(page([{...makeNode(999),taken_at:1546300800}],null));
     }
   });
   assert.deepEqual(result.errors,[]);
   assert.equal(pages,2);
-  assert.equal(summary.stop,'caught-up');
+  assert.equal(summary.stop,'end');
+  assert.equal(result.coverage.state,'verified');
+  assert.ok(result.posts.some(p=>p.id==='999' && p.date.startsWith('2019')));
 });
 
 test('instagramWebScope reuses opCache and refreshes automatically when cached docId fails',async()=>{
@@ -457,4 +462,96 @@ test('instagramWebScope reuses opCache and refreshes automatically when cached d
   const second=await instagramWebScope(owned,jar,signal,{scope:'story',fetcher,interval:0,sessionBox:{},opCache});
   assert.deepEqual(second.errors,[]);
   assert.equal(bundleFetches,1);
+});
+
+const owned={...account,accountId:'123'};
+const connection=(nodes,next)=>({edges:nodes.map(node=>({node})),page_info:{has_next_page:Boolean(next),end_cursor:next}});
+const listing=(nodes,next)=>Response.json({data:{connection:connection(nodes,next)}});
+const story=id=>({...node.carousel_media[0],pk:String(id),taken_at:node.taken_at});
+
+test('Reels tracks eight resolved, one confirmed foreign and one invalid item at end',async()=>{
+  const nodes=Array.from({length:8},(_,i)=>({...node,pk:String(i+1)}));
+  nodes.push({...node,pk:'9',user:{pk:'456',username:'other'}},{pk:'10',user:node.user,code:'Test'});
+  const result=await instagramWebScope(owned,jar,signal,{scope:'reels',interval:0,fetcher:async url=>
+    url.endsWith('/graphql')?listing(nodes):url.endsWith('/info/')?Response.json({items:[node]}):new Response(home)});
+  const {seen,resolved,failed,skippedForeign,failedIds,reachedEnd,state}=result.coverage;
+  assert.deepEqual({seen,resolved,failed,skippedForeign,failedIds,reachedEnd,state},
+    {seen:10,resolved:8,failed:1,skippedForeign:1,failedIds:['10'],reachedEnd:true,state:'partial'});
+  assert.ok(result.errors.includes('reels-unverified'));
+});
+
+test('Reels clears only a matching failure after successful rehydration',async()=>{
+  let info=0;
+  const result=await instagramWebScope(owned,jar,signal,{scope:'reels',interval:0,fetcher:async url=>{
+    if(url.endsWith('/info/'))return Response.json({items:[++info===1?{...node,code:'Wrong'}:node]});
+    if(url.endsWith('/graphql'))return listing([{...node,carousel_media:undefined}],info===0?'second':null);
+    return new Response(home);
+  }});
+  assert.equal(info,2);
+  assert.deepEqual(result.errors,[]);
+  assert.deepEqual(result.coverage.failedIds,[]);
+  assert.equal(result.coverage.resolved,1);
+});
+
+test('a failed posts bootstrap does not block independent Stories and invalid media is counted',async()=>{
+  const sessionBox={};
+  const first=await instagramWebPosts(owned,jar,signal,{sessionBox,fetcher:async()=>new Response('bad')});
+  assert.equal(first.coverage.state,'unverified');
+  const original=global.fetch;
+  try{
+    global.fetch=async url=>url.endsWith('/graphql')?listing([{id:'123',items:[story(1),{pk:'2'},story(3)]}]):
+      url.endsWith('/info/')?Response.json({items:[{...story(4),user:node.user}]}):new Response(home);
+    const result=await instagramWebScope(owned,jar,signal,{scope:'story',sessionBox,interval:0});
+    assert.deepEqual(result.posts.map(p=>p.id),['1','3']);
+    assert.deepEqual(result.errors,['stories-unverified']);
+    assert.equal(result.coverage.seen,3);
+    assert.deepEqual(result.coverage.failedIds,['2']);
+  }finally{global.fetch=original;}
+});
+
+test('Story info 429 keeps previous items and stops subsequent requests',async()=>{
+  let calls=0;
+  const result=await instagramWebScope(owned,jar,signal,{scope:'story',interval:0,fetcher:async url=>{
+    if(url.endsWith('/graphql'))return listing([{id:'123',items:[story(1),{pk:'2'},{pk:'3'}]}]);
+    if(url.endsWith('/info/')){calls++;return new Response(null,{status:429});}
+    return new Response(home);
+  }});
+  assert.equal(calls,1);
+  assert.equal(result.posts.length,1);
+  assert.ok(result.errors.includes('rate-limit'));
+  assert.equal(result.coverage.reachedEnd,false);
+});
+
+test('Highlights traverses two tray pages, requests 5 + 3 and checks returned IDs',async()=>{
+  for(const mismatch of [false,true]){
+    const batches=[];
+    const result=await instagramWebScope(owned,jar,signal,{scope:'highlight',interval:0,fetcher:async(url,options)=>{
+      if(!url.endsWith('/graphql'))return new Response(home);
+      const {after,reel_ids:ids}=JSON.parse(options.body.get('variables'));
+      if(!ids){
+        const tray=Array.from({length:4},(_,i)=>({id:'highlight:'+(i+(after?5:1)),title:'Group'}));
+        return Response.json({data:{highlights:connection(tray,after?null:'more')}});
+      }
+      batches.push(ids.length);
+      return listing(ids.map(id=>({id:mismatch && id==='highlight:8'?'highlight:88':id,items:[story(id.split(':')[1])]})));
+    }});
+    assert.deepEqual(batches,[5,3]);
+    assert.equal(result.posts.length,mismatch?7:8);
+    assert.deepEqual(result.errors,mismatch?['highlights-unverified']:[]);
+  }
+});
+
+test('Highlights requires page_info and unique cursors even for an empty tray',async()=>{
+  for(const mode of ['empty','missing','repeat']){
+    let pages=0;
+    const result=await instagramWebScope(owned,jar,signal,{scope:'highlight',interval:0,fetcher:async(url,options)=>{
+      if(!url.endsWith('/graphql'))return new Response(home);
+      if(JSON.parse(options.body.get('variables')).reel_ids)return listing([{id:'highlight:1',items:[story(1)]}]);
+      pages++;
+      return Response.json({data:{highlights:mode==='missing'?{edges:[]}:
+        mode==='repeat'?connection([{id:'highlight:1'}],'repeat'):connection([])}});
+    }});
+    assert.equal(pages,mode==='repeat'?2:1);
+    assert.deepEqual(result.errors,mode==='empty'?[]:['highlights-unverified']);
+  }
 });

@@ -2,6 +2,42 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { accessStatus, shouldTrySavedLogin, loginSnapshot, importCookieSnapshot, checkAccountAccess, pastedXSnapshot } = require('../src/main/sns/login');
 
+test('access requires an authenticated session, positive viewer identity and verified target together',async()=>{
+  const account={platform:'TikTok',handle:'sample'};
+  const result={posts:[{}],errors:[],status:200};
+  const context={accessMode:'authenticated',sessionValid:true,authenticatedEvidence:true,downloadAccessVerified:true};
+  const check=options=>checkAccountAccess(account,async()=>result,null,options);
+  assert.equal(await check({...context,accessMode:'public'}),'public-access');
+  assert.equal(await check(context),'authenticated-access');
+  for(const key of ['sessionValid','authenticatedEvidence','downloadAccessVerified']){
+    assert.equal(await check({...context,[key]:false}),'unverified');
+  }
+  assert.equal(await check({...context,expired:true}),'expired');
+  assert.equal(accessStatus({status:200},null,context),'empty');
+  assert.equal(accessStatus({...result,errors:['rate-limit']},null,context),'rate-limit');
+  assert.equal(await checkAccountAccess(account,async()=>({posts:[],errors:['access']}),
+    async()=>result,context),'videos-access');
+});
+
+test('IG requires a session actor distinct from the target author field and rejects session removal',async()=>{
+  const {instagramWebPosts}=require('../src/main/sns/instagramWeb');
+  const account={platform:'IG',handle:'target'};
+  const content=loginSnapshot(['sessionid','csrftoken'].map(name=>({domain:'.instagram.com',
+    path:'/',name,value:'fixture',secure:true})),'IG');
+  const node={pk:'111',code:'Demo',user:{pk:'123',username:'target'},taken_at:1795000000,
+    media_type:1,image_versions2:{candidates:[{url:'https://scontent.cdninstagram.com/test.jpg',width:1,height:1}]}};
+  const page={data:{xdt_api__v1__feed__user_timeline_graphql_connection:{
+    edges:[{node}],page_info:{has_next_page:false}
+  }}};
+  for(const [actor,clear,expected] of [['999',false,true],['0',false,false],['999bad',false,false],['999',true,false]]){
+    const home='["DTSGInitialData",[],{"token":"sample"}] ["LSD",[],{"token":"test"}] {"IG_USER_EIMU":"'+actor+'"}';
+    const result=await instagramWebPosts(account,content,new AbortController().signal,{probe:true,fetcher:async url=>
+      url.endsWith('/')?new Response(home):Response.json(page,clear?{headers:{'set-cookie':'sessionid=; Max-Age=0; Path=/'}}:{})});
+    assert.equal(result.authenticatedEvidence,expected);
+    if(expected)assert.equal(result.posts[0].accountId,'123');
+  }
+});
+
 test('pasted X credentials create a scoped cookie jar and require two valid values', () => {
   const result=pastedXSnapshot(' fixture-auth\n','fixture-csrf ');
   assert.match(result,/\.x\.com\tTRUE\t\/\tTRUE\t0\tauth_token\tfixture-auth/);
@@ -73,11 +109,11 @@ test('TikTok reports public video access separately from a blocked signed-in tim
   }),'network');
   assert.equal(await checkAccountAccess(account,async()=>({posts:[{}],errors:[]}),async()=>{
     assert.fail('fallback should not run when the primary list is readable');
-  }),'connected');
+  }),'public-access');
 });
 
 test('login access distinguishes actual posts from access denial, timeout and empty results', () => {
-  assert.equal(accessStatus({posts:[{}], errors:[]}), 'connected');
+  assert.equal(accessStatus({posts:[{}], errors:[]}), 'public-access');
   assert.equal(accessStatus({posts:[{}], errors:['access']}), 'partial-access');
   assert.equal(accessStatus({posts:[], errors:['access']}), 'access');
   assert.equal(accessStatus({posts:[], errors:['outdated-tool']}), 'outdated-tool');
@@ -140,4 +176,13 @@ test('requires both active cookies on the downloader host and validates the impo
   assert.throws(() => importCookieSnapshot('[]','IG'), {message:'invalid-cookie-file'});
   assert.throws(() => importCookieSnapshot(jar('www.instagram.com',200),'TikTok'), {message:'invalid-cookie-file'});
   assert.throws(() => importCookieSnapshot('x'.repeat(1048577),'X'), {message:'invalid-cookie-file'});
+});
+
+test('main process language changes accept exactly the supported UI locales',async t=>{
+  const f=await require('./sns-main-fixture').fixture(t);
+  for(const value of ['en','ja','zh-Hant']){
+    f.call('language',value);
+    for(const invalid of ['fr','en-US',null,12])f.call('language',invalid);
+    assert.equal(f.call('state').lang,value);
+  }
 });

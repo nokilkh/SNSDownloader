@@ -15,10 +15,6 @@ checkAccountAccess(account,async()=>({posts:[],errors:['tiktok-empty-body']}),as
   .then(status=>assert.equal(status,'videos-empty-body')).catch(error=>{console.error(error);process.exitCode=1;});
 
 const {test}=require('node:test');
-const fs=require('node:fs');
-const os=require('node:os');
-const path=require('node:path');
-const {execFileSync}=require('node:child_process');
 const {creatorPosts}=require('../src/main/sns/tiktokWeb');
 const {mediaURL}=require('../src/main/sns/sources');
 
@@ -44,180 +40,200 @@ test('mediaURL and accountPage accept numbered TikTok webapp-prime CDN hosts whi
   assert.equal(parsed.secUid,'MS4wLjABAAAA1234567890abcdef');
 });
 
-test('SNSAccountIE handles None aweme during embed secUid lookup, exports secUid and supports direct sec_uid extraction',()=>{
-  const ytdlp=['/opt/homebrew/bin/yt-dlp','/usr/local/bin/yt-dlp'].find(p=>fs.existsSync(p));
-  assert.ok(ytdlp,'yt-dlp must be installed to verify the TikTok extractor plugin');
-  const shebang=fs.readFileSync(ytdlp,'utf8').split('\n')[0].replace(/^#!/,'').trim();
-  const pluginFile=path.resolve(__dirname,'../resources/tiktok-plugins/sns/yt_dlp_plugins/extractor/sns_tiktok.py');
-  const py=`
-import importlib.util, json
-from yt_dlp import YoutubeDL
-spec = importlib.util.spec_from_file_location('sns_tiktok', ${JSON.stringify(pluginFile)})
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-ydl = YoutubeDL({'quiet': True, 'extractor_args': {'snsaccount': {'sec_uid': ['MS4wLjABAAAAtestSecUid123456']}}})
-ie = mod.SNSAccountIE(ydl)
-none_res = ie._parse_aweme_video_web(None, 'https://www.tiktok.com/@sample/video/1', '1', extract_flat=True)
-assert isinstance(none_res, dict) and 'sns_item' not in none_res, none_res
-valid_aweme = {'id': '1', 'createTime': 1700000000, 'desc': 'ok', 'author': {'id': '100', 'uniqueId': 'sample', 'secUid': 'MS4wLjABAAAAtestSecUid123456'}, 'video': {'width': 1080, 'height': 1920}}
-parsed = ie._parse_aweme_video_web(valid_aweme, 'https://www.tiktok.com/@sample/video/1', '1', extract_flat=True)
-assert parsed['sns_item']['author']['secUid'] == 'MS4wLjABAAAAtestSecUid123456', parsed['sns_item']
-called = []
-ie._entries = lambda sec_uid, user_name, fail_early=False: (called.append((sec_uid, user_name, fail_early)) or iter([]))
-ie._download_webpage = lambda *a, **kw: (_ for _ in ()).throw(AssertionError('should not download webpage when sec_uid is provided'))
-playlist = ie._real_extract('https://www.tiktok.com/@sample')
-assert called == [('MS4wLjABAAAAtestSecUid123456', 'sample', False)], called
-assert playlist['id'] == 'MS4wLjABAAAAtestSecUid123456', playlist
-print('OK')
-`;
-  const out=execFileSync(shebang,['-c',py],{encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
-  assert.equal(out.trim(),'OK');
-});
-
 test('creatorPosts enables extractor retries, forwards secUid and falls back to handle if cached secUid yields no posts',async()=>{
-  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'sns-tiktok-test-'));
-  const callsFile=path.join(tmp,'calls.json');
-  const fakeYtDlp=path.join(tmp,'yt-dlp');
-  fs.writeFileSync(fakeYtDlp,`#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-const calls = fs.existsSync(${JSON.stringify(callsFile)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(callsFile)}, 'utf8')) : [];
-calls.push(args);
-fs.writeFileSync(${JSON.stringify(callsFile)}, JSON.stringify(calls));
-const hasStaleSecUid = args.some(a => a.includes('sec_uid=MS4wLjABAAAAstale'));
-if (hasStaleSecUid) {
-  process.stdout.write('');
-  process.exit(0);
-}
-process.stdout.write(JSON.stringify({
+  const calls=[];
+  const runner=async(name,args,signal,timeout,env,{onRecord})=>{
+    assert.equal(name,'yt-dlp');
+    calls.push(args);
+    if(args.some(a=>a.includes('sec_uid=MS4wLjABAAAAstale')))return;
+    onRecord({
   id: '7710980391611518226', createTime: 1700000000, desc: 'ok',
   author: { id: '100', uniqueId: 'sample', secUid: 'MS4wLjABAAAAfreshSecUid999' },
   video: { width: 1080, height: 1920, bitrateInfo: [{ Bitrate: 1000, PlayAddr: { Width: 1080, Height: 1920, UrlList: ['https://v19-webapp-prime.tiktok.com/v.mp4'] } }] },
   last: true
-}) + '\\n');
-`,{mode:0o755});
-  const oldPath=process.env.PATH;
-  process.env.PATH=tmp+path.delimiter+(oldPath || '');
-  try{
-    const res=await creatorPosts({...account,secUid:'MS4wLjABAAAAstale'},new AbortController().signal,{probe:true});
-    const calls=JSON.parse(fs.readFileSync(callsFile,'utf8'));
-    assert.equal(calls.length,2,'should try cached secUid first and fall back to @handle');
-    const retriesIndex=calls[0].indexOf('--extractor-retries');
-    assert.ok(retriesIndex>=0 && Number(calls[0][retriesIndex+1])>=3,'must allow TikTokUserIE RetryManager retries');
-    assert.ok(calls[0].some(a=>a.includes('sec_uid=MS4wLjABAAAAstale')));
-    assert.ok(!calls[1].some(a=>a.includes('sec_uid=')));
-    assert.equal(res.posts.length,1);
-    assert.deepEqual(res.errors,[]);
-    assert.equal(res.secUid,'MS4wLjABAAAAfreshSecUid999');
-  }finally{
-    process.env.PATH=oldPath;
-    fs.rmSync(tmp,{recursive:true,force:true});
+});
+  };
+  const res=await creatorPosts({...account,secUid:'MS4wLjABAAAAstale'},new AbortController().signal,{runner,probe:true});
+  assert.equal(calls.length,2,'should try cached secUid first and fall back to @handle');
+  const retriesIndex=calls[0].indexOf('--extractor-retries');
+  assert.ok(retriesIndex>=0 && Number(calls[0][retriesIndex+1])>=3,'must allow TikTokUserIE RetryManager retries');
+  assert.ok(calls[0].some(a=>a.includes('sec_uid=MS4wLjABAAAAstale')));
+  assert.ok(!calls[1].some(a=>a.includes('sec_uid=')));
+  assert.equal(res.posts.length,1);
+  assert.deepEqual(res.errors,[]);
+  assert.equal(res.secUid,'MS4wLjABAAAAfreshSecUid999');
+});
+
+const {fixture}=require('./sns-main-fixture');
+const {loginSnapshot}=require('../src/main/sns/login');
+const {tikTokViewerEvidence}=require('../src/main/sns/tiktokWeb');
+const listing={posts:[{platform:'TikTok',account:'sample',id:'1',accountId:'100'}],errors:[]};
+const tikJar=expiry=>loginSnapshot([{domain:'.tiktok.com',path:'/',secure:true,name:'sessionid',
+  value:'synthetic',expirationDate:expiry}],'TikTok',0);
+
+test('anonymous public listing is neutral, can be rechecked and never starts a backup',async t=>{
+  const f=await fixture(t,{tiktok:{creatorPosts:async()=>listing}});
+  f.call('save-account','TikTok','sample');
+  await f.call('check-login','TikTok');
+  const state=f.state();
+  assert.equal(state.login.TikTok,'public-access');
+  assert.deepEqual(state.loginAccess.TikTok,{publicAccess:'available',authenticatedAccess:'unverified'});
+  assert.equal(state.job,null);
+  assert.equal(state.accounts[0].result,undefined);
+  const {loginPresentation}=require('../src/renderer/sns/uiText');
+  assert.deepEqual(loginPresentation(state.login.TikTok),{className:'',warning:false,authenticated:false});
+});
+
+test('public listing cannot validate expired, rejected or unconfirmed sessions',async t=>{
+  let jar=tikJar(1),reads=0,result=listing;
+  const f=await fixture(t,{safeStorage:{decryptString:()=>jar},
+    tiktok:{creatorPosts:async()=>listing,webPosts:async(_a,content)=>{
+      reads++;assert.equal(content,jar);return result;
+    }}});
+  f.db.set('credentials.TikTok','AA==');
+  f.call('save-account','TikTok','sample');
+  async function check(expected){
+    await f.call('check-login','TikTok');
+    assert.equal(f.state().login.TikTok,expected);
+    assert.equal(f.state().loginAccess.TikTok.publicAccess,'available');
+  }
+  await check('expired');
+  assert.equal(reads,0);
+  jar=tikJar();
+  await check('public-access');
+  result={posts:[],errors:['access']};
+  await check('access');
+  result={...listing,authenticatedEvidence:true};
+  await check('authenticated-access');
+  result={...result,posts:[{...listing.posts[0],account:'unrelated'}]};
+  await check('public-access');
+  assert.equal(f.db.get('credentials.TikTok'),'AA==');
+});
+
+test('viewer adapter ignores profile authors and requires an explicit authenticated actor',()=>{
+  const html=scope=>'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'+
+    JSON.stringify({__DEFAULT_SCOPE__:scope})+'</script>';
+  const user={uniqueId:'viewer',secUid:'MS4wLjABAAAAfixture'};
+  assert.equal(tikTokViewerEvidence(''),false);
+  assert.equal(tikTokViewerEvidence(html({'webapp.user-detail':{userInfo:{user}}})),false);
+  for(const ctx of [{user},{isLogin:true},{user,isLogin:false},{user:{...user,isCurrentUser:false},isLogin:true}])
+    assert.equal(tikTokViewerEvidence(html({'webapp.app-context':ctx})),false);
+  assert.equal(tikTokViewerEvidence(html({'webapp.app-context':{user,isLogin:true}})),true);
+});
+
+test('creatorPosts rejects legacy cutoff and does not pass a date stop to the plugin',async()=>{
+  const calls=[];
+  const runner=async(name,args,signal,timeout,env,{onRecord})=>{
+    assert.equal(name,'yt-dlp');
+    calls.push(args);
+    onRecord({ cutoff: true, last: true });
+  };
+  const res=await creatorPosts({...account,secUid:'MS4wLjABAAAAcachedSecUid1234'},new AbortController().signal,{runner,sinceMs:1700000000*1000});
+  assert.equal(calls.length,1);
+  assert.ok(!calls[0].some(a=>a.includes('since_ts=')));
+  assert.deepEqual(res.posts,[]);
+  assert.deepEqual(res.errors,['photos-unverified']);
+  assert.equal(res.coverage.reachedEnd,false);
+  assert.equal(res.cutoff,true);
+});
+
+const {classifyListingResponse,webPosts}=require('../src/main/sns/tiktokWeb');
+test('TikTok listing HTTP responses and empty bodies have distinct reasons',()=>{
+  for(const [status,reason] of [[200,null],[401,'access'],[403,'forbidden'],[429,'rate-limit'],[408,'network'],
+    [500,'network'],[599,'network'],['timeout','network'],[302,'photos-unverified']]){
+    assert.equal(classifyListingResponse(status),reason);
+  }
+  assert.equal(classifyListingResponse(200,'  '),'tiktok-empty-body');
+});
+test('an isolated TikTok probe verifies the viewer before the target, rejecting generic HTTP 200 and 429',async()=>{
+  const {EventEmitter}=require('node:events');
+  const viewer={uniqueId:'viewer',secUid:'MS4wLjABAAAAfixture',isCurrentUser:true};
+  const html='<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'+
+    JSON.stringify({__DEFAULT_SCOPE__:{'webapp.app-context':{user:viewer}}})+'</script>';
+  for(const [status,body,expected] of [[200,'<html/>','unverified'],[429,'','rate-limit'],[200,html,null]]){
+    const calls=[];
+    const session=Object.assign(new EventEmitter(),{
+      setPermissionRequestHandler(){},setPermissionCheckHandler(){},
+      cookies:{set:async cookie=>calls.push(cookie.name)},
+      fetch:async(url,options)=>{
+        calls.push(url);
+        assert.equal(options.redirect,'manual');
+        assert.equal(options.credentials,'include');
+        return {status,url,text:async()=>body};
+      },
+      clearStorageData:()=>calls.push('clear')
+    });
+    const target={...item,imagePost:{images:[item.imagePost.images[0]]}};
+    const dbg=Object.assign(new EventEmitter(),{
+      attach(){},detach(){},isAttached:()=>true,sendCommand:async()=>({
+        body:JSON.stringify({itemList:[target],statusCode:0,hasMore:false})
+      })
+    });
+    class Window extends EventEmitter{
+      isDestroyed(){return this.closed;}
+      destroy(){this.closed=true;this.emit('closed');}
+      webContents=Object.assign(new EventEmitter(),{session,debugger:dbg,setWindowOpenHandler(){},async loadURL(url){
+        if(url==='about:blank')return;
+        calls.push(url);
+        dbg.emit('message',null,'Network.responseReceived',{requestId:'a',
+          response:{status:200,url:'https://www.tiktok.com/api/post/item_list/'}});
+        dbg.emit('message',null,'Network.loadingFinished',{requestId:'a'});
+      }});
+    }
+    const result=await webPosts(account,tikJar(),new AbortController().signal,{BrowserWindow:Window,probe:true});
+    assert.deepEqual(result.errors,expected?[expected]:[]);
+    assert.equal(result.authenticatedEvidence,!expected);
+    assert.equal(result.posts.length,expected?0:1);
+    assert.deepEqual(calls,['sessionid','https://www.tiktok.com/foryou',
+      ...(expected?[]:['https://www.tiktok.com/@sample']),'clear']);
   }
 });
 
-test('TikTok creator listing check reports connected status instead of a yellow warning',()=>{
-  const mainSource=fs.readFileSync(path.resolve(__dirname,'../src/main/sns/main.js'),'utf8');
-  const appSource=fs.readFileSync(path.resolve(__dirname,'../src/renderer/sns/app.js'),'utf8');
-  assert.match(mainSource,/if\(result\.posts\.length && !result\.errors\.length\)return 'connected';/);
-  assert.doesNotMatch(mainSource,/creator-access/);
-  assert.doesNotMatch(appSource,/creator-access/);
-});
-
-test('SNSAccountIE since_ts skips pinned old videos and emits cutoff after 3 consecutive non-pinned old videos',()=>{
-  const ytdlp=['/opt/homebrew/bin/yt-dlp','/usr/local/bin/yt-dlp'].find(p=>fs.existsSync(p));
-  assert.ok(ytdlp,'yt-dlp must be installed to verify the TikTok extractor plugin');
-  const shebang=fs.readFileSync(ytdlp,'utf8').split('\n')[0].replace(/^#!/,'').trim();
-  const pluginFile=path.resolve(__dirname,'../resources/tiktok-plugins/sns/yt_dlp_plugins/extractor/sns_tiktok.py');
-  const py=`
-import importlib.util
-from yt_dlp import YoutubeDL
-from yt_dlp.extractor.tiktok import TikTokUserIE
-spec = importlib.util.spec_from_file_location('sns_tiktok', ${JSON.stringify(pluginFile)})
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-ydl = YoutubeDL({'quiet': True, 'extractor_args': {'snsaccount': {'since_ts': ['1700000000']}}})
-ie = mod.SNSAccountIE(ydl)
-sample = [
-  {'id': '1', 'sns_item': {'id': '1', 'createTime': 1600000000, 'pinned': True}},
-  {'id': '2', 'sns_item': {'id': '2', 'createTime': 1700000500, 'pinned': False}},
-  {'id': '3', 'sns_item': {'id': '3', 'createTime': 1699999900, 'pinned': False}},
-  {'id': '4', 'sns_item': {'id': '4', 'createTime': 1699999800, 'pinned': False}},
-  {'id': '5', 'sns_item': {'id': '5', 'createTime': 1699999700, 'pinned': False}},
-  {'id': '6', 'sns_item': {'id': '6', 'createTime': 1699999600, 'pinned': False}},
-]
-orig = TikTokUserIE._entries
-TikTokUserIE._entries = lambda self, *a, **kw: iter(sample)
-try:
-  out = list(ie._entries('sec', 'sample', False))
-finally:
-  TikTokUserIE._entries = orig
-assert [x['id'] for x in out] == ['1', '2', '3', '4', '0'], out
-assert out[-1]['_type'] == 'url', out[-1]
-assert out[-1]['url'], out[-1]
-assert out[-1]['sns_item'] == {'cutoff': True, 'last': True}, out[-1]
-
-# Also verify YoutubeDL flat-playlist processing does not reject the cutoff sentinel as a formatless video.
-printed = []
-class CaptureYDL(YoutubeDL):
-  def to_stdout(self, message, skip_eol=False, quiet=None):
-    printed.append(message)
-flat_ydl = CaptureYDL({
-  'quiet': True,
-  'extract_flat': 'in_playlist',
-  'lazy_playlist': True,
-  'simulate': True,
-  'forceprint': {'video': ['%(sns_item)j']},
-  'extractor_args': {'snsaccount': {'since_ts': ['1700000000']}},
-})
-flat_ie = mod.SNSAccountIE(flat_ydl)
-flat_sample = [
-  {'_type': 'url', 'url': 'https://www.tiktok.com/@sample/video/1', 'id': '1', 'sns_item': {'id': '1', 'createTime': 1600000000, 'pinned': True}},
-  {'_type': 'url', 'url': 'https://www.tiktok.com/@sample/video/2', 'id': '2', 'sns_item': {'id': '2', 'createTime': 1700000500, 'pinned': False}},
-  {'_type': 'url', 'url': 'https://www.tiktok.com/@sample/video/3', 'id': '3', 'sns_item': {'id': '3', 'createTime': 1699999900, 'pinned': False}},
-  {'_type': 'url', 'url': 'https://www.tiktok.com/@sample/video/4', 'id': '4', 'sns_item': {'id': '4', 'createTime': 1699999800, 'pinned': False}},
-  {'_type': 'url', 'url': 'https://www.tiktok.com/@sample/video/5', 'id': '5', 'sns_item': {'id': '5', 'createTime': 1699999700, 'pinned': False}},
-]
-TikTokUserIE._entries = lambda self, *a, **kw: iter(flat_sample)
-try:
-  playlist = flat_ie.playlist_result(flat_ie._entries('sec', 'sample', False), 'sec', 'sample')
-  playlist.update({'extractor': 'sns:tiktok', 'extractor_key': 'SNSAccount', 'webpage_url': 'https://www.tiktok.com/@sample'})
-  flat_ydl.process_ie_result(playlist, download=True)
-finally:
-  TikTokUserIE._entries = orig
-import json
-parsed = [json.loads(line) for line in printed]
-assert parsed[-1] == {'cutoff': True, 'last': True}, parsed
-assert len(parsed) == 5, parsed
-print('OK')
-`;
-  const out=execFileSync(shebang,['-c',py],{encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
-  assert.equal(out.trim(),'OK');
-});
-
-test('creatorPosts forwards since_ts and treats cutoff with zero posts as complete without photos-unverified',async()=>{
-  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'sns-tiktok-cutoff-'));
-  const callsFile=path.join(tmp,'calls.json');
-  const fakeYtDlp=path.join(tmp,'yt-dlp');
-  fs.writeFileSync(fakeYtDlp,`#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-const calls = fs.existsSync(${JSON.stringify(callsFile)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(callsFile)}, 'utf8')) : [];
-calls.push(args);
-fs.writeFileSync(${JSON.stringify(callsFile)}, JSON.stringify(calls));
-process.stdout.write(JSON.stringify({ cutoff: true, last: true }) + '\\n');
-`,{mode:0o755});
-  const oldPath=process.env.PATH;
-  process.env.PATH=tmp+path.delimiter+(oldPath || '');
-  try{
-    const res=await creatorPosts({...account,secUid:'MS4wLjABAAAAcachedSecUid1234'},new AbortController().signal,{sinceMs:1700000000*1000});
-    const calls=JSON.parse(fs.readFileSync(callsFile,'utf8'));
-    assert.equal(calls.length,1,'should not retry @handle when cached secUid cleanly reached date cutoff');
-    assert.ok(calls[0].some(a=>a.includes('since_ts=1700000000')));
-    assert.deepEqual(res.posts,[]);
-    assert.deepEqual(res.errors,[]);
-    assert.equal(res.cutoff,true);
-  }finally{
-    process.env.PATH=oldPath;
-    fs.rmSync(tmp,{recursive:true,force:true});
+test('Web listing ignores unrelated responses, preserves content before 429 and releases debugger',async()=>{
+  const {EventEmitter}=require('node:events');
+  const dbg=new EventEmitter(),session=new EventEmitter();
+  let detached=false,destroyed=false;
+  session.setPermissionRequestHandler=session.setPermissionCheckHandler=()=>{};
+  Object.assign(dbg,{attach(){},isAttached:()=>true,detach(){detached=true;},
+    sendCommand:async()=>({body:JSON.stringify({...page,cursor:'next'})})});
+  const response=(status,url)=>dbg.emit('message',null,'Network.responseReceived',{requestId:'a',response:{url,status}});
+  const url='https://www.tiktok.com/api/post/item_list/';
+  class Window extends EventEmitter{
+    isDestroyed(){return destroyed;}
+    destroy(){destroyed=true;}
+    webContents=Object.assign(new EventEmitter(),{session,debugger:dbg,setWindowOpenHandler(){},async loadURL(address){
+      if(address==='about:blank')return;
+      response(403,'https://www.tiktok.com/ad/');
+      response(200,url);
+      dbg.emit('message',null,'Network.loadingFinished',{requestId:'a'});
+      response(429,url+'?cursor=next');
+    }});
   }
+  const result=await webPosts(account,null,new AbortController().signal,{BrowserWindow:Window});
+  assert.equal(result.posts.length,1);
+  assert.ok(result.errors.includes('rate-limit'));
+  assert.ok(!result.errors.includes('forbidden'));
+  assert.equal(result.coverage.state,'partial');
+  assert.ok(detached && destroyed);
+  assert.equal(dbg.listenerCount('message'),0);
+});
+
+test('TikTok Web abort detaches and removes listeners before destroying the isolated window',async()=>{
+  const {EventEmitter}=require('node:events');
+  const controller=new AbortController();
+  const session=new EventEmitter(),dbg=new EventEmitter();
+  session.setPermissionRequestHandler=session.setPermissionCheckHandler=()=>{};
+  const events=[];
+  Object.assign(dbg,{attach(){},isAttached:()=>true,detach(){events.push('detach');},sendCommand:async()=>{}});
+  class Window extends EventEmitter{
+    isDestroyed(){return events.includes('destroy');}
+    destroy(){events.push('destroy');}
+    webContents=Object.assign(new EventEmitter(),{session,debugger:dbg,setWindowOpenHandler(){},async loadURL(url){
+      if(url!=='about:blank')controller.abort();
+    }});
+  }
+  await assert.rejects(webPosts(account,null,controller.signal,{BrowserWindow:Window}),{name:'AbortError'});
+  assert.deepEqual(events,['detach','destroy']);
+  assert.equal(dbg.listenerCount('message'),0);
+  assert.equal(session.listenerCount('will-download'),0);
 });

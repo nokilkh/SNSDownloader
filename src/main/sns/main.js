@@ -2,34 +2,60 @@ const {app,BrowserWindow,ipcMain,dialog,protocol,net,safeStorage,shell,Menu,clip
 const Store=require('electron-store');
 const fs=require('node:fs/promises');
 const path=require('node:path');
-const os=require('node:os');
+const {createOperationCoordinator,createResultWriter}=require('./operations');
+const {createAuthTemp}=require('./authTemp');
+const {createCredentialProvider,validateAndReplaceLogin,commitCredential}=require('./credentials');
+const {createRemoteWindow,verifyXViewer,drainRemoteSessions}=require('./remoteWindow');
+const {buildRetryPlan,retrySnapshot,retryState}=require('./retry');
 const {pathToFileURL}=require('node:url');
 const {createHash,randomUUID}=require('node:crypto');
-const {sites,own,target,routes,enumerate,toolIssue,publicFallback,findTikTokAlbum}=require('./sources');
-const {MAX_COOKIE_FILE_BYTES,importCookieSnapshot,pastedXSnapshot,loginSnapshot,accessStatus,shouldTrySavedLogin,checkAccountAccess}=require('./login');
-const {archive,scan,transfer,gap,verified,fileName,inside,trashPostFolders}=require('./archive');
-const {mapLimit,createSemaphore}=require('./concurrency');
+const {sites,own,target,routes,resolveXRoutes,ensureXGalleryDlCapabilities,enumerate,stopChildren,toolIssue,publicFallback,findTikTokAlbum}=require('./sources');
+const {MAX_COOKIE_FILE_BYTES,importCookieSnapshot,pastedXSnapshot,loginSnapshot,sessionSnapshot,combineAccessEvidence,shouldTrySavedLogin,checkAccountAccess}=require('./login');
+const {mergePost,postSignature:serializePost}=require('./contentMerge');
+const postSignature=post=>createHash('sha256').update(serializePost(post)).digest('hex');
+const {archive,scan,transfer,verified,inspectSavedRecord,fileName,inside,validateArchiveTarget,trashPostFolders}=require('./archive');
+const {mapLimit,createSemaphore,archivePages,replacePostStats}=require('./concurrency');
 const {postLink,readLinkedPost}=require('./postLink');
-const {scanHistory,dateSearchUrl}=require('./xHistory');
-const {instagramWebPosts,instagramWebScope,instagramWebStory}=require('./instagramWeb');
+const {scanHistory,dateSearchUrl,runXWithCooldown,getCooldownMs}=require('./xHistory');
+const {calendarDay,dayMs,rangeContains,subtractRange,dayInAccount,subtractPendingDays,readCoverage,listingCoverage}=require('./coverage');
+const {createCounts:rollup,finalizeAccountResult,isCoverageComplete,assessTimelineBoundary}=require('./backupResult');
+const {instagramWebPosts,instagramWebScope}=require('./instagramWeb');
 
 protocol.registerSchemesAsPrivileged([{scheme:'sns-media',privileges:{standard:true,secure:true,stream:true}}]);
 const store=new Store({name:'sns-settings'});
 const loginWindows=new Map();
 const loginStates=new Map();
-const loginProbes=new Map();
+const loginProbes=new Map(),loginGeneration=new Map(),loginAccess=new Map();
+const {createLibraryIndex,deleteBatches}=require('./library');
+let libraryIndex;
 let mediaPaths=new Map();
 let exportPaths=new Map();
-let librarySequence=0;
+const operations=createOperationCoordinator();
+const {beginOperation,isCurrentOperation,requestStop,getOperationState,assertIdle:busy}=operations;
+const retryCache=new Map(),background=new Set();
+const indexController=new AbortController();
+let librarySequence=0,rootGen=0,indexSequence=0;
+function track(task){
+  background.add(task);
+  const done=()=>background.delete(task);
+  task.then(done,done);
+  return task;
+}
+function finish(run){
+  if(!isCurrentOperation(run.id))return;
+  if(job===run)job=null;
+  operations.finishOperation(run.id);
+  emit();
+}
 let window, job;
 const sameOrInside=(root,candidate)=>candidate===root || inside(root,candidate);
 const stableKey=(kind,value)=>createHash('sha256').update(kind+':'+value).digest('hex').slice(0,32);
 const accounts=()=>store.get('accounts',[]);
-const langCode=()=>{const value=store.get('lang','zh-Hant');return ['zh-Hant','en','ja'].includes(value)?value:'zh-Hant';};
+const {isLanguage}=require("../../renderer/sns/uiText");
+const langCode=()=>{const value=store.get('lang','zh-Hant');return isLanguage(value)?value:'zh-Hant';};
 const pick=table=>table[langCode()]||table['zh-Hant'];
 const rootPath=()=>store.get('root',path.join(app.getPath('downloads'),'SNSDownloader'));
 const libraryPath=()=>store.get('library',rootPath());
-const busy=()=>{if(job) throw new Error('busy');};
 const emit=()=>{
   if(window && !window.isDestroyed()) window.webContents.send('sns:change');
 };
@@ -38,26 +64,10 @@ const accountKey=post=>[post.platform,post.accountId,post.id].join(':');
 const storageCodes=new Set(['ENOSPC','EACCES','EROFS','ENODEV','EIO','ENOTDIR','ESTALE','ENOENT']);
 
 const OP_CACHE_TTL_MS=24*60*60*1000;
-const pendingResults=new Map();
-let resultFlushTimer=null;
+const {setResult,flushResults}=createResultWriter(operations,{
+  accounts,write:rows=>store.set('accounts',rows),emit
+});
 
-function rollup() {return {added:0,skipped:0,versions:0,upgraded:0,failed:0,limited:0};}
-function flushResults() {
-  if(resultFlushTimer){clearTimeout(resultFlushTimer);resultFlushTimer=null;}
-  if(!pendingResults.size)return;
-  const updates=new Map(pendingResults);
-  pendingResults.clear();
-  store.set('accounts',accounts().map(row=>{
-    const update=updates.get(row.key);
-    return update ? {...row,result:update.result,accountId:update.accountId || row.accountId} : row;
-  }));
-  emit();
-}
-function setResult(account,result,{immediate=true}={}) {
-  pendingResults.set(account.key,{result,accountId:result.accountId || account.accountId});
-  if(immediate){flushResults();return;}
-  if(!resultFlushTimer)resultFlushTimer=setTimeout(flushResults,400);
-}
 function createIgOpCache() {
   return {
     get(name) {
@@ -93,53 +103,21 @@ async function ensureRoot(root) {
   if(space.bavail<=0) throw new Error('storage');
 }
 
-async function withJar(content,fn) {
-  if(!content) return fn(null);
-  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'sns-auth-'));
-  try {
-    await fs.chmod(dir,0o700);
-    const file=path.join(dir,'session.txt');
-    await fs.writeFile(file,content,{mode:0o600,flag:'wx'});
-    return await fn(file);
-  } finally {await fs.rm(dir,{force:true,recursive:true}).catch(()=>{});}
-}
-
-async function withLazyJar(getContent,fn) {
-  let dir=null;
-  let initPromise=null;
-  const getFile=()=>{
-    if(!initPromise){
-      initPromise=(async()=>{
-        const content=getContent();
-        if(!content)return null;
-        dir=await fs.mkdtemp(path.join(os.tmpdir(),'sns-auth-'));
-        await fs.chmod(dir,0o700);
-        const file=path.join(dir,'session.txt');
-        await fs.writeFile(file,content,{mode:0o600,flag:'wx'});
-        return file;
-      })();
-    }
-    return initPromise;
-  };
-  try {
-    return await fn(getFile);
-  } finally {
-    if(initPromise)await initPromise.catch(()=>{});
-    if(dir)await fs.rm(dir,{force:true,recursive:true}).catch(()=>{});
-  }
-}
+const authTemp=createAuthTemp(path.join(app.getPath('temp'),'sns-downloader-'+stableKey('temp',app.getPath('userData'))));
+const {withJar}=authTemp;
+const providerFor=(content,signal)=>content?createCredentialProvider(()=>content,{signal,registry:authTemp}):null;
 
 function secret(platform) {
   const blob=store.get(credentialKey(platform));
-  if(!blob || !safeStorage.isEncryptionAvailable()) return null;
+  if(!blob || !safeStorage.isEncryptionAvailable() || safeStorage.getSelectedStorageBackend?.()==='basic_text') return null;
   try {return safeStorage.decryptString(Buffer.from(blob,'base64'));} catch{return null;}
 }
 
-function saveLogin(platform,content) {
+function encryptLogin(content) {
   if(!safeStorage.isEncryptionAvailable() || safeStorage.getSelectedStorageBackend?.()==='basic_text') {
     throw new Error('no-encryption');
   }
-  store.set(credentialKey(platform),safeStorage.encryptString(content).toString('base64'));
+  return safeStorage.encryptString(content).toString('base64');
 }
 
 function loginStatus(platform) {
@@ -151,56 +129,85 @@ function setLoginStatus(platform,status) {
   emit();
 }
 
-async function checkSavedAccess(platform, content, signal) {
-  const account=accounts().find(row=>row.platform===platform);
-  if(!account)return 'no-target';
-  try {
-    if(platform==='TikTok'){
-      const result=await require('./tiktokWeb').creatorPosts(account,signal,{probe:true});
-      if(result.secUid && result.secUid!==account.secUid){
-        flushResults();
-        store.set('accounts',accounts().map(row=>row.key===account.key ? {...row,secUid:result.secUid} : row));
-      }
-      if(result.posts.length && !result.errors.length)return 'connected';
-      if(result.errors.includes('rate-limit'))return 'rate-limit';
-    }
-    return await withJar(content,file=>checkAccountAccess(account,
-      (scope,url)=>enumerateSignedIn(account,scope,url,content,file,signal,true),
-      ()=>publicFallback(account,signal,true)
-    ));
-  } catch(error) {
-    return accessStatus(null,error);
-  }
+function invalidateLogin(platform){
+  loginProbes.get(platform)?.abort();
+  loginProbes.delete(platform);
+  loginAccess.delete(platform);
+  if(['checking','waiting'].includes(loginStates.get(platform)))loginStates.delete(platform);
+  const generation=(loginGeneration.get(platform)||0)+1;
+  loginGeneration.set(platform,generation);
+  return generation;
 }
 
-async function enumerateSignedIn(account,scope,url,content,file,signal,probe=false,onScan,sessionBox,knownPosts,extra={}) {
+async function checkPublicAccess(account,signal){
+  return checkAccountAccess(account,
+    ()=>require('./tiktokWeb').creatorPosts(account,signal,{probe:true}),
+    ()=>publicFallback(account,signal,true),{accessMode:'public'});
+}
+
+async function checkAuthenticatedAccess(account,content,signal,evidence){
+  const credentials=providerFor(content,signal);
+  if(account.platform==='X')evidence.capabilities=await ensureXGalleryDlCapabilities(signal);
+  return checkAccountAccess(account,async(scope,url)=>{
+    const result=await enumerateSignedIn(account,scope,url,content,credentials,signal,true);
+    signal.throwIfAborted();
+    if(result.posts.length && !result.errors.length){
+      const matches=result.posts.every(post=>post.platform===account.platform &&
+        post.account?.toLowerCase()===account.handle.toLowerCase() &&
+        (!account.accountId || post.accountId===account.accountId));
+      evidence.downloadAccessVerified=matches;
+      if(matches)evidence.authenticatedEvidence=account.platform==='X'
+        ? await verifyXViewer(account,content,signal) : result.authenticatedEvidence===true;
+    }
+    return result;
+  },null,evidence);
+}
+
+async function probeAccess(platform,content,signal) {
+  signal.throwIfAborted();
+  const account=accounts().find(row=>row.platform===platform);
+  if(!account)return combineAccessEvidence(null,'no-target');
+  const publicStatus=platform==='TikTok'?await checkPublicAccess(account,signal):null;
+  signal.throwIfAborted();
+  if(['rate-limit','network','missing-tool','outdated-tool','aborted'].includes(publicStatus))
+    return combineAccessEvidence(publicStatus,'unverified');
+  const session=sessionSnapshot(platform,content);
+  if(!session.content)return combineAccessEvidence(publicStatus,session.status);
+  const evidence={accessMode:'authenticated',sessionValid:true,authenticatedEvidence:false,downloadAccessVerified:false};
+  const status=await checkAuthenticatedAccess(account,session.content,signal,evidence);
+  signal.throwIfAborted();
+  if(!sessionSnapshot(platform,session.content).content)return combineAccessEvidence(publicStatus,'expired');
+  if(!accounts().some(row=>row.key===account.key && row.handle===account.handle &&
+      row.accountId===account.accountId))return combineAccessEvidence(publicStatus,'no-target');
+  return combineAccessEvidence(publicStatus,status,evidence);
+}
+
+async function enumerateSignedIn(account,scope,url,content,credentials,signal,probe=false,onScan,sessionBox,knownPosts,extra={}) {
+  const list=()=>credentials.withReadOnlyFile(file=>enumerate(account,scope,url,file,signal,probe));
   if(account.platform==='TikTok' && scope==='posts'){
     const result=await require('./tiktokWeb').webPosts(account,content,signal,{probe});
-    if(result.posts.length || !result.errors.length)return result;
-    if(result.errors.includes('tiktok-empty-body')){
-      try{
-        const other=await enumerate(account,scope,url,file,signal,probe);
-        if(other.posts.length)return other;
-        return {posts:[],errors:[...result.errors,...other.errors]};
-      }catch(error){
-        signal.throwIfAborted();
-        return {posts:[],errors:[...result.errors,toolIssue(error)]};
-      }
+    if(result.posts.length || result.errors.length!==1 || !result.errors.includes('tiktok-empty-body'))return result;
+    try{
+      const other=await list();
+      return {...other,errors:[...new Set([...result.errors,...other.errors])]};
+    }catch(error){
+      signal.throwIfAborted();
+      return {...result,errors:[...result.errors,toolIssue(error)]};
     }
   }
   if(account.platform==='IG' && scope!=='posts')return instagramWebScope(account,content,signal,{
     scope,probe,onScan,onPage:extra.onPage,sessionBox,opCache:extra.opCache,knownPosts,
-    sinceMs:extra.sinceMs,knownCompleteIds:extra.knownCompleteIds,userAgent:app.userAgentFallback
+    coveragePolicy:extra.coveragePolicy,userAgent:app.userAgentFallback
   });
-  if(account.platform!=='IG')return enumerate(account,scope,url,file,signal,probe);
+  if(account.platform!=='IG')return list();
   const web=await instagramWebPosts(account,content,signal,{
     probe,onScan,onPage:extra.onPage,sessionBox,opCache:extra.opCache,
-    sinceMs:extra.sinceMs,knownCompleteIds:extra.knownCompleteIds,userAgent:app.userAgentFallback
+    coveragePolicy:extra.coveragePolicy,userAgent:app.userAgentFallback
   });
-  if(web.posts.length || !web.errors.some(issue=>issue.startsWith('ig-web-')))return web;
+  if(web.posts.length || web.errors.includes('rate-limit') || !web.errors.some(issue=>issue.startsWith('ig-web-')))return web;
   try{
-    const fallback=await enumerate(account,scope,url,file,signal,probe);
-    if(fallback.posts.length)return fallback;
+    const fallback=await list();
+    if(fallback.posts.length)return {...fallback,errors:[...new Set([...web.errors,...fallback.errors])]};
     return {posts:[],errors:[...new Set([...web.errors,...fallback.errors])]};
   }catch(error){
     signal.throwIfAborted();
@@ -208,20 +215,53 @@ async function enumerateSignedIn(account,scope,url,content,file,signal,probe=fal
   }
 }
 
-async function refreshSavedAccess(platform,content) {
-  loginProbes.get(platform)?.abort();
+function candidateStatus(result,previous){
+  const status=result.status;
+  if(['public-access','no-target','no-encryption','credential-save-failed','expired','rate-limit','network',
+    'timeout','missing-tool','outdated-tool','videos-access','videos-empty-body'].includes(status))return status;
+  return previous?'candidate-rejected':'candidate-unverified';
+}
+
+function runLoginCheck(platform,content,{candidate=false,readSnapshot}={}){
+  if(operations.quitting)throw Error('busy');
+  const generation=invalidateLogin(platform);
   const controller=new AbortController();
   loginProbes.set(platform,controller);
-  const blob=store.get(credentialKey(platform));
+  const {signal}=controller;
+  const current=()=>!operations.quitting && !signal.aborted && loginGeneration.get(platform)===generation;
+  const readExisting=()=>store.get(credentialKey(platform));
+  const previous=readExisting();
   setLoginStatus(platform,'checking');
-  try {
-    const status=await checkSavedAccess(platform,content,controller.signal);
-    if(!controller.signal.aborted && loginProbes.get(platform)===controller && store.get(credentialKey(platform))===blob){
+  return track((async()=>{
+    let access;
+    const verifyAccess=async(...args)=>{
+      access=await probeAccess(...args);
+      if(current() && readSnapshot && access.status==='authenticated-access' && await readSnapshot()!==content)
+        access=combineAccessEvidence(null,'unverified');
+      return access;
+    };
+    try{
+      const result=candidate ? await validateAndReplaceLogin(platform,content,{
+        signal,verifyAccess,readExisting,generation:current,encrypt:encryptLogin,
+        commit:(blob,expected)=>commitCredential(store,platform,blob,expected)
+      }) : await verifyAccess(platform,content,signal);
+      if(!current())return {accepted:false,status:'aborted'};
+      if(!result.accepted && readExisting()!==previous){
+        loginStates.delete(platform);
+        emit();
+        return {accepted:false,status:'aborted'};
+      }
+      const status=candidate && !result.accepted?candidateStatus(result,previous):result.status;
+      if(access)loginAccess.set(platform,{publicAccess:access.publicAccess,authenticatedAccess:access.authenticatedAccess});
       setLoginStatus(platform,status);
+      return {status,accepted:result.accepted===true};
+    }catch{
+      if(current())setLoginStatus(platform,'unverified');
+      return {accepted:false,status:current()?'unverified':'aborted'};
+    }finally{
+      if(loginProbes.get(platform)===controller)loginProbes.delete(platform);
     }
-  } finally {
-    if(loginProbes.get(platform)===controller)loginProbes.delete(platform);
-  }
+  })());
 }
 
 async function readCookieFile(file) {
@@ -250,25 +290,40 @@ async function importInstagramLogin() {
     en:`Import ${siteName} Cookie`,
     ja:`${siteName} の Cookie を読み込む`
   });
+  let generation;
   try {
     busy();
+    generation=invalidateLogin(platform);
+    emit();
     const {canceled,filePaths}=await dialog.showOpenDialog(parent,{
       title,properties:['openFile'],filters:[
         {name:formats,extensions:['txt']},
         {name:pick({'zh-Hant':'所有檔案',en:'All Files',ja:'すべてのファイル'}),extensions:['*']}
       ]
     });
-    if(canceled || !filePaths[0] || parent.isDestroyed())return;
+    if(canceled || !filePaths[0] || parent.isDestroyed() || operations.quitting || generation!==loginGeneration.get(platform))return;
     const source=await readCookieFile(filePaths[0]).catch(()=>{throw new Error('invalid-cookie-file');});
-    if(parent.isDestroyed())return;
+    if(parent.isDestroyed() || operations.quitting || generation!==loginGeneration.get(platform))return;
     const content=importCookieSnapshot(source,platform);
     busy();
-    saveLogin(platform,content);
-    loginWindows.get(platform)?.close();
-    await refreshSavedAccess(platform,content);
+    const check=runLoginCheck(platform,content,{candidate:true});
+    generation=loginGeneration.get(platform);
+    const result=await check;
+    if(result.accepted)loginWindows.get(platform)?.win.destroy();
+    else if(result.status!=='aborted')throw Error(result.status);
   } catch(error) {
-    if(parent.isDestroyed())return;
+    if(parent.isDestroyed() || operations.quitting || (generation && generation!==loginGeneration.get(platform)))return;
     const messages={
+      'no-target':pick({
+        'zh-Hant':'請先新增此平台的備份帳戶，再驗證登入資料。',
+        en:'Add a backup account for this platform before verifying sign-in.',
+        ja:'このサービスのバックアップ対象を追加してからログイン情報を確認してください。'
+      }),
+      'credential-save-failed':pick({
+        'zh-Hant':'未能儲存新的登入資料，原有登入資料已保留。',
+        en:'New login data could not be saved. Existing login data was kept.',
+        ja:'新しいログイン情報を保存できなかったため、既存のログイン情報を保持しました。'
+      }),
       'busy':pick({
         'zh-Hant':'請等待目前的備份完成後，再匯入登入資料。',
         en:'Wait for the current backup to finish before importing login data.',
@@ -291,11 +346,15 @@ async function importInstagramLogin() {
       })
     };
     const message=(Object.hasOwn(messages,error.message) && messages[error.message]) ||
-      pick({
-        'zh-Hant':'未能儲存登入資料。',
-        en:'Could not save login data.',
-        ja:'ログイン情報を保存できませんでした。'
-      });
+      (store.has(credentialKey(platform))?pick({
+        'zh-Hant':'未能確認新的登入資料，原有登入資料已保留。',
+        en:'The new sign-in could not be verified. Existing login data was kept.',
+        ja:'新しいログイン情報を確認できなかったため、既存のログイン情報を保持しました。'
+      }):pick({
+        'zh-Hant':'未能確認登入資料，請稍後再試。',
+        en:'Sign-in could not be verified. Try again later.',
+        ja:'ログイン情報を確認できませんでした。時間をおいて再試行してください。'
+      }));
     await dialog.showMessageBox(parent,{type:'warning',title,message});
   }
 }
@@ -318,149 +377,107 @@ function setupMenu() {
 async function openLogin(platform) {
   if(!Object.hasOwn(sites,platform)) throw new Error('invalid-account');
   if(platform==='X')throw new Error('manual-login');
-  const current=loginWindows.get(platform);
-  if(current && !current.isDestroyed()){current.focus();return;}
+  if(operations.quitting)throw Error("busy");
+  const existing=loginWindows.get(platform);
+  if(existing && !existing.win.isDestroyed()){
+    existing.win.focus();
+    return existing.recheck();
+  }
   const site=sites[platform];
-  const login=new BrowserWindow({width:940,height:760,parent:window,
-    title:pick({'zh-Hant':platform+' 登入',en:platform+' Sign In',ja:platform+' ログイン'}),
-    webPreferences:{partition:'sns-login-'+randomUUID(),nodeIntegration:false,contextIsolation:true,sandbox:true}});
-  loginWindows.set(platform,login);
+  const {win:login,load}=createRemoteWindow(platform,{parent:window,visible:true,purpose:'login',
+    title:pick({'zh-Hant':platform+' 登入',en:platform+' Sign In',ja:platform+' ログイン'})});
   const web=login.webContents;
-  const browserSession=web.session;
-  const allowed=url=>{
-    try {const parsed=new URL(url);return parsed.protocol==='https:' && own(parsed.hostname,site.host);}
-    catch {return false;}
-  };
-  web.on('will-navigate',(event,url)=>{if(!allowed(typeof url==='string'?url:event.url))event.preventDefault();});
-  web.on('will-redirect',(event,url)=>{if(!allowed(typeof url==='string'?url:event.url))event.preventDefault();});
-  web.setWindowOpenHandler(()=>({action:'deny'}));
-  browserSession.setPermissionRequestHandler((_web,_permission,callback)=>callback(false));
-  browserSession.setPermissionCheckHandler(()=>false);
-  browserSession.on('will-download',event=>event.preventDefault());
-  const controller=new AbortController();
-  const set=status=>setLoginStatus(platform,status);
-  let checking=false, lastSnapshot=null, completed=false, pending=false, timer;
-  async function check() {
-    if(completed || login.isDestroyed())return;
-    if(checking){pending=true;return;}
-    checking=true;
-    try {
-      const cookies=await browserSession.cookies.get({domain:site.host});
-      const snapshot=loginSnapshot(cookies,platform);
-      if(!snapshot || controller.signal.aborted)return;
-      if(snapshot===lastSnapshot){
-        if(['connected','no-target'].includes(loginStatus(platform)) && !pending && !timer){
-          completed=true;
-          login.close();
-        }
-        return;
-      }
-      saveLogin(platform,snapshot);
-      lastSnapshot=snapshot;
-      set('checking');
-      const status=await checkSavedAccess(platform,snapshot,controller.signal);
-      if(controller.signal.aborted)return;
-      set(status);
-      if(['connected','no-target'].includes(status) && !pending && !timer){
-        completed=true;
-        login.close();
-      }
-    }catch(error){
-      if(!controller.signal.aborted)set(error.message==='no-encryption'?'no-encryption':lastSnapshot?'unverified':'capture-failed');
-    }finally{
-      checking=false;
-      if(pending){pending=false;queueCheck();}
+  const cookies=web.session.cookies;
+  let generation=invalidateLogin(platform),timer,closed=false;
+  const current=()=>!closed && !operations.quitting && generation===loginGeneration.get(platform);
+  const readSnapshot=async()=>loginSnapshot(await cookies.get({domain:site.host}),platform);
+  async function check(epoch){
+    if(!current() || epoch!==generation)return;
+    try{
+      const snapshot=await readSnapshot();
+      if(!current() || epoch!==generation || !snapshot)return;
+      const task=runLoginCheck(platform,snapshot,{candidate:true,readSnapshot});
+      generation=loginGeneration.get(platform);
+      const result=await task;
+      if(current() && result.accepted)login.destroy();
+      return result;
+    }catch{
+      if(current() && epoch===generation)setLoginStatus(platform,'capture-failed');
     }
   }
-  const queueCheck=()=>{
+  const recheck=()=>{
     clearTimeout(timer);
-    timer=setTimeout(()=>{timer=null;check();},1800);
+    generation=invalidateLogin(platform);
+    setLoginStatus(platform,'waiting');
+    return track(check(generation));
+  };
+  loginWindows.set(platform,{win:login,recheck});
+  const queueCheck=()=>{
+    if(!current() || loginStatus(platform)==='checking')return;
+    clearTimeout(timer);
+    const epoch=generation;
+    timer=setTimeout(()=>track(check(epoch)),1800);
   };
   const onCookieChanged=(_event,cookie)=>{
-    if(own(cookie.domain.replace(/^\./,''),site.host))queueCheck();
+    if(closed || operations.quitting || !own(cookie.domain.replace(/^\./,''),site.host))return;
+    if(!current() && loginProbes.has(platform))return;
+    // Cancel immediately. Waiting for the debounce would let an obsolete
+    // snapshot commit while the new login was still being assembled.
+    generation=invalidateLogin(platform);
+    setLoginStatus(platform,'waiting');
+    queueCheck();
   };
-  browserSession.cookies.on('changed',onCookieChanged);
+  cookies.on('changed',onCookieChanged);
   web.on('did-finish-load',queueCheck);
-  login.on('closed',()=>{
-    clearTimeout(timer);
-    controller.abort();
-    browserSession.cookies.removeListener('changed',onCookieChanged);
-    loginWindows.delete(platform);
-    if(loginStatus(platform)==='waiting')set('not-captured');
-    else if(loginStatus(platform)==='checking')set('saved');
-  });
-  set('waiting');
-  login.loadURL(site.login).catch(error=>{
-    if(!controller.signal.aborted && error.code!=='ERR_ABORTED' && !lastSnapshot)set('page-failed');
-  });
-}
-
-function merge(posts,post) {
-  const key=accountKey(post);
-  const old=posts.get(key);
-  if(!old){posts.set(key,post);return;}
-  if(post.kind==='reel')old.kind='reel';
-  if(post.text && (!old.text || post.text.length>old.text.length))old.text=post.text;
-  if(!old.date && post.date)old.date=post.date;
-  old.expected=Math.max(old.expected,post.expected);
-  for(const membership of post.memberships){
-    if(!old.memberships.some(m=>m.id===membership.id && m.title===membership.title))old.memberships.push(membership);
-  }
-  for(const item of post.media) {
-    const current=old.media.find(m=>m.id===item.id);
-    if(!current){
-      old.media.push({...item,urls:[...(item.urls||[])]});
-    }else{
-      const currentArea=(current.width||0)*(current.height||0);
-      const itemArea=(item.width||0)*(item.height||0);
-      const preferIncoming=itemArea>currentArea || (item.directBest && !current.directBest);
-      const mergedUrls=preferIncoming
-        ? [...new Set([...(item.urls||[]),...(current.urls||[])])]
-        : [...new Set([...(current.urls||[]),...(item.urls||[])])];
-      current.urls=mergedUrls;
-      if(itemArea>currentArea){current.width=item.width;current.height=item.height;}
-      if(!current.ext && item.ext)current.ext=item.ext;
-      if(item.directBest)current.directBest=true;
-      if(item.videoUseTool)current.videoUseTool=true;
-      if(!current.order && item.order)current.order=item.order;
-      if(item.altState==='present' && (!current.alt || item.alt.length>=current.alt.length)){
-        Object.assign(current,{alt:item.alt,altState:item.altState});
-      }
+  function cancel(){
+    if(closed)return;
+    if(current()){
+      if(['waiting','checking'].includes(loginStatus(platform)))invalidateLogin(platform);
+      else loginGeneration.set(platform,generation+1);
+      emit();
     }
+    closed=true;
+    clearTimeout(timer);
   }
-  old.media.sort((a,b)=>(a.order||0)-(b.order||0));
-  if(old.media.filter(item=>item.type==='video').length>1){
-    for(const item of old.media)item.videoUseTool=false;
-  }
-}
-
-function postSignature(post) {
-  return JSON.stringify({
-    kind:post.kind,
-    text:post.text || '',
-    date:post.date || null,
-    expected:post.expected || 0,
-    memberships:(post.memberships || []).map(m=>`${m.id}:${m.title || ''}`).sort(),
-    media:(post.media || []).map(m=>[
-      m.id,m.order || 0,m.type,m.ext || '',
-      m.altState || '',m.alt || '',
-      m.width || 0,m.height || 0,
-      Boolean(m.directBest),Boolean(m.videoUseTool),
-      m.urls || []
-    ])
+  login.once('close',cancel);
+  login.once('closed',()=>{
+    clearTimeout(timer);
+    cookies.removeListener('changed',onCookieChanged);
+    web.removeListener('did-finish-load',queueCheck);
+    login.removeListener('close',cancel);
+    if(loginWindows.get(platform)?.win===login)loginWindows.delete(platform);
+    cancel();
+  });
+  setLoginStatus(platform,'waiting');
+  load(site.login).catch(error=>{
+    if(current() && error.code!=='ERR_ABORTED' && loginStatus(platform)==='waiting')setLoginStatus(platform,'page-failed');
   });
 }
 
-function timelineCrossedBoundary(listedPosts,boundaryMs,expectedAccountId,inclusive=false) {
-  const valid=listedPosts.filter(post=>post.date && (!expectedAccountId || expectedAccountId===post.accountId));
-  if(!valid.length)return false;
-  const matches=date=>{
-    const time=Date.parse(date);
-    return Number.isFinite(time) && (inclusive ? time<=boundaryMs : time<boundaryMs);
-  };
-  if(valid.length===1)return matches(valid[0].date);
-  const tail=valid.at(-1);
-  return matches(tail.date) && valid.slice(1).some(post=>matches(post.date));
+const archiveMessages={
+  'media-invalid':{'zh-Hant':'媒體檔案不完整，請重新下載。',
+    en:'The media file is incomplete. Download it again.',ja:'メディアファイルが不完全です。再ダウンロードしてください。'},
+  'media-unverified':{'zh-Hant':'未能確認媒體檔案是否完整。',
+    en:'Media file integrity could not be verified.',ja:'メディアファイルの完全性を確認できませんでした。'},
+  ...Object.fromEntries(['audio-unverified','video-quality-unverified'].map(key=>{
+    const ui=require('../../renderer/sns/uiText');
+    return [key,Object.fromEntries(['zh-Hant','en','ja'].map(lang=>[lang,ui.createTranslator(lang).tr(ui.labels[key])]))];
+  })),
+  'quality-upgrade-failed':{'zh-Hant':'未能取得更高畫質，已保留原有檔案。',
+    en:'Higher quality could not be retrieved. The existing file was kept.',ja:'より高画質のファイルを取得できなかったため、既存のファイルを保持しました。'},
+  'archive-inconsistent':{'zh-Hant':'存檔資料尚未同步，請重新執行更新。',
+    en:'Archive files are out of sync. Run the update again.',ja:'保存データが同期されていません。もう一度更新してください。'},
+  'archive-conflict':{'zh-Hant':'存檔位置有同名或身份不符的資料夾，已保留原有內容。',
+    en:'A conflicting archive folder was found. Existing content was kept.',ja:'保存先に競合するフォルダーがあります。既存の内容は保持されました。'},
+  'content-unverified':{'zh-Hant':'部分貼文內容未能核對，已保留原有文字。',
+    en:'Some post content could not be verified. Existing text was kept.',ja:'投稿内容の一部を確認できなかったため、既存のテキストを保持しました。'}
+};
+
+function remapArchivePaths(before,after) {
+  if(!before || before===after)return;
+  librarySequence++;
+  for(const [key,target] of exportPaths)if(target.folder===before)exportPaths.delete(key);
+  for(const [key,file] of mediaPaths)if(path.dirname(file)===before)mediaPaths.set(key,path.join(after,path.basename(file)));
 }
 
 function backupFolder(root,index,post) {
@@ -472,10 +489,14 @@ function backupFolder(root,index,post) {
 }
 
 async function backupCopiedPost() {
+  if(operations.quitting)return;
   if(!window || window.isDestroyed())create();
-  try {await backupPost(clipboard.readText());}
+  try {busy();await backupPost(clipboard.readText());}
   catch(error){
-    const message=error.message==='busy'
+    const message=error.message==='busy-deleting'?pick({
+      'zh-Hant':'請等待刪除操作完成後再試。',en:'Wait for the deletion to finish and try again.',
+      ja:'削除が完了してからもう一度お試しください。'
+    }):error.message==='busy'
       ? pick({
         'zh-Hant':'請等待目前的備份完成後，再試一次。',
         en:'Wait for the current backup to finish, then try again.',
@@ -501,75 +522,71 @@ async function backupPost(value) {
   const parent=window;
   const title=pick({'zh-Hant':'備份貼文連結',en:'Back Up Post Link',ja:'投稿リンクのバックアップ'});
   const showResult=(type,message)=>parent.isDestroyed()?undefined:dialog.showMessageBox(parent,{type,title,message});
-  const run={phase:'preparing',paused:false,controller:new AbortController(),active:null,single:true};
+  const run=beginOperation('backing-up',{phase:'preparing',paused:false,active:null,single:true});
+  indexSequence++;
   const signal=run.controller.signal;
   job=run;emit();
   let notification;
   try {
     const root=await configuredRoot();
     await ensureRoot(root);
-    const index=new Map((await scan(root.real,{platforms:[link.platform]})).map(post=>[accountKey(post),post]));
+    const index=new Map((await scan(root.real,{signal,omitVersions:true,platforms:[link.platform]})).map(post=>[accountKey(post),post]));
     await waitUntilRunning(run);
     run.phase='reading';emit();
-    let post;
     let login;
-    try {
-      if(link.platform==='IG' && link.kind==='story'){
-        login=secret('IG');
-        if(!login)throw Object.assign(new Error('access'),{code:'access'});
-        const savedAccount=accounts().find(row=>row.key===link.account.key);
-        const result=await instagramWebStory(savedAccount || link.account,link.id,login,signal,{userAgent:app.userAgentFallback});
-        if(!result.post)throw Object.assign(new Error(result.errors[0] || 'unverified'),{code:result.errors[0] || 'unverified'});
-        post=result.post;
-      }else if(link.platform==='TikTok'){
-        const savedAccount=accounts().find(row=>row.key===link.account.key);
-        const result=await require('./tiktokWeb').creatorPosts(savedAccount || link.account,signal,{id:link.id});
-        if(savedAccount && result.secUid && result.secUid!==savedAccount.secUid){
-          store.set('accounts',accounts().map(row=>row.key===savedAccount.key ? {...row,secUid:result.secUid} : row));
-        }
-        post=result.posts.find(p=>p.id===link.id && p.media.length && (!link.url.includes('/photo/') || p.url.includes('/photo/')));
-        if(!post && result.errors.includes('rate-limit'))throw Object.assign(Error('rate-limit'),{code:'rate-limit'});
-      }
-      if(!post)post=await readLinkedPost(link,signal,null);
+    const source=await readLinkedPost(link,signal,null,{
+      accounts:accounts(),getLogin:()=>login=secret(link.platform),withJar,userAgent:app.userAgentFallback
+    });
+    const {post}=source;
+    if(!post){
+      const code=['rate-limit','network','access','forbidden','outdated-tool','missing-tool'].find(v=>source.errors.includes(v)) || 'unverified';
+      throw Object.assign(new Error(code),{code});
     }
-    catch(error) {
-      signal.throwIfAborted();
-      if(link.platform==='IG' && link.kind==='story')throw error;
-      const issue=toolIssue(error);
-      if(['network','rate-limit','missing-tool','outdated-tool'].includes(issue))throw error;
-      login=link.platform==='IG'?null:secret(link.platform);
-      if(link.platform==='TikTok'){
-        const web=await require('./tiktokWeb').webPosts(link.account,login,signal,{id:link.id});
-        post=web.posts.find(item=>item.id===link.id && item.media.length && (!link.url.includes('/photo/') || item.url.includes('/photo/')));
-      }
-      if(!post){
-        if(!login)throw error;
-        post=await withJar(login,file=>readLinkedPost(link,signal,file));
-      }
+    signal.throwIfAborted();
+    if(!isCurrentOperation(run.id))return;
+    if(source.secUid && link.platform==='TikTok'){
+      store.set('accounts',accounts().map(row=>row.key===link.account.key?{...row,secUid:source.secUid}:row));
     }
     await waitUntilRunning(run);
     await ensureRoot(root);
     run.phase='saving';emit();
     const directLimiter=createSemaphore(6);
     const toolLimiter=createSemaphore(2);
-    const result=await withLazyJar(()=>login,getCookieFile=>archive(post,{
-      root:root.real,previous:index.get(accountKey(post)),accountFolder:backupFolder(root,index,post),signal,
-      transfer:async(media,file)=>transfer(media,file,signal,media.videoUseTool && media.postUrl ? await getCookieFile() : null,{directLimiter,toolLimiter})
-    }));
-    const downloaded=(await Promise.all(result.record.media.map(media=>verified(result.record.folder,media)))).filter(Boolean).length;
-    const partial=result.counts.failed || result.counts.limited;
+    const gate={};
+    run.activePosts.set(accountKey(post),post);
+    const credentials=providerFor(login,signal);
+    const result=await archive(post,{
+      root:root.real,rootIdentity:root,toolLimiter,previous:index.get(accountKey(post)),accountFolder:backupFolder(root,index,post),signal,
+      transfer:(media,file)=>transfer(media,file,signal,credentials,{directLimiter,toolLimiter,gate})
+    });
+    if(!isCurrentOperation(run.id))return;
+    remapArchivePaths(index.get(accountKey(post))?.folder,result.record.folder);
+    const downloaded=result.record.media.filter(media=>media.file && media.integrity==='verified').length;
+    const errors=new Set([...source.errors,...result.errors]);
+    const partial=errors.size || !isCoverageComplete(source.coverage) || result.counts.failed || result.counts.limited;
+    const specific=errors.has('quality-upgrade-failed')?'quality-upgrade-failed':
+      Object.keys(archiveMessages).find(key=>errors.has(key));
+    const warning=errors.has('rate-limit')?pick({
+      'zh-Hant':'平台暫時限制請求，請稍後再試。',en:'Requests are temporarily limited. Try again later.',ja:'リクエストが制限されています。時間をおいて再試行してください。'
+    }):specific?pick(archiveMessages[specific]):errors.has('network')?pick({
+      'zh-Hant':'請檢查網絡連線。',en:'Check your network connection.',ja:'接続を確認してください。'
+    }):errors.has('access') || errors.has('forbidden')?pick({
+      'zh-Hant':'請核對平台登入狀態。',en:'Check your login status.',ja:'ログイン状態を確認してください。'
+    }):pick({
+      'zh-Hant':'此篇貼文仍有未能取得或核對的內容。',en:'Some content in this post could not be retrieved or verified.',ja:'この投稿には取得または確認できなかった内容があります。'
+    });
     notification=[
       partial?'warning':'info',
       pick({
-        'zh-Hant':'已保存 '+downloaded+' 個媒體檔案，跳過 '+result.counts.skipped+' 個。'+(partial?'部分檔案或資料未能取得或核對。':''),
-        en:'Saved '+downloaded+' media file'+(downloaded===1?'':'s')+', skipped '+result.counts.skipped+'.'+(partial?' Some files or details could not be retrieved or verified.':''),
-        ja:'保存済みのファイル '+downloaded+' 件、スキップ '+result.counts.skipped+' 件。'+(partial?'一部に未取得または未確認の項目があります。':'')
+        'zh-Hant':'已保存 '+downloaded+' 個媒體檔案，跳過 '+result.counts.skipped+' 個。'+(partial?' '+warning:''),
+        en:'Saved '+downloaded+' media file'+(downloaded===1?'':'s')+', skipped '+result.counts.skipped+'.'+(partial?' '+warning:''),
+        ja:'保存済みのファイル '+downloaded+' 件、スキップ '+result.counts.skipped+' 件。'+(partial?' '+warning:'')
       })
     ];
   }catch(error) {
     if(!signal.aborted){
       const issue=!error.toolError && (storageCodes.has(error.code)||error.message==='storage')?'storage':toolIssue(error);
-      const reason={
+      const reason=archiveMessages[issue]?pick(archiveMessages[issue]):{
         access:pick({
           'zh-Hant':'平台要求登入，請核對平台登入狀態。',
           en:'Sign-in is required. Check your login status for this platform.',
@@ -618,9 +635,11 @@ async function backupPost(value) {
       })+reason];
     }
   }finally{
-    job=null;emit();
+    run.activePosts.clear();
+    finish(run);
+    if(!operations.quitting)refreshRetryIndex();
   }
-  if(notification)return showResult(...notification);
+  if(notification && !operations.quitting)return showResult(...notification);
 }
 
 function issueSource(post) {
@@ -635,6 +654,8 @@ function issueSource(post) {
 
 async function updateAccount(account,run,root,index) {
   const signal=run.controller.signal;
+  const current=()=>isCurrentOperation(run.id) && !run.terminal.has(account.key);
+  const reportResult=(result,options)=>setResult(account,result,{...options,runId:run.id});
   const hasDateRange=Boolean(account.since || account.until);
   const since=account.since ? Date.parse(account.since+'T00:00:00+08:00') : -Infinity;
   const end=account.until ? Date.parse(account.until+'T00:00:00+08:00')+86400000 : Infinity;
@@ -645,6 +666,7 @@ async function updateAccount(account,run,root,index) {
   }
   let activePhase='reading', activeTasks=0, waitingTasks=0;
   function syncWorkerPhase() {
+    if(!current() || !run.acceptingProgress)return;
     const isPaused=run.paused && (activeTasks===0 ? waitingTasks>0 : waitingTasks>=activeTasks);
     const next=isPaused ? 'paused' : activePhase;
     if(run.phases.get(account.key)!==next){
@@ -687,487 +709,584 @@ async function updateAccount(account,run,root,index) {
     if(status.xHistory?.state==='cooldown'){
       const {until:_until,...rest}=status.xHistory;
       status.xHistory=nextState ? {...rest,state:nextState} : rest;
-      setResult(account,status);
+      reportResult(status);
     }
   }
-  const saved=[...index.values()].filter(p=>p.platform===account.platform &&
-    (account.accountId ? p.accountId===account.accountId : p.account.toLowerCase()===account.handle.toLowerCase()));
-  const gaps=new Map();
-  const verifiedSet=new Set();
-  if(run.retry) {
-    const savedInRange=saved.filter(post=>inDateRange(post.date));
-    await mapLimit(savedInRange,8,async post=>{
-      signal.throwIfAborted();
-      const ids=new Set();
-      await mapLimit(post.media,4,async item=>{
-        signal.throwIfAborted();
-        if(gap(item)){ids.add(item.id);return;}
-        const ok=await verified(post.folder,item);
-        if(!ok)ids.add(item.id);
-        else if(fileName(item.file))verifiedSet.add(path.join(post.folder,item.file));
-      });
-      if(ids.size || post.missing || post.contentMissing)gaps.set(accountKey(post),ids);
-    });
-  }
-  const counts=rollup();
-  let savedContent=false;
-  const reasons=new Set();
-  const posts=new Map();
-  const savedSignatures=new Map();
-  const postStats=new Map();
-  const postIssues=new Map();
-  let activePost;
-  function syncCounts() {
-    const next=rollup();
-    for(const entry of postStats.values()){
-      next.added+=entry.added;
-      next.skipped+=entry.skipped;
-      next.versions+=entry.versions;
-      next.upgraded+=entry.upgraded;
-      next.failed+=entry.failed;
-      next.limited+=entry.limited;
+  const previous=account.result || {};
+  const counts=rollup(),reasons=new Set(),posts=new Map(),postStats=new Map(),postIssues=new Map();
+  let observedSequence=0;
+  const savedSignatures=new Map(),verifiedSet=new Set(),folderCache=new Map();
+  const scopes={},gate={};
+  const status={attempt:new Date().toISOString(),success:previous.success,phase:'running',
+    coverageVersion:1,counts,reasons:[],postIssues:[]};
+  reportResult(status);
+  let observedAccountId=account.accountId,savedContent=false,retryPlan;
+  const saved=[...index.values()].filter(p=>p.platform===account.platform && (!run.retry || observedAccountId) &&
+    (observedAccountId?p.accountId===observedAccountId:p.account?.toLowerCase()===account.handle.toLowerCase()));
+  const verifiedDays=[],known=new Map(),pending=new Map();
+  const today=calendarDay(Date.now());
+  const dayInRange=day=>(!run.retry && day==null) || dayInAccount(day,account);
+  let coverage;
+  function loadCoverage(){
+    coverage=readCoverage(store,root,{...account,result:previous},observedAccountId,{verifiedDays:verifiedDays
+      .filter(p=>p.accountId===observedAccountId).map(p=>p.day),today});
+    pending.clear();
+    for(const item of coverage.value.pending)pending.set(item.key,item);
+    for(const [key,summary] of known){
+      if(index.get(key)?.accountId!==observedAccountId)continue;
+      if(summary.pending)pending.set(key,summary.pending);
+      else pending.delete(key);
     }
-    Object.assign(counts,next);
   }
-  function setPostIssue(key,post,failed=0,limited=0) {
+  function persistCoverage(verifiedRange){
+    if(!current() || !coverage?.key)return;
+    const next={...coverage.value,pending:[...pending.values()],updatedAt:new Date().toISOString()};
+    if(run.retry){
+      const prior=store.get(coverage.key);
+      if(prior?.version===1 && prior.accountId===observedAccountId)next.xHistory=prior.xHistory;
+    }else next.xHistory={...next.xHistory,complete:subtractPendingDays(next.xHistory.complete,next.pending)};
+    if(!run.retry)next.scopes={...scopes};
+    if(verifiedRange)next.verifiedRange=verifiedRange;
+    try{store.set(coverage.key,next);}
+    catch{throw new Error('storage');}
+    coverage.value=next;
+  }
+  function setPostIssue(key,post,failed,limited){
     if(!failed && !limited){postIssues.delete(key);return;}
-    const prior=postIssues.get(key);
-    postIssues.set(key,{url:issueSource(post) || prior?.url || null,failed,limited});
+    const [platform,id,postId]=key.split(':');
+    const fallback=platform==='X' && id===observedAccountId && /^\d+$/.test(postId)?
+      'https://x.com/'+account.handle+'/status/'+postId:null;
+    postIssues.set(key,{url:(post && issueSource(post)) || fallback,failed,limited});
   }
-  function noteIssue(post,failed=0,limited=0) {
-    if(!failed && !limited)return;
-    const key=accountKey(post);
-    const prior=postIssues.get(key);
-    postIssues.set(key,{url:issueSource(post) || prior?.url || null,
-      failed:(prior?.failed || 0)+failed,limited:(prior?.limited || 0)+limited});
+  function applyPending(){
+    for(const [key,item] of pending){
+      if(!dayInRange(item.day) || postStats.has(key))continue;
+      const summary=known.get(key);
+      const retained=index.get(key);
+      savedContent ||= Boolean(retained?.text || retained?.media.some(m=>m.file && m.integrity==='verified'));
+      const failed=summary?.failed || 0,limited=summary?.limited || (failed?0:1);
+      replacePostStats(key,{...rollup(),failed,limited},postStats,counts);
+      setPostIssue(key,index.get(key),failed,limited);
+    }
   }
-  let observedAccountId=account.accountId;
-  const previous=account.result||{};
-  const status={attempt:new Date().toISOString(),success:previous.success,phase:'running',counts,reasons:[],postIssues:[]};
-  setResult(account,status);
-  const retryScope=previous.reasons?.length || gaps.size;
-  const readListings=!run.retry || retryScope;
-  const xDateRange=account.platform==='X' && account.until;
-  const rangeLogin=readListings && xDateRange ? secret('X') : null;
-  const folderCache=new Map();
+  async function inspectSaved(){
+    const folders=new Set([account.handle.toLowerCase(),...saved.map(p=>path.relative(root.real,p.folder).split(path.sep)[1].toLowerCase())]);
+    if(observedAccountId)folders.add(account.handle.toLowerCase()+'__'+observedAccountId);
+    for(const issue of run.archiveIssues){
+      if(issue.platform===account.platform && folders.has(issue.accountFolder.toLowerCase()))reasons.add(issue.code);
+    }
+    await mapLimit(saved,8,async post=>{
+      signal.throwIfAborted();
+      if((run.retry || post.date) && !inDateRange(post.date))return;
+      const key=accountKey(post);
+      const summary=await inspectSavedRecord(post,{root,signal,retry:run.retry,verifiedSet,toolLimiter:run.toolLimiter});
+      known.set(key,summary);
+      if(!summary.pending && post.date && (post.text || post.media.length))verifiedDays.push({accountId:post.accountId,day:calendarDay(Date.parse(post.date))});
+    },{signal});
+    loadCoverage();
+    if(run.retry)retryPlan=await buildRetryPlan(account,saved,pending.values(),{signal,verify:p=>known.get(accountKey(p))});
+  }
   function resolveAccountFolder(post) {
     const id=post.accountId;
-    if(folderCache.has(id))return folderCache.get(id);
-    const folder=backupFolder(root,index,post);
-    folderCache.set(id,folder);
-    return folder;
+    if(!folderCache.has(id))folderCache.set(id,backupFolder(root,index,post));
+    return folderCache.get(id);
   }
-  const transferOpts={directLimiter:run.directLimiter,toolLimiter:run.toolLimiter};
-  const fullRetry=run.retry && Boolean(previous.reasons?.length);
+  const transferOpts={directLimiter:run.directLimiter,toolLimiter:run.toolLimiter,gate};
+  function acceptPost(post,batchIssues){
+    if(run.retry && !retryPlan.posts.has(accountKey(post)))return false;
+    if(post.platform!==account.platform || !/^\d+$/.test(post.accountId||'') || (observedAccountId && observedAccountId!==post.accountId)){
+      batchIssues.add('identity');
+      setPostIssue(accountKey(post),post,0,1);
+      return false;
+    }
+    if(!observedAccountId){
+      account.accountId=observedAccountId=post.accountId;
+      loadCoverage();
+    }
+    if(!post.date || !Number.isFinite(Date.parse(post.date))){
+      batchIssues.add('unknown-date');
+      setPostIssue(accountKey(post),post,0,1);
+      return false;
+    }
+    return inDateRange(post.date);
+  }
 
-  async function archiveEntry(key,post,getCookieFile,batchIssues,history=false) {
+  async function archiveEntry(key,post,credentials,batchIssues) {
     activeTasks++;
     try{
       await waitAccountRunning();
-      if(observedAccountId && observedAccountId!==post.accountId){batchIssues.add('identity');reasons.add('identity');noteIssue(post,0,1);return;}
-      observedAccountId=post.accountId;
-      if(hasDateRange && !post.date){reasons.add('unknown-date');noteIssue(post,0,1);return;}
-      if(!inDateRange(post.date))return;
-      if(!history && run.retry && !fullRetry && !gaps.has(key))return;
-      activePost=post;
+      const entry=retryPlan?.posts.get(key);
+      if(!current() || (run.retry && !entry))return;
+      run.activePosts.set(key,post);
       await ensureRoot(root);
       setAccountPhase('saving');
       const prior=index.get(key);
-      const ids=gaps.get(key);
-      const recoverMissing=run.retry && prior && (prior.missing || prior.contentMissing);
       const priorAlbum=post.fromPublicPlaylist && prior?.url?.includes('/photo/');
       const suspectAlbum=post.fromPublicPlaylist && prior?.media.some(media=>media.type==='video' && !media.file && media.error);
-      const album=priorAlbum || suspectAlbum ? await findTikTokAlbum(post,signal) : null;
-      if(priorAlbum && !album){
-        reasons.add('unavailable');
-        noteIssue(prior,0,1);
-        gaps.delete(key);
-        activePost=null;
+      const album=!gate.limited && (priorAlbum || suspectAlbum) ? await findTikTokAlbum(post,signal) : null;
+      if((priorAlbum && !album) || (album && (accountKey(album)!==key || !inDateRange(album.date)))){
+        batchIssues.add('unavailable');
+        setPostIssue(key,prior,0,1);
         return;
       }
-      const snapshot=album || (run.retry && prior && !recoverMissing && (!history || ids) ?
-        {...post,media:post.media.filter(m=>ids?.has(m.id)),expected:0}:post);
-      const missingRetryMedia=!album && run.retry && prior && ids?.size && [...ids].some(id=>!snapshot.media.some(m=>m.id===id));
-      if(missingRetryMedia)reasons.add('unavailable');
-      let result=await archive(snapshot,{
-        root:root.real, previous:prior, accountFolder:resolveAccountFolder(post), retry:run.retry && !recoverMissing, signal,
-        verifiedSet, mediaConcurrency:4,
-        transfer:async(media,file)=>transfer(media,file,signal,!album && media.videoUseTool && media.postUrl ? await getCookieFile() : null,transferOpts)
+      const candidate=album || post;
+      const repair=entry && retrySnapshot(candidate,prior,entry);
+      if(entry && !repair)return;
+      let result=await archive(repair?.post || candidate,{
+        root:root.real,rootIdentity:root,toolLimiter:run.toolLimiter,previous:prior,accountFolder:resolveAccountFolder(post),
+        retry:run.retry,signal,allowedMedia:repair?.allowed,refreshContent:entry?.refreshContent,
+        verifiedSet,mediaConcurrency:4,
+        transfer:async(media,file)=>{
+          if(repair && !repair.allowed.has(media.id))throw Error('unavailable');
+          return transfer(media,file,signal,album?null:credentials,transferOpts);
+        }
       });
-      if(post.fromPublicPlaylist && !album && !suspectAlbum && result.counts.failed){
+      if(!run.retry && !gate.limited && post.fromPublicPlaylist && !album && !suspectAlbum && result.counts.failed){
         const detected=await findTikTokAlbum(post,signal);
-        if(detected){
+        if(detected && accountKey(detected)===key){
           const initial=result;
           result=await archive(detected,{
-            root:root.real,previous:initial.record,signal,verifiedSet,mediaConcurrency:4,
+            root:root.real,rootIdentity:root,toolLimiter:run.toolLimiter,previous:initial.record,signal,verifiedSet,mediaConcurrency:4,
             transfer:(media,file)=>transfer(media,file,signal,null,transferOpts)
           });
           result.counts.added=initial.counts.added;
         }
       }
-      if(result.counts.failed){
-        batchIssues.add('unavailable');
+      if(!current())return;
+      // An admitted album slot now has a stable media ID, including when
+      // its first transfer hit a rate limit and must resume after cooldown.
+      if(repair)for(const id of repair.allowed)entry.mediaIds.add(id);
+      for(const issue of result.errors){
+        if(issue==='rate-limit')gate.limited=true;
+        batchIssues.add(issue);
+      }
+      if(result.pending){
         savedSignatures.delete(key);
+        pending.set(key,result.pending);
       }else{
+        pending.delete(key);
         savedSignatures.set(key,postSignature(post));
       }
-      index.set(key,result.record);
+      remapArchivePaths(prior?.folder,result.record.folder);
+      const {versions,...latest}=result.record;
+      index.set(key,{...latest,versionCount:versions?.length||0});
       savedContent ||= Boolean(result.record.text || result.record.media.some(media=>media.file));
-      const prevStat=postStats.get(key);
-      const nextStat={
-        added:Math.min(1,(prevStat?.added || 0)+result.counts.added),
-        skipped:prevStat ? prevStat.skipped : result.counts.skipped,
-        versions:(prevStat?.versions || 0)+result.counts.versions,
-        upgraded:(prevStat?.upgraded || 0)+result.counts.upgraded,
-        failed:result.counts.failed,
-        limited:result.counts.limited+Number(Boolean(missingRetryMedia))
-      };
-      postStats.set(key,nextStat);
-      syncCounts();
-      setPostIssue(key,result.record,nextStat.failed,nextStat.limited);
-      if(run.retry)gaps.delete(key);
-      activePost=null;
-      setResult(account,{...status,counts:{...counts}},{immediate:false});
+      const prev=postStats.get(key);
+      const next={...result.counts,
+        added:Math.max(prev?.added||0,result.counts.added),
+        skipped:prev?.skipped ?? result.counts.skipped,
+        versions:(prev?.versions||0)+result.counts.versions,
+        upgraded:(prev?.upgraded||0)+result.counts.upgraded};
+      replacePostStats(key,next,postStats,counts);
+      setPostIssue(key,result.record,next.failed,next.limited);
+      reportResult({...status,counts:{...counts}},{immediate:false});
+    }catch(error){
+      if(toolIssue(error)!=='rate-limit'){
+        if(!signal.aborted && run.activePosts.has(key)){
+          setPostIssue(key,post,1,0);
+          replacePostStats(key,{...rollup(),...postStats.get(key),failed:1},postStats,counts);
+        }
+        throw error;
+      }
+      gate.limited=true;
+      batchIssues.add('rate-limit');
     }finally{
+      run.activePosts.delete(key);
       activeTasks--;
       syncWorkerPhase();
     }
   }
 
-  async function saveBatch(batch,history=false,sharedCookieGetter){
-    const batchIssues=new Set();
-    const runWithGetter=async getCookieFile=>{
-      const entries=[...batch.entries()];
-      await mapLimit(entries,4,async([key,post])=>{
-        await archiveEntry(key,post,getCookieFile,batchIssues,history);
-      });
-      return batchIssues;
-    };
-    if(sharedCookieGetter)return runWithGetter(sharedCookieGetter);
-    return withLazyJar(()=>secret(account.platform),runWithGetter);
+  async function saveBatch(listed,credentials,{history=false}={}){
+    signal.throwIfAborted();
+    if(!current())throw Error('stale-operation');
+    const issues=new Set(),batch=new Map();
+    for(const post of listed){
+      if(!acceptPost(post,issues))continue;
+      const key=accountKey(post);
+      if(post!==posts.get(key))posts.set(key,mergePost(posts.get(key),post,{observedSequence:++observedSequence}));
+      const merged=posts.get(key);
+      if(savedSignatures.get(key)!==postSignature(merged))batch.set(key,merged);
+    }
+    await archivePages([...batch],([key,post])=>archiveEntry(key,post,credentials,issues),{signal});
+    const keys=[...batch.keys()];
+    const resolvedKeys=keys.filter(key=>savedSignatures.has(key));
+    const errors=[...issues];
+    // Content failures are represented by pending days. A listing failure,
+    // identity conflict or a rate limit must stop the window itself.
+    const blocking=history && !issues.has('rate-limit') ?
+      errors.filter(code=>['identity','unknown-date','storage'].includes(code)) : errors;
+    return {errors:blocking,pending:keys.map(key=>pending.get(key)).filter(Boolean),
+      resolvedKeys,saved:keys.filter(key=>postStats.has(key)).length,verified:resolvedKeys.length};
   }
 
-  let matchedRange=false;
-  async function backfill(){
-    const login=secret('X');
-    if(!login || reasons.has('network') || reasons.has('missing-tool') || reasons.has('outdated-tool')){
-      status.xHistory={state:login?'pending':'login'};
-      reasons.add('x-date-unverified');
-      if(!login)reasons.add('access');
+  async function updateX(credentials,login){
+    const xRoutes=resolveXRoutes(account,await ensureXGalleryDlCapabilities(signal));
+    if(!xRoutes.verified)reasons.add('tool-capability-unverified');
+    const fixed=Boolean(login && account.until);
+    const interval=getCooldownMs();
+    function report(progress){
+      if(progress.state==='cooldown'){
+        const until=new Date(Date.now()+interval).toISOString();
+        status.xHistory={...progress,until};
+        setAccountCooldown(until);
+      }else{
+        status.xHistory=progress;
+        if(progress.state==='searching')setAccountPhase('reading');
+      }
+      reportResult(status);
+    }
+    const controls={signal,waitUntilRunning:waitAccountRunning,ensureStorage:()=>ensureRoot(root),
+      wait:()=>require('node:timers/promises').setTimeout(interval,undefined,{signal}),
+      onResume:()=>{gate.limited=false;exitAccountCooldown('pending');}};
+    const read=async(url,provider)=>{
+      setAccountPhase('reading');
+      const list=file=>enumerate(account,'posts',url,file,signal);
+      try{return await (provider?provider.withReadOnlyFile(list):list(null));}
+      catch(error){signal.throwIfAborted();return {posts:[],errors:[toolIssue(error)]};}
+    };
+    if(run.retry){
+      // A point lookup proves nothing about the rest of a timeline. Only
+      // unresolved IDs with a known HK day may fall back to date search.
+      const lookup=async(url,keys)=>runXWithCooldown({...controls,
+        onCooldown:()=>report({state:'cooldown'}),
+        read:()=>read(url,credentials),
+        save:listed=>saveBatch(listed.filter(post=>keys.has(accountKey(post))),credentials)
+      });
+      const byDay=new Map();
+      for(const [key,entry] of retryPlan.posts){
+        const id=key.split(':')[2];
+        const result=await lookup('https://x.com/'+account.handle+'/status/'+id,new Set([key]));
+        if(result.errors.some(code=>['network','missing-tool','outdated-tool','rate-limit','storage'].includes(code))){
+          for(const issue of result.errors)reasons.add(issue);
+          return;
+        }
+        if(result.batch.saved || !credentials || !retryPlan.days.has(entry.day)){
+          for(const issue of result.errors)reasons.add(issue);
+          continue;
+        }
+        if(!byDay.has(entry.day))byDay.set(entry.day,new Set());
+        byDay.get(entry.day).add(key);
+      }
+      const iso=day=>new Date(day*dayMs).toISOString().slice(0,10);
+      for(const [day,keys] of byDay){
+        const result=await lookup(dateSearchUrl(account.handle,iso(day-1),iso(day+1)),keys);
+        for(const issue of result.errors)reasons.add(issue);
+        if(result.errors.length)break;
+      }
       return;
     }
-    let createdDay;
-    function observeCreation(post){
-      const time=Date.parse(post.accountCreated);
-      if(post.accountId===observedAccountId && time<=Date.parse(post.date))createdDay=Math.floor((time+28800000)/86400000);
-    }
-    for(const post of posts.values())observeCreation(post);
-    const envCooldown=Number(process.env.SNS_X_COOLDOWN_MS);
-    const hasCustomCooldown=process.env.SNS_X_COOLDOWN_MS!==undefined && process.env.SNS_X_COOLDOWN_MS!=='' && Number.isFinite(envCooldown) && envCooldown>=0;
-    const cooldownMs=hasCustomCooldown ? envCooldown : 15*60*1000;
-    const wait=ms=>require('node:timers/promises').setTimeout(hasCustomCooldown ? cooldownMs : ms,undefined,{signal});
-    if(reasons.has('rate-limit')){
-      const cooldownUntil=new Date(Date.now()+cooldownMs).toISOString();
-      status.xHistory={state:'cooldown',until:cooldownUntil};
-      setResult(account,status);
-      setAccountCooldown(cooldownUntil);
-      try{
-        await wait(cooldownMs);
-      }finally{
-        exitAccountCooldown('pending');
-      }
-      await waitAccountRunning();
-      await ensureRoot(root);
-      setAccountPhase('reading');
-      const [primaryScope,primaryUrl]=routes(account)[0];
-      const hasXSession=Boolean(login && /\tauth_token\t/.test(login) && /\tct0\t/.test(login));
-      const retryResult=await withJar(hasXSession?login:null,file=>enumerate(account,primaryScope,primaryUrl,file,signal)).catch(error=>{
-        signal.throwIfAborted();
-        return {posts:[],errors:[toolIssue(error)]};
+    let boundary,needsHistory=true;
+    if(!fixed){
+      const timeline=await runXWithCooldown({...controls,
+        onCooldown:()=>report({state:'cooldown'}),
+        read:async()=>{
+          const result=await read(xRoutes.primary,credentials);
+          if((!result.posts.length || result.errors.includes('access')) &&
+            !result.errors.some(issue=>['rate-limit','network','missing-tool','outdated-tool'].includes(issue))){
+            const other=await read(xRoutes.fallback,null);
+            if(other.posts.length)result.errors.push('replies-unverified');
+            result.posts.push(...other.posts);
+            result.errors.push(...other.errors);
+          }
+          return result;
+        },
+        save:listed=>saveBatch(listed,credentials)
       });
-      const retryBatch=new Map();
-      for(const post of retryResult.posts){
-        merge(posts,post);
-        if(!account.accountId && /^\d+$/.test(post.accountId||''))account.accountId=post.accountId;
-        const key=accountKey(post);
-        const merged=posts.get(key);
-        if(savedSignatures.get(key)!==postSignature(merged))retryBatch.set(key,merged);
-      }
-      if(retryBatch.size){
-        const retrySaveIssues=await saveBatch(retryBatch,false);
-        for(const issue of retrySaveIssues)reasons.add(issue);
-      }
-      for(const post of retryResult.posts)observeCreation(post);
-      if(!retryResult.errors.length){
-        reasons.delete('rate-limit');
-        if(retryResult.posts.length)reasons.delete('unverified-empty');
-        else reasons.add('unverified-empty');
-      }else{
-        for(const issue of retryResult.errors)reasons.add(issue);
-        status.xHistory={state:'pending'};
-        setResult(account,status);
+      for(const issue of timeline.errors)reasons.add(issue);
+      boundary=assessTimelineBoundary(timeline.posts,{sinceMs:since,untilMs:end,expectedAccountId:observedAccountId,
+        coverage:timeline.coverage});
+      needsHistory=!account.since || !boundary.verified || reasons.size>0 || [...pending.values()].some(p=>dayInRange(p.day));
+      if(!needsHistory)report({state:'searched'});
+    }
+    if(needsHistory){
+      if(!login || ['tool-capability-unverified','network','rate-limit','missing-tool','outdated-tool','storage'].some(code=>reasons.has(code))){
+        report({state:login?'pending':'login'});
+        if(!login)reasons.add('access');
+        if(boundary?.hasOrderingIssue)reasons.add('listing-order-unverified');
         reasons.add('x-date-unverified');
-        return;
-      }
-      if(account.since && !reasons.size && timelineCrossedBoundary(retryResult.posts,since,observedAccountId,false)){
-        status.xHistory={state:'searched'};
-        setResult(account,status);
-        return;
-      }
-    }
-    const historyKey=()=> 'xHistoryHK.'+createHash('sha256')
-      .update(JSON.stringify([root.real,root.dev,root.ino,account.key,observedAccountId])).digest('hex');
-    let ranges=!rangeLogin && observedAccountId?store.get(historyKey(),[]):[];
-    // Revisit days with known archive gaps when the user requests repair.
-    if(run.retry && gaps.size){
-      for(const key of gaps.keys()){
-        const day=Math.floor((Date.parse(index.get(key)?.date)+28800000)/86400000);
-        if(Number.isFinite(day))ranges=ranges.flatMap(([a,b])=>day<a || day>=b?[[a,b]]:
-          [[a,day],[day+1,b]].filter(([left,right])=>left<right));
-      }
-    }
-    let issues;
-    try{
-      issues=await withJar(login,file=>scanHistory({ranges,wait,
-        floor:account.since?Date.parse(account.since)/86400000:undefined,
-        until:rangeLogin?Date.parse(account.until)/86400000+1:undefined,
-        accountFloor:()=>!rangeLogin && createdDay!==undefined?createdDay:-Infinity,
-        report:progress=>{
-          if(progress.state==='cooldown'){
-            const cooldownUntil=new Date(Date.now()+cooldownMs).toISOString();
-            status.xHistory={...progress,until:cooldownUntil};
-            setResult(account,status);
-            setAccountCooldown(cooldownUntil);
-          }else{
-            clearAccountCooldown();
-            status.xHistory=progress;
-            setResult(account,status);
-          }
-        },
-        search:async(from,until)=>{
-          exitAccountCooldown('pending');
-          await waitAccountRunning();
-          await ensureRoot(root);
-          setAccountPhase('reading');
-          try{return await enumerate(account,'posts',dateSearchUrl(account.handle,from,until),file,signal);}
-          catch(error){signal.throwIfAborted();return {posts:[],errors:[toolIssue(error)]};}
-        },
-        save:async listed=>{
-          const batch=new Map();
-          for(const post of listed){
-            merge(posts,post);
-            const key=accountKey(post);
-            const merged=posts.get(key);
-            if(savedSignatures.get(key)!==postSignature(merged))batch.set(key,merged);
-          }
-          const issues=await saveBatch(batch,!rangeLogin);
-          for(const post of listed){observeCreation(post);if(post.accountId===observedAccountId)matchedRange=true;}
-          return issues;
-        },
-        commit:async next=>{
-          signal.throwIfAborted();
-          if(!rangeLogin && observedAccountId)store.set(historyKey(),next);
+      }else{
+        let createdDay,matched=false;
+        function observe(post){
+          if(post.accountId!==observedAccountId)return;
+          const time=Date.parse(post.accountCreated);
+          if(time<=Date.parse(post.date))createdDay=calendarDay(time);
         }
-      }));
-    }finally{
-      exitAccountCooldown('pending');
+        for(const post of posts.values())observe(post);
+        const history=coverage.value.xHistory;
+        const outstanding=[...pending.values()].filter(item=>dayInRange(item.day));
+        // A manual fixed-range refresh checks for edits. While repairing a
+        // partial window, keep the other verified days sealed.
+        const refresh=fixed && !outstanding.length;
+        const ranges=refresh?[]:history.complete;
+        const issues=await scanHistory({...controls,ranges,searchedRanges:history.searched,pending:outstanding,report,
+          floor:account.since?Date.parse(account.since)/dayMs:undefined,
+          until:fixed?Date.parse(account.until)/dayMs+1:undefined,
+          accountFloor:()=>!fixed && createdDay!==undefined?createdDay:-Infinity,
+          search:(from,until)=>read(dateSearchUrl(account.handle,from,until),credentials),
+          save:async listed=>{
+            const batch=await saveBatch(listed,credentials,{history:true});
+            for(const post of listed){
+              observe(post);
+              if(post.accountId===observedAccountId)matched=true;
+            }
+            return batch;
+          },
+          commitCoverage:({searchedRanges,completeRanges})=>{
+            signal.throwIfAborted();
+            const preserved=refresh?subtractRange(history.complete,Date.parse(account.since)/dayMs,Date.parse(account.until)/dayMs+1):[];
+            coverage.value.xHistory={searched:searchedRanges,complete:[...completeRanges,...preserved]};
+            persistCoverage();
+          }
+        });
+        for(const issue of issues)reasons.add(issue);
+        if(issues.includes('history-pending')){
+          savedContent ||= outstanding.some(item=>{
+            const record=index.get(item.key);
+            return record && (record.text || record.media.some(m=>m.file && !m.error));
+          });
+        }
+        if(issues.length || !observedAccountId || (fixed && !matched && !run.retry)){
+          reasons.add('x-date-unverified');
+          if(!issues.length && fixed && !matched){
+            coverage.value.xHistory.complete=subtractRange(coverage.value.xHistory.complete,
+              Date.parse(account.since)/dayMs,Date.parse(account.until)/dayMs+1);
+            report({state:'pending'});
+          }
+        }
+      }
     }
-    for(const issue of issues)reasons.add(issue);
-    if(issues.length)reasons.add('x-date-unverified');
+    if(!fixed && !posts.size && !['history-pending','x-date-unverified'].some(issue=>reasons.has(issue))){
+      reasons.add('unverified-empty');
+    }
+    scopes.posts=listingCoverage('posts',{stop:reasons.size?'unverified':'end',resolved:posts.size,errors:[...reasons]});
   }
 
-  const igIncrementalIds=account.platform==='IG' && !run.retry && previous.phase==='complete' && Boolean(previous.success)
-    ? new Set(saved.filter(post=>!post.missing && !post.contentMissing && post.media.length && post.media.every(item=>!gap(item))).map(post=>post.id))
-    : undefined;
-  const opCache=account.platform==='IG' ? createIgOpCache() : undefined;
-  const igSinceMs=account.since ? since : undefined;
-
-  try {
-    await withLazyJar(()=>secret(account.platform),async getCookieFile=>{
-      const postLimiter=createSemaphore(4);
-      const inFlight=new Map();
-      const pipelined=new Map();
-      const pipelineIssues=new Set();
-      let pipelineError=null;
-
-      const enqueuePage=account.platform==='IG' && !run.retry ? async pagePosts=>{
-        for(const post of pagePosts){
-          merge(posts,post);
-          if(!account.accountId && /^\d+$/.test(post.accountId||''))account.accountId=post.accountId;
-          const key=accountKey(post);
-          if(inFlight.has(key) || pipelined.has(key))continue;
-          const snap={kind:post.kind,memberships:post.memberships.length,mediaCount:post.media.length};
-          const task=postLimiter.run(()=>archiveEntry(key,post,getCookieFile,pipelineIssues,false),signal)
-            .then(()=>{pipelined.set(key,snap);})
-            .catch(error=>{
-              if(!pipelineError)pipelineError=error;
-              if(!error.toolError && (storageCodes.has(error.code) || error.message==='storage')){
-                run.storageError=error;
-                run.controller.abort();
-              }
-            });
-          inFlight.set(key,task);
+  async function retryTikTok(credentials,login){
+    const {creatorPosts,webPosts}=require('./tiktokWeb');
+    for(const key of retryPlan.posts.keys()){
+      await waitAccountRunning();
+      const id=key.split(':')[2];
+      const kind=index.get(key)?.url?.endsWith('/photo/'+id)?'photo':'video';
+      const url='https://www.tiktok.com/@'+account.handle+'/'+kind+'/'+id;
+      const reads=[()=>creatorPosts(account,signal,{id}),()=>enumerate(account,'posts',url,null,signal)];
+      if(login)reads.push(()=>webPosts(account,login,signal,{id}));
+      let errors=[];
+      for(const read of reads){
+        signal.throwIfAborted();
+        setAccountPhase('reading');
+        let listing;
+        try{listing=await read();}
+        catch(error){
+          signal.throwIfAborted();
+          if(!error.toolError && storageCodes.has(error.code))throw error;
+          listing={posts:[],errors:[toolIssue(error)]};
         }
-      } : undefined;
+        const batch=await saveBatch(listing.posts.filter(p=>accountKey(p)===key),credentials);
+        errors=[...listing.errors,...batch.errors];
+        if(batch.saved || gate.limited || errors.some(issue=>['rate-limit','network','storage'].includes(issue)))break;
+      }
+      for(const issue of errors)reasons.add(issue);
+      if(gate.limited || errors.includes('rate-limit'))break;
+    }
+  }
 
-      let initialXListing=[];
-      if(rangeLogin) {
-        await backfill();
-      }else if(readListings)for(const [scope,url] of routes(account)){
+  async function updateOther(credentials,login){
+    const ig=account.platform==='IG';
+    if(run.retry && !ig)return retryTikTok(credentials,login);
+    const opCache=ig?createIgOpCache():undefined;
+    const sessionBox=run.igSession || (run.igSession={});
+    const savedPages=new Map();
+    let archiveError,closing=false,pipeline=Promise.resolve();
+    const extra={opCache,coveragePolicy:{requireEnd:true,allowKnownCutoff:false,allowDateCutoff:false},
+      onPage:page=>{
+        if(closing || !current() || signal.aborted)return Promise.resolve();
+        const task=pipeline.then(async()=>{
+          if(archiveError)throw archiveError;
+          const batch=await saveBatch(page,credentials);
+          for(const issue of batch.errors)reasons.add(issue);
+          for(const post of page)savedPages.set(accountKey(post),postSignature(post));
+          if(gate.limited)throw new Error('rate-limit');
+        });
+        pipeline=task.catch(error=>{archiveError ||= error;});
+        return task;
+      }};
+    const safeRead=async fn=>{
+      try{return await fn();}
+      catch(error){
+        signal.throwIfAborted();
+        if(!error.toolError && (storageCodes.has(error.code) || error.message==='storage'))throw error;
+        return {posts:[],errors:[toolIssue(error)]};
+      }
+    };
+    try{
+      for(const [scope,url] of routes(account)){
+        if(run.retry){
+          const storyScope=['story','highlight'].includes(scope);
+          const relevant=[...retryPlan.posts.keys()].some(key=>{
+            const prior=index.get(key);
+            return !savedSignatures.has(key) && (!prior || (prior.kind==='story')===storyScope);
+          });
+          if(!relevant)continue;
+        }
         await waitAccountRunning();
         setAccountPhase('reading');
-        try {
-          const loggedIn=secret(account.platform);
-          const sessionBox=run.igSession || (run.igSession={});
-          let result;
-          const igExtra={onPage:enqueuePage,opCache,sinceMs:igSinceMs,knownCompleteIds:igIncrementalIds};
-          const hasIgSession=Boolean(loggedIn && /\tsessionid\t/.test(loggedIn) && /\tcsrftoken\t/.test(loggedIn));
-          const hasXSession=Boolean(loggedIn && /\tauth_token\t/.test(loggedIn) && /\tct0\t/.test(loggedIn));
-          if(account.platform==='IG' && scope!=='posts' && loggedIn){
-            try {
-              const knownPosts=scope==='reels' ? new Map([...posts.values()].map(post=>[post.id,post])) : undefined;
-              result=await withJar(loggedIn,file=>enumerateSignedIn(account,scope,url,loggedIn,file,signal,false,scan=>{
-                status.igScopes={...status.igScopes,[scope]:scan};
-              },sessionBox,knownPosts,igExtra));
-            }catch(error) {
-              if(signal.aborted)throw error;
-              const issue=toolIssue(error);
-              result={posts:[],errors:[['rate-limit','network','missing-tool'].includes(issue)?issue:
-                {reels:'reels-unverified',story:'stories-unverified',highlight:'highlights-unverified'}[scope]]};
-            }
-          }else if(account.platform==='IG' && scope==='posts' && hasIgSession){
-            try {
-              result=await withJar(loggedIn,file=>enumerateSignedIn(account,scope,url,loggedIn,file,signal,false,scan=>{
-                status.igScan=scan;
-              },sessionBox,undefined,igExtra));
-            }catch(error) {
-              if(signal.aborted)throw error;
-              result={posts:[],errors:[toolIssue(error)]};
-            }
-          }else if(account.platform==='X' && hasXSession){
-            result=await withJar(loggedIn,file=>enumerate(account,scope,url,file,signal)).catch(error=>{
-              signal.throwIfAborted();
-              return {posts:[],errors:[toolIssue(error)]};
-            });
-          }else{
-            const creator=account.platform==='TikTok'?await require('./tiktokWeb').creatorPosts(account,signal,{sinceMs:account.since?since:undefined}):null;
-            if(creator?.secUid && creator.secUid!==account.secUid){
-              account.secUid=creator.secUid;
+        const signed=async()=>{
+          const known=scope==='reels'?new Map([...posts.values()].map(post=>[post.id,post])):undefined;
+          return enumerateSignedIn(account,scope,url,login,credentials,signal,false,scan=>{
+            if(scope==='posts')status.igScan=scan;
+            else status.igScopes={...status.igScopes,[scope]:scan};
+          },sessionBox,known,extra);
+        };
+        let result;
+        if(ig && login){
+          result=await safeRead(signed);
+        }else{
+          if(!ig){
+            result=await safeRead(()=>require('./tiktokWeb').creatorPosts(account,signal));
+            if(current() && !signal.aborted && result.secUid && result.secUid!==account.secUid){
+              account.secUid=result.secUid;
               flushResults();
-              store.set('accounts',accounts().map(row=>row.key===account.key ? {...row,secUid:creator.secUid} : row));
-            }
-            result=creator && (creator.posts.length || creator.errors.includes('rate-limit') || (creator.cutoff && !creator.errors.length))?creator:await enumerate(account,scope,url,null,signal).catch(error=>{
-              signal.throwIfAborted();
-              return {posts:[],errors:[toolIssue(error)]};
-            });
-            if(loggedIn && !result.cutoff && shouldTrySavedLogin(result)) {
-              try {
-                const authenticated=await withJar(loggedIn,file=>enumerateSignedIn(account,scope,url,loggedIn,file,signal,false,scan=>{status.igScan=scan;},sessionBox,undefined,igExtra));
-                if(!authenticated.errors.length || !result.posts.length) result=authenticated;
-                else {
-                  const combined=new Map(result.posts.map(post=>[accountKey(post),post]));
-                  for(const post of authenticated.posts)merge(combined,post);
-                  result={posts:[...combined.values()],errors:[...new Set([...result.errors,...authenticated.errors])]};
-                }
-              }catch(error) {
-                if(signal.aborted)throw error;
-                result.errors.push(toolIssue(error));
-              }
+              store.set('accounts',accounts().map(row=>row.key===account.key?{...row,secUid:result.secUid}:row));
             }
           }
-          for(const post of result.posts)merge(posts,post);
-          if(!account.accountId){
-            const found=result.posts.find(post=>/^\d+$/.test(post.accountId||''));
-            if(found)account.accountId=found.accountId;
+          if(!result || (!result.posts.length && !isCoverageComplete(result.coverage) &&
+            !result.errors.some(code=>['rate-limit','network'].includes(code)))){
+            const other=await safeRead(()=>enumerate(account,scope,url,null,signal));
+            if(result)other.errors=[...new Set([...result.errors,...other.errors])];
+            result=other;
           }
-          if(scope==='posts' && ['X','TikTok'].includes(account.platform) &&
-            !result.cutoff &&
-            (!result.posts.length || result.errors.includes('access')) &&
-            !result.errors.some(issue=>['rate-limit','network','missing-tool','outdated-tool'].includes(issue))) {
-            try {
-              const fallback=await publicFallback(account,signal);
-              if(fallback.posts.length) {
-                for(const post of fallback.posts)merge(posts,post);
-                if(account.platform==='X')reasons.add('replies-unverified');
-              }
-              result={posts:[...result.posts,...fallback.posts],errors:[...result.errors,...fallback.errors]};
-            }catch(error) {
-              if(signal.aborted)throw error;
-              reasons.add(toolIssue(error));
-            }
+          if(login && !isCoverageComplete(result.coverage) && shouldTrySavedLogin(result)){
+            const auth=await safeRead(signed);
+            if(isCoverageComplete(auth.coverage) && !auth.errors.length)result=auth;
+            else result={posts:[...result.posts,...auth.posts],errors:[...new Set([...result.errors,...auth.errors])],coverage:auth.coverage};
           }
-          for(const issue of result.errors)reasons.add(issue);
-          if(account.platform==='X' && scope==='posts')initialXListing=result.posts;
-          if(!result.posts.length && !result.errors.length && !result.cutoff && scope==='posts')reasons.add('unverified-empty');
-          if(account.platform==='IG' && reasons.has('rate-limit'))break;
-        }catch(error){
-          if(signal.aborted)throw error;
-          reasons.add(toolIssue(error));
-        }
-      }
-      if(inFlight.size){
-        await Promise.all([...inFlight.values()]);
-        if(pipelineError)throw pipelineError;
-      }
-      if(xDateRange && readListings) {
-        const listed=(rangeLogin ? [...posts.values()] : initialXListing)
-          .filter(post=>post.date && (!observedAccountId || observedAccountId===post.accountId));
-        const found=listed.some(post=>inDateRange(post.date));
-        if(rangeLogin) {
-          if(!matchedRange || reasons.size)reasons.add('x-date-unverified');
-        }else if(!found || !timelineCrossedBoundary(initialXListing,since,observedAccountId,true)) {
-          if(!reasons.has('rate-limit'))reasons.add('access');
-          reasons.add('x-date-unverified');
-        }
-      }
-      if(!rangeLogin){
-        const remaining=new Map();
-        for(const [key,post] of posts){
-          if(savedSignatures.get(key)===postSignature(post))continue;
-          const snap=pipelined.get(key);
-          if(!snap || post.kind!==snap.kind || post.memberships.length!==snap.memberships || post.media.length!==snap.mediaCount){
-            remaining.set(key,post);
+          if(!ig && !isCoverageComplete(result.coverage) && (!result.posts.length || result.errors.includes('access')) &&
+             !result.errors.some(code=>['rate-limit','network','missing-tool','outdated-tool','forbidden'].includes(code))){
+            const fallback=await safeRead(()=>publicFallback(account,signal));
+            result.posts.push(...fallback.posts);
+            result.errors.push(...fallback.errors);
           }
         }
-        if(remaining.size)await saveBatch(remaining,false,getCookieFile);
+        await pipeline;
+        if(archiveError)throw archiveError;
+        const remaining=result.posts.filter(post=>savedPages.get(accountKey(post))!==postSignature(post));
+        const batch=await saveBatch(remaining,credentials);
+        for(const issue of [...result.errors,...batch.errors])reasons.add(issue);
+        if(run.retry){
+          if(gate.limited || reasons.has('rate-limit'))break;
+          continue;
+        }
+        scopes[scope]=result.coverage || listingCoverage(scope,{resolved:result.posts.length,stop:'unverified'});
+        if(!isCoverageComplete(scopes[scope]) && !result.errors.length){
+          reasons.add(({reels:'reels-unverified',story:'stories-unverified',highlight:'highlights-unverified'})[scope] ||
+            (ig?'listing-incomplete':'photos-unverified'));
+        }
+        if(gate.limited || reasons.has('rate-limit'))break;
       }
-      if(account.platform==='X' && !account.until && readListings){
-        const reachedBeforeSince=Boolean(account.since) && !reasons.size && timelineCrossedBoundary(initialXListing,since,observedAccountId,false);
-        const reachedSinceDay=Boolean(account.since) && !reasons.size && timelineCrossedBoundary(initialXListing,since+86400000,observedAccountId,false);
-        if(!account.since || (secret('X') ? !reachedBeforeSince : !reachedSinceDay))await backfill();
-      }
-      if(run.retry && gaps.size){
-        reasons.add('unavailable');
-        for(const key of gaps.keys())noteIssue(index.get(key),0,1);
-      }
-    });
-  }catch(error) {
-    if(!error.toolError && (storageCodes.has(error.code) || error.message==='storage')) {
-      exitAccountCooldown('pending');
-      if(activePost)noteIssue(activePost,1,0);
-      reasons.add('storage');
-      setResult(account,{...status,phase:savedContent?'partial':'failed',counts,reasons:[...reasons],postIssues:[...postIssues.values()]});
-      run.storageError=error;
-      run.controller.abort();
-      throw new Error('storage');
+    }finally{
+      closing=true;
+      await pipeline;
+      if(archiveError)throw archiveError;
     }
-    if(signal.aborted) {
-      clearAccountCooldown();
-      if(['searching','cooldown'].includes(status.xHistory?.state)){
-        const {until:_until,...rest}=status.xHistory;
-        status.xHistory={...rest,state:'pending'};
-      }
-      setResult(account,{...status,phase:'stopped',counts,reasons:[...reasons],postIssues:[...postIssues.values()]});
-      throw error;
-    }
-    exitAccountCooldown('pending');
-    if(activePost)noteIssue(activePost,1,0);
-    reasons.add(toolIssue(error));
   }
-  counts.limited+=reasons.size;
-  const complete=!counts.failed && !counts.limited;
-  setResult(account,{...status,reasons:[...reasons],postIssues:[...postIssues.values()],accountId:observedAccountId,
-    phase:complete?'complete':savedContent?'partial':'failed',success:complete?new Date().toISOString():status.success});
+
+  let stopped=false,fatalError=false;
+  try{
+    await inspectSaved();
+    const priorRange=coverage.value.verifiedRange;
+    const reusable=Boolean(coverage.key && priorRange && !previous.rangeChanged && previous.phase==='complete' &&
+      rangeContains(priorRange,account) && priorRange.throughDay>=Math.min(today,account.until?Date.parse(account.until)/dayMs:today) &&
+      routes(account).every(([scope])=>isCoverageComplete(coverage.value.scopes[scope])));
+    signal.throwIfAborted();
+    if(run.retry && !retryPlan.hasWork && !reasons.size){
+      const noWork={...previous,attempt:status.attempt,started:false,reason:'no-retry-items',
+        counts:rollup(),postIssues:[],retryable:false,retrySummary:retryPlan.summary};
+      if(previous.phase==='running')noWork.phase='stopped';
+      retryCache.set(account.key,retryPlan.summary);
+      reportResult(noWork,{terminal:true});
+      return;
+    }
+    if(!run.retry || retryPlan.hasWork){
+      const login=secret(account.platform);
+      const credentials=providerFor(login,signal);
+      if(account.platform==='X')await updateX(credentials,login);
+      else await updateOther(credentials,login);
+    }
+    if(run.retry){
+      if(!reusable)reasons.add('listing-incomplete');
+      else Object.assign(scopes,coverage.value.scopes);
+    }
+    signal.throwIfAborted();
+  }catch(error){
+    exitAccountCooldown('pending');
+    if(!error.toolError && (storageCodes.has(error.code) || error.message==='storage' || error.code==='archive-inconsistent')){
+      if(error.code==='archive-inconsistent')reasons.add(error.code);
+      reasons.add('storage');
+      run.storageError=error;
+      requestStop(run.id);
+      fatalError=true;
+    }else if(signal.aborted){
+      stopped=true;
+      if(status.xHistory?.state==='searching')status.xHistory={...status.xHistory,state:'pending'};
+    }else{
+      reasons.add(toolIssue(error));
+      fatalError=true;
+    }
+  }
+  if(run.retry){
+    for(const issue of previous.reasons||[])if(!['history-pending','unavailable','media-rate-limit',
+      'audio-unverified','video-quality-unverified','media-invalid','media-unverified','quality-upgrade-failed','content-unverified','post-incomplete'].includes(issue))reasons.add(issue);
+  }
+  if(gate.limited){
+    reasons.delete('rate-limit');
+    reasons.add('media-rate-limit');
+  }
+  if(reasons.has('rate-limit') || gate.limited)run.limitedPlatforms.set(account.platform,gate.limited?'media-rate-limit':'rate-limit');
+  applyPending();
+  // An early page or a previous attempt may have failed before a later
+  // observation resolved the same item. Only the final record is authoritative.
+  for(const code of ['audio-unverified','video-quality-unverified','media-invalid','media-unverified','quality-upgrade-failed','content-unverified'])reasons.delete(code);
+  for(const item of pending.values())if(dayInRange(item.day)){
+    for(const issue of item.issues)if(archiveMessages[issue])reasons.add(issue);
+  }
+  if(account.platform==='X' && [...pending.values()].some(p=>dayInRange(p.day)))reasons.add('history-pending');
+  const unresolvedIds=new Set();
+  for(const scope of Object.values(scopes)){
+    const ids=scope.failedIds||[];
+    for(const id of ids){
+      const key=[account.platform,observedAccountId,id].join(':');
+      if(!postIssues.has(key))unresolvedIds.add(key);
+    }
+    counts.limited+=Math.max(0,(scope.failed||0)-ids.length);
+  }
+  counts.limited+=unresolvedIds.size;
+  const coverageComplete=routes(account).every(([scope])=>isCoverageComplete(scopes[scope]));
+  if(!coverageComplete && !stopped && !reasons.size)reasons.add('listing-incomplete');
+  if(!current())return;
+  const {summary:retrySummary,hasWork:retryable}=await buildRetryPlan({...account,accountId:observedAccountId},
+    index.values(),pending.values());
+  if(!current())return;
+  retryCache.set(account.key,retrySummary);
+  const finalize=()=>finalizeAccountResult({status:{...status,accountId:observedAccountId,retryable,retrySummary},counts,
+    reasons,postIssues:[...postIssues.values()],coverageComplete,savedContent,stopped,fatalError,retry:run.retry});
+  let result=finalize();
+  if(!run.storageError && coverage?.key){
+    try{
+      persistCoverage(result.phase==='complete' && !run.retry?{
+        since:account.since||null,until:account.until||null,verifiedAt:result.success,
+        throughDay:Math.min(today,account.until?Date.parse(account.until)/dayMs:today)
+      }:null);
+    }catch(error){
+      reasons.add('storage');
+      fatalError=true;
+      result=finalize();
+      run.storageError=error;
+      requestStop(run.id);
+    }
+  }
+  reportResult(result,{terminal:true});
+  if(run.storageError)throw run.storageError;
 }
 
 async function waitUntilRunning(run,workerKey) {
@@ -1194,11 +1313,12 @@ function start(key,retry) {
   busy();
   const selected=accounts().filter(a=>key==null || a.key===key);
   if(!selected.length || (retry && key==null))return false;
-  const run={
-    phase:'preparing',paused:false,controller:new AbortController(),
-    active:null,activeSet:new Set(),phases:new Map(),cooldowns:new Map(),retry,
+  const run=beginOperation('backing-up',{
+    accountKeys:selected.map(a=>a.key),phase:'preparing',paused:false,
+    active:null,activeSet:new Set(),phases:new Map(),cooldowns:new Map(),limitedPlatforms:new Map(),retry,
     directLimiter:createSemaphore(6),toolLimiter:createSemaphore(2),storageError:null
-  };
+  });
+  indexSequence++;
   job=run;emit();
   (async()=>{
     try{
@@ -1210,10 +1330,17 @@ function start(key,retry) {
         list.push(account);
         groups.set(account.platform,list);
       }
-      const index=new Map((await scan(root.real,{platforms:[...groups.keys()]})).map(post=>[accountKey(post),post]));
+      run.archiveIssues=[];
+      const index=new Map((await scan(root.real,{signal:run.controller.signal,omitVersions:true,platforms:[...groups.keys()],onIssue:issue=>run.archiveIssues.push(issue)})).map(post=>[accountKey(post),post]));
       const results=await Promise.allSettled([...groups.values()].map(async group=>{
         for(const account of group){
           await waitUntilRunning(run);
+          const limit=run.limitedPlatforms.get(account.platform);
+          if(limit){
+            setResult(account,{attempt:new Date().toISOString(),success:account.result?.success,
+              phase:'failed',counts:rollup(),reasons:[limit],postIssues:account.result?.postIssues||[],coverageVersion:1},{runId:run.id,terminal:true});
+            continue;
+          }
           run.activeSet.add(account.key);
           run.active=[...run.activeSet][0] || null;
           emit();
@@ -1229,68 +1356,110 @@ function start(key,retry) {
         }
       }));
       const failed=results.find(item=>item.status==='rejected');
-      if(failed && run.storageError)throw run.storageError;
+      if(failed)throw run.storageError || failed.reason;
     }catch(error){
-      if(!run.controller.signal.aborted && !run.active && !run.activeSet.size) {
-        for(const account of selected)setResult(account,{
-          attempt:new Date().toISOString(),success:account.result?.success,
-          phase:'partial',counts:rollup(),reasons:[storageCodes.has(error.code)||error.message==='storage'?'storage':toolIssue(error)]
-        });
+      const stopped=run.controller.signal.aborted && !run.storageError;
+      for(const account of selected){
+        if(run.terminal.has(account.key))continue;
+        const result=finalizeAccountResult({status:{attempt:new Date().toISOString(),success:account.result?.success,
+          coverageVersion:1},initializationFailed:!stopped,stopped});
+        setResult(account,result,{runId:run.id,immediate:false,terminal:true});
       }
-    }finally{flushResults();job=null;emit();}
-  })();
+    }finally{
+      if(isCurrentOperation(run.id)){
+        try{flushResults();}finally{finish(run);}
+      }
+    }
+  })().catch(()=>{if(isCurrentOperation(run.id))finish(run);});
   return true;
 }
 
 function register(name,handler){
   ipcMain.handle('sns:'+name,(event,...args)=>{
     if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('Forbidden');
+    if(operations.quitting && name!=='state')throw Error('busy');
     return handler(...args);
   });
 }
 
-async function listArchive() {
-  const seq=++librarySequence;
-  const paths=new Map(), exports=new Map();
-  let records;
-  try {records=await scan(libraryPath());}
-  catch(error){
-    if(error.code==='ENOENT' && !store.has('root') && !store.has('library'))return {records:[],root:libraryPath()};
-    return {records:[],root:libraryPath(),unavailable:true};
+// Index only on explicit refresh, a root/range change or a completed mutation.
+// State IPC remains a synchronous read, including during progress events.
+function refreshRetryIndex(scanned){
+  if(getOperationState().busy)return;
+  const seq=++indexSequence;
+  const selected=accounts().filter(a=>a.accountId);
+  if(!selected.length)return;
+  const root=rootPath();
+  return track((async()=>{
+    const real=await fs.realpath(root);
+    const {dev,ino}=await fs.stat(real);
+    const signal=indexController.signal;
+    const records=scanned || await scan(real,{signal,omitVersions:true,platforms:new Set(selected.map(a=>a.platform))});
+    for(const account of selected){
+      if(seq!==indexSequence || operations.quitting)return;
+      const {value}=readCoverage(store,{real,dev,ino},account,account.accountId);
+      const plan=await buildRetryPlan(account,records,value.pending,{signal,verify:async record=>{
+        const checks=await mapLimit(record.media,4,async m=>[m.id,await verified(record.folder,m,{fast:true})],{signal});
+        return new Map(checks);
+      }});
+      if(seq!==indexSequence || operations.quitting)return;
+      retryCache.set(account.key,plan.summary);
+    }
+    emit();
+  })().catch(()=>{}));
+}
+
+async function listArchive(){
+  if(operations.current?.kind==='deleting')throw Error('busy-deleting');
+  const seq=++librarySequence,gen=rootGen,root=libraryPath(),signal=indexController.signal;
+  const stale=()=>seq!==librarySequence || gen!==rootGen || root!==libraryPath() || operations.quitting;
+  let index;
+  try{
+    index=await createLibraryIndex(root,{rootGen:gen,signal,read:scan,onScan:records=>{
+      if(!stale() && root===rootPath())refreshRetryIndex(records);
+    }});
+  }catch(error){
+    if(stale())return {stale:true};
+    if(error.code!=='ENOENT' || store.has('root') || store.has('library')){
+      libraryIndex=null;mediaPaths.clear();exportPaths.clear();
+      return {root,records:[],unavailable:true};
+    }
+    index=await createLibraryIndex(root,{rootGen:gen,read:async()=>[]});
   }
-  const checked=new Map();
-  async function present(folder,items){
-    return Promise.all(items.map(async item=>{
-      const candidate=fileName(item.file)&&path.join(folder,item.file);
-      let available=false;
-      if(candidate){
-        if(!checked.has(candidate)){
-          checked.set(candidate,fs.lstat(candidate).then(stat=>stat.isFile(),()=>false));
-        }
-        available=await checked.get(candidate);
-      }
-      if(!available)return {...item,available:false};
-      const key=stableKey('media',candidate);
-      paths.set(key,candidate);
-      return {...item,available:true,href:'sns-media://archive/'+key};
-    }));
-  }
-  const views=await mapLimit(records,32,async p=>{
-    const exportId=stableKey('export',p.folder);
-    exports.set(exportId,p.folder);
-    const media=await present(p.folder,p.media);
-    const versions=[];
-    for(const v of p.versions)versions.push({...v,media:await present(p.folder,v.media)});
-    return {...p,exportId,media,versions};
-  });
-  if(seq===librarySequence){mediaPaths=paths;exportPaths=exports;}
-  return {root:libraryPath(),records:views};
+  const first=await index.queryLibrary({generation:index.generation});
+  if(stale())return {stale:true};
+  libraryIndex=index;
+  mediaPaths=index.paths;exportPaths=index.exports;
+  return {root,...index.summary(),...first};
+}
+
+function currentLibrary(input){
+  if(operations.current?.kind==='deleting')throw Error('busy-deleting');
+  if(!libraryIndex || input?.generation!==libraryIndex.generation)throw Error('selection-expired');
+  return libraryIndex;
 }
 
 async function chooseFolder(kind) {
   busy();
   const {canceled,filePaths}=await dialog.showOpenDialog(window,{properties:['openDirectory','createDirectory']});
-  if(!canceled){busy();store.set(kind,await fs.realpath(filePaths[0]));emit();}
+  if(!canceled){
+    busy();
+    const next=await fs.realpath(filePaths[0]);
+    busy();
+    const changed=kind==='root' && rootPath()!==next;
+    if(changed || (kind==='library' && libraryPath()!==next)){
+      rootGen++;
+      librarySequence++;
+      libraryIndex=null;
+      mediaPaths.clear();
+      exportPaths.clear();
+    }
+    store.set(kind,next);
+    if(changed)store.set('accounts',accounts().map(row=>row.result?
+      {...row,result:{...row.result,rangeChanged:true}}:row));
+    if(changed){retryCache.clear();refreshRetryIndex();}
+    emit();
+  }
 }
 
 function jobState() {
@@ -1312,7 +1481,7 @@ function jobState() {
     phase,
     active:activeKeys[0]||null,
     activeKeys,
-    single:job.single,
+    single:job.single,retry:job.retry,
     paused:job.paused,
     stopping:job.controller.signal.aborted,
     cooldown,
@@ -1320,9 +1489,31 @@ function jobState() {
   };
 }
 
+async function validatedFolder(exportId){
+  const snapshot=typeof exportId==='string' && exportPaths.get(exportId);
+  if(!snapshot || snapshot.exportId!==exportId)throw Error('invalid-path');
+  const generation=rootGen,root=libraryPath();
+  let checked;
+  try{checked=await validateArchiveTarget(root,snapshot,{expectedRootGen:generation});}
+  catch{throw Error('archive-changed');}
+  if(generation!==rootGen || root!==libraryPath() || snapshot!==exportPaths.get(exportId))throw Error('archive-changed');
+  return checked.folder;
+}
+
+async function validatedMedia(id){
+  const file=mediaPaths.get(id);
+  if(!file || !fileName(path.basename(file)))throw Error('invalid-path');
+  const root=await fs.realpath(libraryPath());
+  if(!inside(root,file) || await fs.realpath(file)!==file ||
+      !(await fs.lstat(file)).isFile() || file!==mediaPaths.get(id))throw Error('invalid-path');
+  return file;
+}
+
 function setup(){
-  register('state',()=>({accounts:accounts(),root:rootPath(),library:libraryPath(),lang:langCode(),
-    job:jobState(),
+  register('retry-index',()=>refreshRetryIndex());
+  register('state',()=>({accounts:accounts().map(a=>retryState(a,retryCache.get(a.key))),root:rootPath(),library:libraryPath(),lang:langCode(),
+    job:jobState(),operation:getOperationState(),
+    loginAccess:Object.fromEntries(loginAccess),
     login:Object.fromEntries(Object.keys(sites).map(p=>[p,loginStatus(p)]))}));
   register('save-account',(platform,input,since,key,until)=>{
     busy();
@@ -1338,89 +1529,105 @@ function setup(){
     if(key && key!==next.key)throw new Error('invalid-account');
     const found=rows.findIndex(row=>row.key===next.key);
     const range={since:since||null,until:until||null};
-    if(found>=0) rows[found]={...rows[found],...range};
+    if(found>=0){
+      const row=rows[found];
+      const changed=(row.since||null)!==range.since || (row.until||null)!==range.until;
+      rows[found]={...row,...range,...(changed && row.result?{result:{...row.result,rangeChanged:true}}:{})};
+    }
     else rows.push({...next,...range});
-    store.set('accounts',rows);emit();
+    store.set('accounts',rows);retryCache.delete(next.key);refreshRetryIndex();emit();
   });
-  register('remove-account',key=>{busy();store.set('accounts',accounts().filter(a=>a.key!==key));emit();});
+  register('remove-account',key=>{busy();retryCache.delete(key);indexSequence++;store.set('accounts',accounts().filter(a=>a.key!==key));emit();});
   register('start',start);
   register('backup-post',backupPost);
   register('control',action=>{
     if(!job)return;
-    if(action==='stop')job.controller.abort();
+    if(action==='stop')requestStop(job.id);
     else if(action==='pause')job.paused=true;
     else if(action==='resume')job.paused=false;
     emit();
   });
   register('folder',kind=>{if(['root','library'].includes(kind))return chooseFolder(kind);});
-  register('library',listArchive);
+  register('library',()=>track(listArchive()));
+  register('library-query',input=>track(currentLibrary(input).queryLibrary(input)));
+  register('library-detail',input=>track(currentLibrary(input).getPostDetail(input)));
+  register('library-selection',input=>currentLibrary(input).prepareSelection(input));
   register('delete-posts',async ids=>{
     busy();
-    if(!Array.isArray(ids) || !ids.length || ids.length>10000)throw new Error('invalid-path');
+    if(!Array.isArray(ids))ids=currentLibrary(ids).consumeSelection(ids);
+    else if(!ids.length || ids.length>10000 || ids.some(id=>typeof id!=='string' || id.length>1024))throw new Error('invalid-path');
     const uniqueIds=[...new Set(ids.filter(id=>typeof id==='string' && id))];
     if(!uniqueIds.length)throw new Error('invalid-path');
-    const targets=[], failed=[];
-    for(const id of uniqueIds){
-      const folder=exportPaths.get(id);
-      if(!folder){failed.push({id,reason:'invalid-path'});continue;}
-      targets.push({id,folder});
-    }
-    if(!targets.length)return {deleted:[],missing:[],failed};
-    const result=await trashPostFolders(libraryPath(),targets,{trashItem:folder=>shell.trashItem(folder)});
-    const removedFolders=new Set();
-    for(const id of [...result.deleted,...result.missing]){
-      const folder=exportPaths.get(id);
-      if(folder)removedFolders.add(folder);
-      exportPaths.delete(id);
-    }
-    if(removedFolders.size){
-      for(const [key,file] of mediaPaths){
-        if(removedFolders.has(path.dirname(file)))mediaPaths.delete(key);
+    const run=beginOperation('deleting');
+    librarySequence++;
+    indexSequence++;
+    emit();
+    try{
+      const targets=[],failed=[];
+      for(const id of uniqueIds){
+        const snapshot=exportPaths.get(id);
+        if(!snapshot){failed.push({id,reason:'archive-changed'});continue;}
+        targets.push(snapshot);
       }
+      const result=await deleteBatches(libraryPath(),targets,{expectedRootGen:rootGen,trash:trashPostFolders,
+        onProgress:value=>{if(window && !window.isDestroyed())window.webContents.send('sns:delete-progress',value);},
+        signal:run.controller.signal,trashItem:folder=>shell.trashItem(folder)});
+      if(isCurrentOperation(run.id)){
+        const removed=new Set([...result.deleted,...result.missing]);
+        libraryIndex?.remove(removed);
+        librarySequence++;
+      }
+      return {...result,failed:[...failed,...result.failed]};
+    }finally{
+      finish(run);
+      if(!operations.quitting)refreshRetryIndex();
     }
-    return {deleted:result.deleted,missing:result.missing,failed:[...failed,...result.failed]};
   });
   register('copy-text',value=>{if(typeof value==='string' && value.length<1000000)require('electron').clipboard.writeText(value);});
   register('login',openLogin);
   register('paste-x-login',(authToken,csrfToken)=>{
     busy();
+    invalidateLogin('X');
+    emit();
     const content=pastedXSnapshot(authToken,csrfToken);
-    saveLogin('X',content);
-    void refreshSavedAccess('X',content);
+    return runLoginCheck('X',content,{candidate:true});
+  });
+  register('cancel-x-check',()=>{
+    if(loginProbes.has('X')){invalidateLogin('X');emit();}
   });
   register('clear-login',platform=>{
     busy();
     if(!Object.hasOwn(sites,platform))return;
-    loginProbes.get(platform)?.abort();
-    loginProbes.delete(platform);
-    loginWindows.get(platform)?.close();
-    store.delete(credentialKey(platform));loginStates.delete(platform);emit();
+    invalidateLogin(platform);
+    loginWindows.get(platform)?.win.destroy();
+    const previous=store.get(credentialKey(platform));
+    if(previous!==undefined)commitCredential(store,platform,undefined,previous);
+    loginStates.delete(platform);
+    emit();
   });
-  register('check-login',async platform=>{
+  register('check-login',platform=>{
     if(!Object.hasOwn(sites,platform) || loginStatus(platform)==='checking')return;
+    const open=loginWindows.get(platform);
+    if(open && !open.win.isDestroyed())return open.recheck();
     const blob=store.get(credentialKey(platform));
     const content=secret(platform);
-    if(!content){setLoginStatus(platform,blob?'capture-failed':'not-captured');return;}
-    await refreshSavedAccess(platform,content);
+    if(!content && platform!=='TikTok'){setLoginStatus(platform,blob?'capture-failed':'not-captured');return;}
+    return runLoginCheck(platform,content);
   });
-  register('language',lang=>{if(['zh-Hant','en','ja'].includes(lang)){store.set('lang',lang);setupMenu();}});
+  register('language',lang=>{if(isLanguage(lang)){store.set('lang',lang);setupMenu();}});
   register('source',value=>{
-    const url=new URL(value);
-    if(url.protocol==='https:'&&!url.port&&!url.username&&!url.password&&Object.values(sites).some(site=>own(url.hostname,site.host)))return shell.openExternal(url.href);
+    if(typeof value!=='string' || value.length>2048 || !/^https:\/\/[a-z.]+\//i.test(value) ||
+        /[\s\\\x00-\x1f\x7f]/.test(value))throw Error('invalid-post-link');
+    let link;
+    try{link=postLink(value);}catch{throw Error('invalid-post-link');}
+    return shell.openExternal(link.url);
   });
-  register('reveal',async folder=>{
-    if(typeof folder!=='string' || !folder)throw new Error('invalid-path');
-    const root=await fs.realpath(libraryPath());
-    const real=await fs.realpath(folder);
-    if(!inside(root,real))throw new Error('invalid-path');
-    const issue=await shell.openPath(real);
-    if(issue)throw new Error('storage');
+  register('reveal',async exportId=>{
+    const issue=await shell.openPath(await validatedFolder(exportId));
+    if(issue)throw Error('storage');
   });
   register('copy',async (id,whole)=>{
-    const source=whole?exportPaths.get(id):mediaPaths.get(id);
-    if(!source)return;
-    const root=await fs.realpath(libraryPath());
-    if(await fs.realpath(source)!==source || !inside(root,source))throw new Error('invalid-path');
+    const source=whole?await validatedFolder(id):await validatedMedia(id);
     const directory=whole?source:path.dirname(source);
     if(whole){
       const chosen=await dialog.showOpenDialog(window,{properties:['openDirectory','createDirectory']});
@@ -1428,6 +1635,7 @@ function setup(){
       const parent=await fs.realpath(chosen.filePaths[0]);
       const library=await fs.realpath(libraryPath());
       if(sameOrInside(library,parent))throw new Error('invalid-path');
+      if(await validatedFolder(id)!==source)throw Error('archive-changed');
       const dest=await fs.mkdtemp(path.join(parent,path.basename(directory)+'-'));
       try{
         for(const entry of await fs.readdir(directory,{withFileTypes:true})){
@@ -1448,6 +1656,7 @@ function setup(){
       }
       const temp=path.join(parent,'.sns-save-'+randomUUID());
       try{
+        if(await validatedMedia(id)!==source)throw Error('archive-changed');
         await fs.copyFile(source,temp,require('node:fs').constants.COPYFILE_EXCL);
         await fs.rename(temp,targetFile);
       }finally{
@@ -1467,15 +1676,14 @@ function create(){
 }
 
 app.whenReady().then(()=>{
+  track(authTemp.cleanupExpired().catch(()=>{}));
   setup();
   setupMenu();
   protocol.handle('sns-media',async request=>{
     const url=new URL(request.url);
-    const file=mediaPaths.get(url.pathname.slice(1));
-    if(url.hostname!=='archive' || !file)return new Response(null,{status:404});
+    if(url.host!=='archive' || url.username || url.password || url.search || url.hash)return new Response(null,{status:404});
     try{
-      const actual=await fs.realpath(file), root=await fs.realpath(libraryPath());
-      if(actual!==file || !inside(root,actual))return new Response(null,{status:404});
+      const actual=await validatedMedia(url.pathname.slice(1));
       const headers=new Headers();
       const range=request.headers.get('range');
       if(range)headers.set('range',range);
@@ -1483,11 +1691,36 @@ app.whenReady().then(()=>{
     }catch{return new Response(null,{status:404});}
   });
   create();
-  app.on('activate',()=>{if(!window || window.isDestroyed())create();});
+  app.on('activate',()=>{if(!operations.quitting && (!window || window.isDestroyed()))create();});
 });
-app.on('before-quit',()=>{
-  job?.controller.abort();
-  for(const controller of loginProbes.values())controller.abort();
-  loginProbes.clear();
+let shutdownComplete=false,shutdownTask;
+function shutdown({timeoutMs=10000}={}){
+  return operations.shutdown({timeoutMs,
+    stop:async()=>{
+      indexSequence++;
+      librarySequence++;
+      indexController.abort();
+      for(const controller of loginProbes.values())controller.abort();
+      loginProbes.clear();
+      for(const {win} of loginWindows.values())if(!win.isDestroyed())win.destroy();
+      await stopChildren();
+    },
+    onTimeout:()=>{void stopChildren();},
+    drain:async()=>{
+      while(background.size)await Promise.allSettled([...background]);
+      await stopChildren();
+      await authTemp.drain();
+      await drainRemoteSessions();
+    },
+    flush:flushResults
+  });
+}
+app.on('before-quit',event=>{
+  if(shutdownComplete)return;
+  event.preventDefault();
+  if(!shutdownTask)shutdownTask=shutdown().then(()=>{
+    shutdownComplete=true;
+    app.quit();
+  });
 });
 app.on('window-all-closed',()=>{if(process.platform!=='darwin')app.quit();});

@@ -17,7 +17,8 @@ function failure(code, message, retryable = false) {
 async function receive(url, file, signal, request, written, {
   headerTimeoutMs = DEFAULT_HEADER_TIMEOUT_MS,
   stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
-  maxBytes = DEFAULT_MAX_BYTES
+  maxBytes = DEFAULT_MAX_BYTES,
+  gate
 } = {}) {
   const controller = new AbortController();
   let timedOut = false;
@@ -55,12 +56,13 @@ async function receive(url, file, signal, request, written, {
     if (status === 401 || status === 403) error = failure('access', 'Media access denied');
     else if (status === 429) error = failure('rate-limit', 'Media request rate limited');
     else if (status === 408 || status >= 500) error = failure('network', 'Media server error', true);
-    else if (status !== 200 || !response.body || /^(?:text\/|application\/(?:json|xml|xhtml\+xml))/i.test(type)) {
+    else if (status !== 200 || response.headers.has('content-range') || !response.body || /^(?:text\/|application\/(?:json|xml|xhtml\+xml))/i.test(type)) {
       error = failure('invalid-media', 'Response is not a complete media file');
     } else if (expected !== null && expected > maxBytes) {
       error = failure('invalid-media', 'Media exceeds maximum allowed size');
     }
     if (error) {
+      if (gate && error.code === 'rate-limit') gate.limited = true;
       await response.body?.cancel().catch(() => {});
       throw error;
     }
@@ -108,6 +110,7 @@ async function receive(url, file, signal, request, written, {
 
 async function downloadMedia(url, file, signal, {
   request = fetch,
+  gate,
   wait = (delay, abortSignal) => sleep(delay, undefined, { signal: abortSignal }),
   headerTimeoutMs = DEFAULT_HEADER_TIMEOUT_MS,
   stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
@@ -117,16 +120,18 @@ async function downloadMedia(url, file, signal, {
   if (!mediaURL(url)) throw failure('invalid-media', 'Unsupported media host');
   for (let attempt = 0; attempt < 3; attempt++) {
     signal.throwIfAborted();
+    if (gate?.limited) throw failure('rate-limit', 'Media request rate limited');
     let created = false;
     const deadline = AbortSignal.timeout(totalTimeoutMs);
     try {
       return await receive(url, file, AbortSignal.any([signal, deadline]), request, () => { created = true; }, {
-        headerTimeoutMs, stallTimeoutMs, maxBytes
+        headerTimeoutMs, stallTimeoutMs, maxBytes, gate
       });
     } catch (error) {
+      if (gate && error.code === 'rate-limit') gate.limited = true;
       if (created) await fs.rm(file, { force: true });
       signal.throwIfAborted();
-      if ((!error.retryable && !deadline.aborted) || attempt === 2) throw error;
+      if (error.code === 'rate-limit' || (!error.retryable && !deadline.aborted) || attempt === 2) throw error;
       await wait(500 * 2 ** attempt, signal);
     }
   }

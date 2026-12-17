@@ -6,11 +6,14 @@
   "main": "src/main/sns/main.js",
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder",
-    "build:mac": "electron-builder --mac --x64 --arm64",
-    "build:win": "node scripts/prepare-windows-tools.js && electron-builder --win",
+    "build": "node scripts/check-release.js --begin && electron-builder",
+    "build:mac": "node scripts/check-release.js --begin --mac && electron-builder --mac --x64 --arm64",
+    "build:win": "node scripts/prepare-windows-tools.js && node scripts/check-release.js --begin --windows && electron-builder --win",
     "test": "node scripts/test.js",
-    "test:desktop": "electron scripts/smoke-sns.js",
+    "test:desktop": "node scripts/run-smoke.js",
+    "test:plugin": "node scripts/test-plugin.js",
+    "check:routes": "node scripts/check-gallery-routes.js",
+    "check:packages": "node scripts/check-release.js --packages",
     "check:release": "node scripts/check-release.js"
   },
   "author": "nokilkh",
@@ -30,20 +33,7 @@
     },
     "publish": null,
     "extraResources": [
-      {"from":"resources/tiktok-plugins","to":"tiktok-plugins","filter":["**/*.py"]},
-      {
-        "from": "resources/tools/windows",
-        "to": "tools/windows",
-        "filter": [
-          "yt-dlp.exe",
-          "ffmpeg.exe",
-          "ffprobe.exe",
-          "deno.exe",
-          "LICENSE*",
-          "NOTICE*",
-          "gallery-dl.exe"
-        ]
-      }
+      {"from":"resources/tiktok-plugins","to":"tiktok-plugins","filter":["**/*.py"]}
     ],
     "mac": {
       "category": "public.app-category.utilities",
@@ -59,6 +49,21 @@
       "artifactName": "SNS-Downloader-${version}-macOS-${arch}.${ext}"
     },
     "win": {
+      "extraResources": [
+        {
+          "from": "resources/tools/windows",
+          "to": "tools/windows",
+          "filter": [
+            "yt-dlp.exe",
+            "ffmpeg.exe",
+            "ffprobe.exe",
+            "deno.exe",
+            "LICENSE*",
+            "NOTICE*",
+            "gallery-dl.exe"
+          ]
+        }
+      ],
       "target": [
         {
           "target": "nsis",

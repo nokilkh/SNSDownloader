@@ -48,3 +48,57 @@ test('January to June saves each Hong Kong month and waits 15 minutes on repeate
   assert.deepEqual(events,['search 2019-07-01','save','wait','search 2019-07-01','save','wait',
     ...['07','06','05','04','03','02'].flatMap(m=>['search 2019-'+m+'-01','save'])]);
 });
+
+const {runXWithCooldown}=require('../src/main/sns/xHistory');
+const {summarizeRecord}=require('../src/main/sns/backupResult');
+test('two limited items reopen only June 15 and survive restart and omission until repaired',async()=>{
+  const start=Date.parse('2026-06-01')/day,end=start+30;
+  const record={platform:'X',accountId:'1',id:'2',date:'2026-06-14T16:00:00Z',missing:2,media:[]};
+  const {key,pending,limited,failed}=summarizeRecord(record);
+  assert.equal(failed,0);
+  assert.equal(limited,2);
+  let state,mode=0;
+  const calls=[];
+  const run=()=>scanHistory({now,floor:start,until:end,ranges:state?.completeRanges,
+    searchedRanges:state?.searchedRanges,pending:state?.pending,
+    search:async(from,to)=>{calls.push([from,to]);return {posts:mode===1?[]:[record],errors:[]};},
+    save:async()=>({errors:[],pending:mode?[]:[pending],resolvedKeys:mode===2?[key]:[]}),
+    commitCoverage:value=>{state=JSON.parse(JSON.stringify(value));}});
+  assert.deepEqual(await run(),['history-pending']);
+  assert.deepEqual(state.searchedRanges,[[start,end]]);
+  assert.deepEqual(state.completeRanges,[[start,start+14],[start+15,end]]);
+  assert.equal(state.pending[0].day,start+14);
+  mode++;
+  assert.deepEqual(await run(),['history-pending']);
+  assert.equal(state.pending[0].key,key);
+  mode++;
+  assert.deepEqual(await run(),[]);
+  assert.deepEqual(state.completeRanges,[[start,end]]);
+  assert.deepEqual(state.pending,[]);
+  assert.deepEqual(calls.slice(1),Array(2).fill(['2026-06-14','2026-06-16']));
+});
+
+test('timeline and history use three 900000 ms cooldowns, save every partial batch, and recheck before resuming',async()=>{
+  let attempts=0,saved=0,checks=0;
+  const waits=[];
+  const result=await runXWithCooldown({
+    read:async()=>({posts:[++attempts],errors:attempts<4?['rate-limit']:[]}),
+    save:async posts=>{saved+=posts.length;return {errors:[]};},
+    wait:async ms=>waits.push(ms),ensureStorage:async()=>{checks++;}});
+  assert.deepEqual(result.errors,[]);
+  assert.deepEqual(waits,[900000,900000,900000]);
+  assert.equal(checks,4);
+  assert.equal(saved,4);
+});
+
+test('cooldown cancellation prevents another search and mixed network errors do not loop',async()=>{
+  const controller=new AbortController();
+  let attempts=0;
+  await assert.rejects(scanHistory({floor,now,signal:controller.signal,
+    search:async()=>{attempts++;return {posts:[],errors:['rate-limit']};},
+    save:async()=>[],wait:async()=>controller.abort()}),{name:'AbortError'});
+  assert.equal(attempts,1);
+  const result=await runXWithCooldown({read:async()=>({posts:[],errors:['rate-limit','network']}),
+    save:async()=>[],wait:async()=>assert.fail('mixed errors must stop')});
+  assert.deepEqual(result.errors,['rate-limit','network']);
+});

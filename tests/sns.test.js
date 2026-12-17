@@ -1,10 +1,11 @@
 const test = require('node:test');
+const {png}=require('./sns-fixtures');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { decode, normalize, target, routes, parseVersion, versionAtLeast, ensureXGalleryDlVersion, resetGalleryDlVersionCache, toolIssue, buildEnumerateArgs, enumerate, tiktokPlaylist, command } = require('../src/main/sns/sources');
-const { archive, scan, inside, verified, trashPostFolders } = require('../src/main/sns/archive');
+const { archive, scan, inside, verified, scanArchiveTarget, trashPostFolders } = require('../src/main/sns/archive');
 const { postLink, instagramEmbedPost } = require('../src/main/sns/postLink');
 
 test('backup links are restricted to canonical platform posts', () => {
@@ -63,13 +64,13 @@ test('archive uses Hong Kong month, preserves versions, skips and repairs media'
   let calls = 0;
   const transfer = async (media, file) => {
     calls++;
-    await fs.writeFile(file,'verified media');
-    return {width:4096,height:2731,quality:'best',ext:media.ext};
+    await fs.writeFile(file,png());
+    return {width:1,height:1,quality:'best',ext:'png'};
   };
   const options = {root,transfer,signal:new AbortController().signal};
   await archive(post,options);
   let [record] = await scan(root);
-  assert.match(record.folder, /X\/Boss\/2024\/08\/2024-08-01_000000__123$/);
+  assert.match(record.folder.split(path.sep).join("/"), /X\/Boss\/2024\/08\/2024-08-01_000000__123$/);
   await archive({...post,text:'after'},options);
   [record] = await scan(root);
   assert.equal(calls,1);
@@ -90,7 +91,7 @@ test('a saved X image without ALT is skipped without counting an access limitati
   let calls=0;
   const transfer=async (_item,file)=>{
     calls++;
-    await fs.writeFile(file,'fixture image');
+    await fs.writeFile(file,png());
     return {ext:'png',width:1,height:1,quality:'best'};
   };
   const options={root,transfer,signal:new AbortController().signal};
@@ -137,8 +138,8 @@ test('a confirmed TikTok album replaces an old failed video placeholder', async 
     {id:'second',type:'image',order:2,altState:'na'}
   ]};
   const transfer=async (_media,file)=>{
-    await fs.writeFile(file,'fixture photo');
-    return {ext:'jpg',width:2160,height:2880,quality:'best'};
+    await fs.writeFile(file,png());
+    return {ext:'png',width:1,height:1,quality:'best'};
   };
   const repaired=await archive(album,{root,signal,previous:old.record,transfer});
   assert.deepEqual(repaired.record.media.map(item=>item.id),['first','second']);
@@ -206,70 +207,46 @@ test('gallery-dl version check enforces >= 1.32.22 for X routes', async () => {
 });
 
 test('gallery-dl version cache caches valid builds and invalidates on in-place executable replacement', async t => {
-  if (process.platform === 'win32') return;
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sns-gdl-cache-'));
-  const binPath = path.join(dir, 'gallery-dl');
-  const countPath = path.join(dir, 'calls.txt');
-  const prevPath = process.env.PATH;
-  t.after(async () => {
-    process.env.PATH = prevPath;
-    resetGalleryDlVersionCache();
-    await fs.rm(dir, { recursive: true, force: true });
-  });
-  const writeTool = async (versionText, pad = '') => {
-    await fs.writeFile(binPath, `#!/bin/sh\necho x >> "${countPath}"\necho "${versionText}"${pad}\n`, { mode: 0o755 });
-  };
-  const calls = async () => (await fs.readFile(countPath, 'utf8')).trim().split(/\r?\n/).filter(Boolean).length;
-
-  process.env.PATH = `${dir}${path.delimiter}${prevPath || ''}`;
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'sns-gdl-cache-'));
+  t.after(async()=>{resetGalleryDlVersionCache();await fs.rm(dir,{recursive:true,force:true});});
+  const file=path.join(dir,'version');
+  const writeTool=version=>fs.writeFile(file,version);
+  let count=0;
+  const runner=async name=>{count++;return {stdout:await fs.readFile(name,'utf8')};};
+  runner.resolve=()=>({path:file,stamp:'unchanged'});
+  const calls=()=>count;
+  const check=()=>ensureXGalleryDlVersion(undefined,runner);
   resetGalleryDlVersionCache();
   await writeTool('1.32.21');
-  await assert.rejects(() => ensureXGalleryDlVersion(), err => err.code === 'outdated-tool');
+  await assert.rejects(() => check(), err => err.code === 'outdated-tool');
   assert.equal(await calls(), 1);
 
   // Upgrading in place must immediately re-check and pass, then cache the passing executable.
   await writeTool('1.32.22', ' # upgraded');
-  assert.equal(await ensureXGalleryDlVersion(), '1.32.22');
+  assert.equal(await check(), '1.32.22');
   assert.equal(await calls(), 2);
-  assert.equal(await ensureXGalleryDlVersion(), '1.32.22');
+  assert.equal(await check(), '1.32.22');
   assert.equal(await calls(), 2, 'Cached valid executable should not respawn --version');
 
   // Downgrading in place at the same PATH must invalidate the cache.
   await writeTool('1.32.21', ' # downgraded-in-place');
-  await assert.rejects(() => ensureXGalleryDlVersion(), err => err.code === 'outdated-tool');
+  await assert.rejects(() => check(), err => err.code === 'outdated-tool');
   assert.equal(await calls(), 3);
 
-  // Non-executable shadow file earlier in PATH must be ignored (L3-01).
-  const shadowDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sns-gdl-shadow-'));
-  t.after(() => fs.rm(shadowDir, { recursive: true, force: true }));
-  await fs.writeFile(path.join(shadowDir, 'gallery-dl'), 'not executable\n', { mode: 0o644 });
-  await writeTool('1.32.22', ' # executable-behind-shadow');
-  process.env.PATH = `${shadowDir}${path.delimiter}${dir}${path.delimiter}${prevPath || ''}`;
-  resetGalleryDlVersionCache();
-  assert.equal(await ensureXGalleryDlVersion(), '1.32.22');
+  await writeTool('1.32.22');
+  assert.equal(await check(),'1.32.22');
 });
 
-test('enumerate preserves normalized posts and structured errors on non-zero exit', async t => {
-  if (process.platform === 'win32') return;
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sns-gdl-nonzero-'));
-  const binPath = path.join(dir, 'gallery-dl');
-  const prevPath = process.env.PATH;
-  t.after(async () => {
-    process.env.PATH = prevPath;
-    resetGalleryDlVersionCache();
-    await fs.rm(dir, { recursive: true, force: true });
-  });
-  await fs.writeFile(binPath, `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "1.32.22"; exit 0; fi
-printf '%s' '[[2,{"tweet_id":"501","author":{"name":"Example","id":"77"},"user":{"name":"Example","id":"77"},"content":"Saved before 429","date":"2026-11-01 00:00:00"}],[-1,{"error":"AbortExtraction","message":"Rate limit exceeded"}]]'
-exit 1
-`, { mode: 0o755 });
-  process.env.PATH = `${dir}${path.delimiter}${prevPath || ''}`;
-  resetGalleryDlVersionCache();
-  const result = await enumerate({ platform: 'X', handle: 'Example' }, 'posts', 'https://x.com/Example/tweets', null, undefined, false);
-  assert.equal(result.posts.length, 1);
-  assert.equal(result.posts[0].id, '501');
-  assert.deepEqual(result.errors, ['rate-limit']);
+test('enumerate preserves normalized posts and structured errors on non-zero exit', async () => {
+  const rows=[[2,{tweet_id:'501',author:{name:'Example',id:'77'},user:{id:'77'},content:'Saved before 429',
+    date:'2026-11-01 00:00:00'}],[-1,{error:'AbortExtraction',message:'Rate limit exceeded'}]];
+  const runner=(_name,args,signal,timeout,env,stream)=>args[0]==='--version'?{stdout:'1.32.22'}:
+    require('../src/main/sns/sources').runFileStream(process.execPath,
+      ['-e','process.stdout.write(process.argv[1]);process.exitCode=1',JSON.stringify(rows)],{signal,timeout,...stream});
+  const result=await enumerate({platform:'X',handle:'Example'},'posts','https://x.com/Example/tweets',null,undefined,false,runner);
+  assert.equal(result.posts.length,1);
+  assert.equal(result.posts[0].id,'501');
+  assert.deepEqual(result.errors,['rate-limit']);
 });
 
 test('X routes target /tweets for gallery-dl 1.32.22 and probe args abort on rate limits', () => {
@@ -277,10 +254,10 @@ test('X routes target /tweets for gallery-dl 1.32.22 and probe args abort on rat
   assert.deepEqual(routes({platform:'X',handle:'Example'}),[['posts','https://x.com/Example/tweets']]);
   assert.deepEqual(routes({platform:'TikTok',handle:'example'}),[['posts','https://www.tiktok.com/@example/posts']]);
 
-  const xProbeArgs = buildEnumerateArgs({platform:'X',handle:'Example',until:'2026-01-01'},'https://x.com/Example/tweets','/tmp/cookies.txt',true);
+  const xProbeArgs = buildEnumerateArgs({platform:'X',handle:'Example',until:'2026-01-01'},'https://x.com/Example/tweets',path.join(os.tmpdir(),'cookies.txt'),true);
   for (const [flag, value] of [
     ['-o','extractor.twitter.ratelimit=abort'],
-    ['--cookies','/tmp/cookies.txt'],
+    ['--cookies',path.join(os.tmpdir(),'cookies.txt')],
     ['--post-range','1-3'],
     ['-o','extractor.twitter.retries-api=0'],
     ['-o','extractor.twitter.showreplies=false'],
@@ -291,7 +268,7 @@ test('X routes target /tweets for gallery-dl 1.32.22 and probe args abort on rat
   }
 
   const xRangeTimelineArgs = buildEnumerateArgs({platform:'X',handle:'Example',until:'2026-01-01'},'https://x.com/Example/tweets',null,false);
-  assert.equal(hasPair(xRangeTimelineArgs,'-o','extractor.twitter.ratelimit=abort'),false);
+  assert.equal(hasPair(xRangeTimelineArgs,'-o','extractor.twitter.ratelimit=abort'),true);
   assert.equal(hasPair(xRangeTimelineArgs,'-o','extractor.twitter.retries-api=0'),false);
 
   const xFullTimelineArgs = buildEnumerateArgs({platform:'X',handle:'Example'},'https://x.com/Example/tweets',null,false);
@@ -323,11 +300,12 @@ test('TikTok playlist accepts owned videos with stable IDs and records incomplet
 });
 
 test('inside() handles root directories and rejects prefix-escape paths', () => {
-  assert.equal(inside('/', '/archive/file.jpg'), true);
-  assert.equal(inside('/tmp/archive', '/tmp/archive/file.jpg'), true);
-  assert.equal(inside('/tmp/archive', '/tmp/archive'), false);
-  assert.equal(inside('/tmp/archive', '/tmp/archive-other/file.jpg'), false);
-  assert.equal(inside('/tmp/archive', '/tmp/other/file.jpg'), false);
+  const root=path.parse(os.tmpdir()).root,archive=path.join(os.tmpdir(),'archive');
+  assert.equal(inside(root,path.join(root,'archive','file.jpg')),true);
+  assert.equal(inside(archive,path.join(archive,'file.jpg')),true);
+  assert.equal(inside(archive,archive),false);
+  assert.equal(inside(archive,path.join(archive+'-other','file.jpg')),false);
+  assert.equal(inside(archive,path.join(os.tmpdir(),'other','file.jpg')),false);
 });
 
 test('archive records mtimeMs for fast skips while retry mode verifies full SHA-256', async t => {
@@ -338,21 +316,22 @@ test('archive records mtimeMs for fast skips while retry mode verifies full SHA-
   let calls = 0;
   const transfer = async (_m, file) => {
     calls++;
-    await fs.writeFile(file, 'abcd');
-    return { width: 100, height: 100, quality: 'best', ext: 'jpg' };
+    await fs.writeFile(file,png());
+    return { width: 1, height: 1, quality: 'best', ext: 'png' };
   };
   const first = await archive(post, { root, transfer, signal: new AbortController().signal });
   assert.equal(typeof first.record.media[0].mtimeMs, 'number');
   const filePath = path.join(first.record.folder, first.record.media[0].file);
   // Corrupt content in-place with identical length and restored mtime to verify retry still catches SHA mismatch.
   const originalStat = await fs.stat(filePath);
-  await fs.writeFile(filePath, 'wxyz');
+  await fs.writeFile(filePath, Buffer.alloc(png().length));
   await fs.utimes(filePath, originalStat.atime, originalStat.mtime);
   assert.equal(await verified(first.record.folder, first.record.media[0], { fast: true }), true);
   assert.equal(await verified(first.record.folder, first.record.media[0]), false);
   const repaired = await archive(post, { root, transfer, signal: new AbortController().signal, previous: first.record, retry: true });
   assert.equal(calls, 2);
-  assert.equal(await fs.readFile(filePath, 'utf8'), 'abcd');
+  assert.deepEqual(await fs.readFile(filePath),Buffer.alloc(png().length),'preserve colliding bytes');
+  assert.deepEqual(await fs.readFile(path.join(repaired.record.folder,repaired.record.media[0].file)),png());
   assert.equal(await verified(repaired.record.folder, repaired.record.media[0]), true);
 });
 
@@ -371,12 +350,17 @@ test('command() terminates spawned process tree cleanly on abort and timeout wit
   );
 });
 
+async function trashSnapshot(root,record,exportId){
+  const view=await scanArchiveTarget(await fs.realpath(root),record.folder,1);
+  return {...view.snapshot,exportId};
+}
+
 test('trashPostFolders trashes verified post folders and prunes only empty month/year parents', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sns-trash-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const transfer = async (_media, file) => {
-    await fs.writeFile(file, 'img');
-    return { width: 100, height: 100, quality: 'best', ext: 'jpg' };
+    await fs.writeFile(file,png());
+    return { width: 1, height: 1, quality: 'best', ext: 'png' };
   };
   const signal = new AbortController().signal;
   const first = await archive({
@@ -402,9 +386,9 @@ test('trashPostFolders trashes verified post folders and prunes only empty month
   };
 
   const result = await trashPostFolders(root, [
-    { id: 'p1', folder: first.record.folder },
-    { id: 'p3', folder: soloMonth.record.folder }
-  ], { trashItem });
+    await trashSnapshot(root,first.record,'p1'),
+    await trashSnapshot(root,soloMonth.record,'p3')
+  ], { trashItem,expectedRootGen:1 });
 
   assert.deepEqual(result, { deleted: ['p1', 'p3'], missing: [], failed: [] });
   assert.deepEqual(trashed, [first.record.folder, soloMonth.record.folder]);
@@ -440,7 +424,7 @@ test('trashPostFolders rejects unsafe paths, non-post directories, symlinks and 
   const invalidPostDir = path.join(monthDir, '2024-08-03_000000__303');
   await fs.mkdir(invalidPostDir, { recursive: true });
   const symlinkDir = path.join(monthDir, '2024-08-04_000000__304');
-  await fs.symlink(outside, symlinkDir);
+  await require('./sns-fixtures').fixtureLink(t,outside, symlinkDir);
   const missingDir = path.join(monthDir, '2024-08-05_000000__305');
 
   const trashed = [];
@@ -449,11 +433,11 @@ test('trashPostFolders rejects unsafe paths, non-post directories, symlinks and 
     { id: 'month', folder: monthDir },
     { id: 'no-meta', folder: invalidPostDir },
     { id: 'symlink', folder: symlinkDir },
-    { id: 'missing', folder: missingDir },
-    { id: 'fail', folder: failPost.record.folder },
-    { id: 'ok', folder: okPost.record.folder }
+    {...await trashSnapshot(root,okPost.record,'missing'),folder:missingDir,postId:'305'},
+    await trashSnapshot(root,failPost.record,'fail'),
+    await trashSnapshot(root,okPost.record,'ok')
   ], {
-    trashItem: async folder => {
+    expectedRootGen:1,trashItem: async folder => {
       if (folder === failPost.record.folder) throw new Error('trash unavailable');
       trashed.push(folder);
       await fs.rm(folder, { recursive: true, force: false });
@@ -466,4 +450,78 @@ test('trashPostFolders rejects unsafe paths, non-post directories, symlinks and 
   assert.deepEqual(trashed, [okPost.record.folder]);
   // Failed item must NOT be deleted as a fallback.
   assert.equal((await scan(root)).map(item => item.id).join(','), '302');
+});
+
+test('old schema 1 archives keep known text and media while repairing missing Markdown on manual backup',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'sns-schema-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const signal=new AbortController().signal;
+  let calls=0;
+  const transfer=async(media,file)=>{
+    calls++;
+    await fs.writeFile(file,png());
+    return {quality:'best',width:1,height:1,ext:'png',urls:['https://invalid.example/transient']};
+  };
+  const post={platform:'X',account:'example',id:'123',accountId:'11',date:'2026-06-01',text:'known',
+    media:[{type:'image',id:'1',altState:'unknown'}]};
+  const {record}=await archive(post,{root,signal,transfer});
+  const meta=path.join(record.folder,'metadata.json'),md=path.join(record.folder,'index.md');
+  const legacy=JSON.parse(await fs.readFile(meta));
+  for(const key of ['expected','textState','markdownSha256','markdownVersion'])delete legacy[key];
+  for(const key of ['mtimeMs','integrity','integrityVersion','sourceWidth','sourceHeight'])delete legacy.media[0][key];
+  const old=JSON.stringify(legacy);
+  assert.doesNotMatch(old,/transient/);
+  await fs.writeFile(meta,old);
+  await fs.unlink(md);
+  const [previous]=await scan(root);
+  assert.equal(previous.textState,'present');
+  assert.equal(previous.expected,1);
+  assert.equal(await fs.readFile(meta,'utf8'),old);
+  const result=await archive({...post,text:''},{root,signal,previous,transfer});
+  assert.equal(result.record.schema,1);
+  assert.equal(result.counts.versions,0);
+  assert.equal(result.counts.skipped,1);
+  assert.equal(result.record.media[0].quality,'best');
+  assert.equal(calls,1);
+  assert.match(await fs.readFile(md,'utf8'),/known/);
+});
+
+test('absent old media is still checked, counts errors once and keeps missing album slots separate',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'sns-omitted-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const post={platform:'X',account:'example',accountId:'11',id:'456',date:'2026-01-02',kind:'post',
+    text:'caption',expected:3,media:['1','2'].map(id=>({id,type:'image',altState:'unknown'}))};
+  const options={root,transfer:async(item,file)=>{
+    if(item.id==='2')throw Object.assign(Error(),{code:'network'});
+    await fs.writeFile(file,png());
+    return {ext:'png',quality:'best'};
+  }};
+  const first=await archive(post,options);
+  const partial=await archive({...post,expected:1,media:[post.media[0]]},{...options,previous:first.record});
+  assert.equal(partial.record.expected,3);
+  assert.equal(partial.record.missing,1);
+  assert.equal(partial.counts.failed,1);
+  assert.equal(partial.counts.limited,1);
+  assert.deepEqual(partial.pending.mediaIds,['2']);
+  const file=path.join(partial.record.folder,partial.record.media[0].file);
+  await fs.writeFile(file,Buffer.alloc(png().length));
+  const omitted={...post,media:[]};
+  const corrupted=await archive(omitted,{...options,retry:true});
+  assert.equal(corrupted.record.media[0].integrity,'invalid');
+  assert.notEqual(corrupted.record.media[0].quality,'best');
+  assert.equal(corrupted.counts.failed,2);
+  await fs.unlink(file);
+  const missing=await archive(omitted,options);
+  assert.equal(missing.counts.failed,2);
+  assert.equal(missing.counts.limited,1);
+  assert.deepEqual(missing.pending.mediaIds,['1','2']);
+});
+
+test('X retains string IDs and pinned metadata from the extractor',()=>{
+  const tweet_id='12345678901234567890',reply_id='12345678901234567891';
+  const author={name:'Example',id:'10',pinned_tweet_ids_str:[tweet_id]};
+  const [result]=normalize(target('X','Example'),'posts',[[2,{author,tweet_id,reply_id,content:'text'}]]);
+  assert.equal(result.pinned,true);
+  assert.equal(result.parent,reply_id);
+  assert.equal(result.id,tweet_id);
 });

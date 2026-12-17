@@ -285,4 +285,210 @@ async function probeMp4(file) {
   }
 }
 
-module.exports = { probeImage, probeMp4 };
+// Header probes above are for dimensions only. Before decoding, reject
+// incomplete envelopes even if a permissive decoder could recover a frame.
+// Read small marker fields out of a sliding window. Large pixel payloads
+// never need to be buffered in full, even with several concurrent downloads.
+async function checkImage(file,size,codec,signal) {
+  const handle=await fs.open(file,'r');
+  let start=0,window=Buffer.alloc(0);
+  async function read(pos,length){
+    signal?.throwIfAborted();
+    if(pos+length>size)return Buffer.alloc(0);
+    if(pos<start || pos+length>start+window.length){
+      start=pos;
+      window=await readChunk(handle,pos,Math.min(size-pos,65536));
+    }
+    return window.subarray(pos-start,pos-start+length);
+  }
+  try{
+    if(codec==='png')return await pngComplete(read,size);
+    if(codec==='mjpeg')return await jpegComplete(read,size);
+    if(codec==='gif')return await gifComplete(read,size);
+    if(codec==='webp')return await webpComplete(read,size);
+    const header=await read(0,18);
+    return codec==='bmp' && header.length===18 && header.readUInt32LE(2)===size &&
+      header.readUInt32LE(10)>=14+header.readUInt32LE(14) && header.readUInt32LE(10)<size;
+  }finally{await handle.close();}
+}
+
+async function pngComplete(read,size) {
+  const {crc32,createInflate}=require('node:zlib');
+  const {pipeline}=require('node:stream/promises');
+  const header=await read(16,13);
+  if(header.length!==13 || header[10] || header[11] || header[12]>1)return false;
+  const width=header.readUInt32BE(0),height=header.readUInt32BE(4);
+  const channels={0:1,2:3,3:1,4:2,6:4}[header[9]];
+  if(!channels || ![1,2,4,8,16].includes(header[8]))return false;
+  const bits=channels*header[8];
+  let complete=false;
+  async function* compressed(){
+    let payload=false;
+    for(let pos=8;pos+12<=size;){
+      const head=await read(pos,8);
+      if(head.length!==8)return;
+      const length=head.readUInt32BE(0);
+      const end=pos+8+length;
+      if(end+4>size)return;
+      const type=head.toString('ascii',4,8);
+      if(type==='IHDR' && (pos!==8 || length!==13))return;
+      let crc=crc32(head.subarray(4));
+      for(let offset=pos+8;offset<end;offset+=65536){
+        const bytes=await read(offset,Math.min(65536,end-offset));
+        crc=crc32(bytes,crc);
+        if(type==='IDAT'){payload=true;yield bytes;}
+      }
+      const trailer=await read(end,4);
+      if(trailer.length!==4 || crc!==trailer.readUInt32BE(0))return;
+      if(type==='IEND'){
+        complete=payload && !length && end+4===size;
+        return;
+      }
+      pos=end+4;
+    }
+  }
+  // FFmpeg can silently accept unknown PNG filters. Check every row in
+  // the original scan order, including the seven Adam7 passes.
+  const passes=header[12]?[[0,0,8,8],[4,0,8,8],[0,4,4,8],[2,0,4,4],
+    [0,2,2,4],[1,0,2,2],[0,1,1,2]]:[[0,0,1,1]];
+  function* rows(){
+    for(const [x,y,dx,dy] of passes){
+      if(x>=width)continue;
+      const bytes=Math.ceil(Math.ceil((width-x)/dx)*bits/8);
+      for(let i=y;i<height;i+=dy)yield bytes;
+    }
+  }
+  const lengths=rows();
+  let remaining=0;
+  const invalid=Error('invalid scanline');
+  try{
+    await pipeline(compressed(),createInflate(),async stream=>{
+      for await(const data of stream){
+        let pos=0;
+        while(pos<data.length){
+          if(!remaining){
+            const row=lengths.next();
+            if(row.done || data[pos++]>4)throw invalid;
+            remaining=row.value;
+          }
+          const consumed=Math.min(remaining,data.length-pos);
+          remaining-=consumed;
+          pos+=consumed;
+        }
+      }
+    });
+  }catch(error){
+    if(error===invalid || ['Z_BUF_ERROR','Z_DATA_ERROR','Z_NEED_DICT'].includes(error.code))return false;
+    throw error;
+  }
+  return complete && !remaining && lengths.next().done;
+}
+
+async function jpegComplete(read,size) {
+  let frame=false;
+  for(let pos=2;pos+4<=size;){
+    if((await read(pos++,1))[0]!==0xff)return false;
+    while((await read(pos,1))[0]===0xff)pos++;
+    const marker=(await read(pos++,1))[0];
+    const head=await read(pos,Math.min(8,size-pos));
+    if(head.length<2)return false;
+    const length=head.readUInt16BE(0);
+    if(length<2 || pos+length>size)return false;
+    if(SOF_MARKERS.has(marker)){
+      if(length<11 || length!==8+3*head[7])return false;
+      frame=true;
+    }
+    if(marker===0xda){
+      if(!frame || length<8 || length!==6+2*head[2])return false;
+      const eoi=Buffer.from([255,217]);
+      for(let offset=pos+length+1;offset+2<=size;offset+=65535){
+        if((await read(offset,Math.min(65536,size-offset))).includes(eoi))return true;
+      }
+      return false;
+    }
+    pos+=length;
+  }
+  return false;
+}
+
+async function gifComplete(read,size) {
+  const table=flags=>(flags&128)?6<<(flags&7):0;
+  const byte=async pos=>(await read(pos,1))[0];
+  let pos=13+table(await byte(10)),image=false;
+  while(pos<size){
+    const tag=await byte(pos++);
+    if(tag===0x3b)return image && pos===size;
+    if(tag===0x21)pos++;
+    else if(tag===0x2c){
+      const descriptor=await read(pos,9);
+      if(descriptor.length!==9 || !descriptor.readUInt16LE(4) || !descriptor.readUInt16LE(6))return false;
+      pos+=9+table(descriptor[8]);
+      const bits=await byte(pos++);
+      if(!(bits>=2 && bits<=8) || !await byte(pos))return false;
+      image=true;
+    }else return false;
+    let length;
+    while((length=await byte(pos++)))pos+=length;
+  }
+  return false;
+}
+
+async function webpComplete(read,size) {
+  const length=await read(4,4);
+  if(length.length!==4 || length.readUInt32LE(0)!==size-8)return false;
+  let image=false,pos=12;
+  while(pos+8<=size){
+    const head=await read(pos,8);
+    if(head.length!==8)return false;
+    const type=head.toString('ascii',0,4),bytes=head.readUInt32LE(4);
+    if((type==='VP8 ' && bytes>10) || (type==='VP8L' && bytes>5) || (type==='ANMF' && bytes>24))image=true;
+    pos+=8+bytes+(bytes%2);
+  }
+  return image && pos===size;
+}
+
+async function containerComplete(file,size,image,signal) {
+  const handle=await fs.open(file,'r');
+  try {
+    let pos=0,metadata=false,payload=false;
+    while(pos<size){
+      signal?.throwIfAborted();
+      const head=await readChunk(handle,pos,16);
+      if(head.length<8 || (head.readUInt32BE(0)===1 && head.length<16))return false;
+      const box=readBoxHeader(head,0,size-pos);
+      if(!box)return false;
+      if(box.type===(image?'meta':'moov') && box.end>box.start)metadata=true;
+      if(box.type==='mdat' && box.end>box.start)payload=true;
+      pos+=box.next;
+    }
+    return metadata && payload;
+  }finally{await handle.close();}
+}
+
+async function inspectEnvelope(file,size,type,signal) {
+  const handle=await fs.open(file,'r');
+  let header;
+  try{header=await readChunk(handle,0,32);}finally{await handle.close();}
+  if(header.length<10)return null;
+  if(header.toString('ascii',4,8)==='ftyp' || ['moov','wide','mdat','free'].includes(header.toString('ascii',4,8))){
+    const image=type==='image';
+    if(image!==/^(avif|avis|heic|heix|mif1|msf1|hevc|hevx)$/.test(header.toString('ascii',8,12)))return null;
+    if(!await containerComplete(file,size,image,signal))return null;
+    return {container:'mov',dimensions:image?null:await probeMp4(file)};
+  }
+  if(type==='video')return header.readUInt32BE(0)===0x1a45dfa3?{container:'matroska'}:null;
+  const dimensions=await probeImage(file);
+  if(!dimensions)return null;
+  return await checkImage(file,size,dimensions.codec,signal)?{dimensions}:null;
+}
+
+function frameRate(value){
+  const [a,b=1]=String(value).split('/').map(Number);
+  return a>0 && b>0 && Number.isFinite(a/b)?a/b:0;
+}
+function streamProperties(stream,streams){
+  const audio=streams.find(s=>s.codec_type==='audio');
+  return {fps:frameRate(stream.avg_frame_rate)||frameRate(stream.r_frame_rate),
+    bitrate:Number(stream.bit_rate)||0,hasAudio:Boolean(audio),audioCodec:audio?.codec_name};
+}
+module.exports = { frameRate,streamProperties,probeImage, probeMp4, inspectEnvelope };

@@ -40,6 +40,13 @@ test('rejects HTML and does not retry access denial or rate limits', async t => 
   }
 });
 
+test('a partial Content-Range cannot be mistaken for a complete HTTP 200 body',async t=>{
+  const file=await destination(t);
+  await assert.rejects(downloadMedia(url,file,signal(),{request:async()=>new Response('part',{
+    headers:{'content-type':'image/png','content-range':'bytes 0-3/100'}})}),{code:'invalid-media'});
+  await assert.rejects(fs.stat(file),{code:'ENOENT'});
+});
+
 test('allows steady streams longer than the stall timeout and aborts truly stalled or oversized streams', async t => {
   const file = await destination(t);
   const steadyRequest = async () => new Response(new ReadableStream({
@@ -92,4 +99,33 @@ test('allows steady streams longer than the stall timeout and aborts truly stall
   }), { code: 'invalid-media' });
   assert.equal(bigAttempts, 1);
   await assert.rejects(fs.stat(file3), { code: 'ENOENT' });
+});
+
+const {transfer,archive,mustStopTransfer}=require('../src/main/sns/archive');
+for(const directBest of [true,false]){
+  test((directBest?'Direct':'yt-dlp')+' 429 blocks alternate CDN, other backend and queued work',async t=>{
+    const file=await destination(t);
+    const calls=[],gate={};
+    const media={type:'video',videoUseTool:true,postUrl:'https://x.com/example/status/1',urls:[url,url],directBest};
+    const opts={gate,
+      download:async()=>{calls.push('direct');throw Object.assign(Error('HTTP 429'),{code:'rate-limit'});},
+      runTool:async()=>{calls.push('tool');throw Error('HTTP Error 429');}};
+    await assert.rejects(transfer(media,file,signal(),null,opts),/429/);
+    await assert.rejects(transfer(media,file,signal(),null,opts),{code:'rate-limit'});
+    assert.deepEqual(calls,[directBest?'direct':'tool']);
+  });
+}
+test('unsafe paths and storage errors are terminal, archive retains rate-limit in errors',async t=>{
+  for(const code of ['storage','ENOSPC','EPERM','EACCES','ENODEV','EEXIST','ELOOP','ESTALE']){
+    assert.equal(mustStopTransfer({code},signal()),true);
+  }
+  const root=path.dirname(await destination(t));
+  let calls=0;
+  const result=await archive({platform:'X',account:'fixture',accountId:'111',id:'22',text:'ok',date:'2026-01-01',
+    media:[1,2].map(id=>({id:String(id),type:'image'}))},{root,signal:signal(),mediaConcurrency:1,
+    transfer:async()=>{calls++;throw Object.assign(Error('HTTP 429'),{code:'rate-limit'});}});
+  assert.equal(calls,1);
+  assert.equal(result.counts.failed,2);
+  assert.deepEqual(result.errors,['rate-limit']);
+  assert.deepEqual(result.pending.mediaIds,['1','2']);
 });

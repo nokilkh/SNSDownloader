@@ -74,6 +74,7 @@ input[type=checkbox],input[type=radio] { accent-color:var(--accent); }
 label:not(.check) { display:grid; gap:5px; }
 .grow { flex:1 1 220px; }
 .account-row { display:grid; grid-template-columns:minmax(210px,1.6fr) minmax(143px,1fr) minmax(130px,1fr) auto; align-items:center; gap:12px; margin:12px 0; }
+.account-row>.actions button { flex:none; white-space:nowrap; }
 .account-row.is-selected { border-color:var(--accent); }
 .account-row .hint { margin:3px 0; }
 .account-row button[aria-expanded=true] { background:var(--control); border-color:var(--border); }
