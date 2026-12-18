@@ -165,7 +165,8 @@ if(process.platform==='win32')test('native Windows ACL is private on the namespa
   await auth.withJar('synthetic',async file=>{
     for(const target of [namespace,path.dirname(file),path.join(path.dirname(file),'owner.json'),file]){
       const result=require('node:child_process').spawnSync(path.join(system32(),'WindowsPowerShell','v1.0','powershell.exe'),
-        ['-NoProfile','-NonInteractive','-Command',check],{env:{SystemRoot:process.env.SystemRoot,SNS_TEST_DIR:target},
+        ['-NoProfile','-NonInteractive','-InputFormat','None','-OutputFormat','Text','-Command',check],
+        {env:{...process.env,SNS_TEST_DIR:target},
           windowsHide:true,shell:false,timeout:10000,maxBuffer:65536,encoding:'utf8',stdio:['ignore','pipe','pipe']});
       let info;
       try{info=JSON.parse(result.stdout);}catch{}

@@ -36,6 +36,39 @@ if ($Mode -eq 'plain-file') {
     exit 0
 }
 
+function To-Json($value) {
+    if ($null -eq $value) { return 'null' }
+    if ($value -is [bool]) { if ($value) { return 'true' } return 'false' }
+    if ($value -is [int] -or $value -is [long]) { return $value.ToString([Globalization.CultureInfo]::InvariantCulture) }
+    if ($value -is [string]) {
+        $sb = [Text.StringBuilder]::new('"')
+        foreach ($ch in $value.ToCharArray()) {
+            $code = [int]$ch
+            if ($ch -eq '"') { [void]$sb.Append('\"') }
+            elseif ($ch -eq '\') { [void]$sb.Append('\\') }
+            elseif ($code -lt 0x20) { [void]$sb.AppendFormat('\u{0:x4}', $code) }
+            else { [void]$sb.Append($ch) }
+        }
+        [void]$sb.Append('"')
+        return $sb.ToString()
+    }
+    if ($value -is [Collections.IDictionary]) {
+        $parts = [Collections.Generic.List[string]]::new()
+        foreach ($k in $value.Keys) {
+            [void]$parts.Add((To-Json ([string]$k)) + ':' + (To-Json $value[$k]))
+        }
+        return '{' + [string]::Join(',', $parts) + '}'
+    }
+    if ($value -is [Collections.IEnumerable]) {
+        $parts = [Collections.Generic.List[string]]::new()
+        foreach ($item in $value) {
+            [void]$parts.Add((To-Json $item))
+        }
+        return '[' + [string]::Join(',', $parts) + ']'
+    }
+    return To-Json ([string]$value)
+}
+
 function Read-Security($path, $directory) {
     Assert-Plain $path $directory
     if ($directory) { $acl = [IO.Directory]::GetAccessControl($path) }
@@ -53,12 +86,13 @@ function Read-Security($path, $directory) {
             }
         }
     )
+    $hasDacl = $null -ne $raw.DiscretionaryAcl
     return @{
         currentUserSid = $sid.Value
         owner = $acl.GetOwner($identityType).Value
         protected = $acl.AreAccessRulesProtected
-        hasDacl = $null -ne $raw.DiscretionaryAcl
-        aceCount = $raw.DiscretionaryAcl.Count
+        hasDacl = $hasDacl
+        aceCount = if ($hasDacl) { $raw.DiscretionaryAcl.Count } else { 0 }
         aces = $rules
         isDirectory = $directory
         isReparsePoint = $false
@@ -113,7 +147,7 @@ try {
             }
         }
     }
-    [Console]::WriteLine((ConvertTo-Json -InputObject $result -Depth 7 -Compress))
+    [Console]::WriteLine((To-Json $result))
 } catch {
     exit 1
 }
