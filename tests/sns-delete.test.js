@@ -4,6 +4,55 @@ const fs=require('node:fs/promises');
 const path=require('node:path');
 const {fixture,post}=require('./sns-main-fixture');
 const {archive,scan,trashPostFolders,validateArchiveTarget}=require('../src/main/sns/archive');
+const {createSmokeTrash,fixtureLink}=require('./sns-fixtures');
+
+test('desktop batch trash accepts an 8.3 temp alias and leaves only the unselected post',async t=>{
+  const f=await fixture(t,{trashItem:folder=>trash.trashItem(folder)});
+  const profile=path.join(f.root,'runneradmin'),short=path.join(f.root,'RUNNER~1');
+  await fs.mkdir(profile);
+  await fixtureLink(t,profile,short);
+  const fixtureDir=path.join(short,'sns-desktop-test');
+  const root=path.join(fixtureDir,'SNSDownloader');
+  await fs.mkdir(root,{recursive:true});
+  f.db.set('root',root);
+  // Model an NTFS short name: the JS link walk keeps it, native realpath expands it.
+  const sync=require('node:fs'),original=sync.realpathSync;
+  t.mock.method(sync,'realpathSync',(file,...args)=>file===fixtureDir?file:original(file,...args));
+  const posts=[];
+  for(const [platform,id] of [['X','9001'],['IG','9002'],['TikTok','9003']]){
+    posts.push((await archive({...post,platform,id,url:null},{root})).record);
+  }
+  const trash=createSmokeTrash(fixtureDir);
+  const page=await f.call('library');
+  const ids=page.records.filter(row=>row.platform!=='TikTok').map(row=>row.exportId);
+  const deletion=f.call('delete-posts',f.selection(page,ids));
+  await f.until(()=>trash.release);
+  assert.equal(f.state().operation.kind,'deleting');
+  trash.release();
+  const result=await deletion;
+  assert.deepEqual(result.deleted,ids);
+  assert.deepEqual(result.failed,[]);
+  const after=await f.call('library-query',{generation:page.generation,filters:{query:'fixture'}});
+  assert.deepEqual(after.records.map(row=>row.id),['9003']);
+  assert.deepEqual((await scan(root)).map(row=>row.id),['9003']);
+});
+
+test('desktop trash refuses a redirected target without blocking the next item',async t=>{
+  const f=await fixture(t);
+  const root=path.join(f.root,'SNSDownloader');
+  await fs.mkdir(root);
+  const {record}=await archive(post,{root});
+  const outside=path.join(f.root,'SNSDownloader-other'),redirect=path.join(root,'redirect');
+  await fs.mkdir(outside);
+  await fixtureLink(t,outside,redirect);
+  const trash=createSmokeTrash(f.root);
+  const refused=trash.trashItem(redirect);
+  trash.release();
+  await assert.rejects(refused,{code:'ERR_ASSERTION'});
+  await fs.access(outside);
+  await trash.trashItem(record.folder);
+  assert.deepEqual(trash.folders,[record.folder]);
+});
 
 async function setup(t,options={}){
   const calls=[];

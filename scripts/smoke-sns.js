@@ -126,8 +126,9 @@ async function checkHiddenCDP(){
   const payload={statusCode:0,itemList:[],hasMore:false};
   const finished=Promise.withResolvers();
   let requestId,timer,realFile;
+  const realpath=fs.realpathSync.native || fs.realpathSync;
   const sameFile=href=>{
-    try{return Boolean(realFile && href?.startsWith('file://') && fs.realpathSync(require('node:url').fileURLToPath(href))===realFile);}
+    try{return Boolean(realFile && href?.startsWith('file://') && realpath(require('node:url').fileURLToPath(href))===realFile);}
     catch{return false;}
   };
   const onMessage=(_event,method,p)=>{
@@ -136,7 +137,7 @@ async function checkHiddenCDP(){
   };
   try{
     fs.writeFileSync(file,JSON.stringify(payload),{mode:0o600,flag:'wx'});
-    realFile=fs.realpathSync(file);
+    realFile=realpath(file);
     await hidden.loadURL('about:blank');
     assert.equal(hidden.isVisible(),false);
     dbg.attach('1.3');
@@ -636,16 +637,9 @@ app.whenReady().then(async()=>{
     await until('document.querySelector("#library-result").textContent.includes("11 篇貼文")');
     const origTrashItem=shell.trashItem;
     stage='deletion';
-    const trashedFolders=[];
-    let failTrash=false,releaseTrash;
-    shell.trashItem=async targetFolder=>{
-      if(failTrash)throw new Error('trash-unavailable');
-      if(!trashedFolders.length)await new Promise(resolve=>{releaseTrash=resolve;});
-      const relative=path.relative(fs.realpathSync(fixture),fs.realpathSync(targetFolder));
-      assert.ok(relative.startsWith('SNSDownloader'+path.sep));
-      trashedFolders.push(targetFolder);
-      fs.rmSync(targetFolder,{recursive:true,force:false});
-    };
+    const trash=require('../tests/sns-fixtures').createSmokeTrash(fixture);
+    const trashedFolders=trash.folders;
+    shell.trashItem=targetFolder=>trash.trashItem(targetFolder);
     try{
       await filter('search','刪除樣本');
       await count(3);
@@ -704,9 +698,9 @@ app.whenReady().then(async()=>{
       await until('document.querySelector("[data-account-retry]").disabled && document.querySelector("[data-account-update]").disabled && document.querySelector("#pause").hidden');
       await assert.rejects(exec('sns.invoke("start",null,false)'),/busy-deleting/);
       await assert.rejects(exec('sns.invoke("backup-post","https://x.com/Boss/status/1")'),/busy-deleting/);
-      for(let i=0;!releaseTrash && i<100;i++)await new Promise(resolve=>setTimeout(resolve,25));
-      assert.ok(releaseTrash);
-      releaseTrash();
+      for(let i=0;!trash.release && i<100;i++)await new Promise(resolve=>setTimeout(resolve,25));
+      assert.ok(trash.release);
+      trash.release();
       await until('!document.querySelector("#delete-posts-dialog").open && document.querySelector("#library-result").textContent.includes("1 篇貼文")');
       assert.equal(await exec('document.querySelector("#library-selection-bar").hidden'),true);
       assert.equal(trashedFolders.length,2);
@@ -726,7 +720,7 @@ app.whenReady().then(async()=>{
       // Verify failed trash keeps item intact and surfaces warning.
       await exec('document.querySelector("#reset-filters").click()');
       await count(8);
-      failTrash=true;
+      trash.fail=true;
       await openCard();
       await until('document.querySelector("#post-dialog").open');
       await exec('document.querySelector("#post [data-post-delete]").click()');
@@ -737,7 +731,7 @@ app.whenReady().then(async()=>{
       await closeCard();
       await count(8);
     }finally{
-      releaseTrash?.();
+      trash.release?.();
       shell.trashItem=origTrashItem;
     }
     console.log('SNS library: selection mode, batch trash, detail delete and failure guard passed.');

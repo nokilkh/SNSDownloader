@@ -80,4 +80,21 @@ async function seedLibrarySamples(root){
     }
   }
 }
-module.exports={png,sample,fixtureLink,seedLibrarySamples};
+function createSmokeTrash(fixture){
+  const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+  const realpath=fs.realpathSync.native || fs.realpathSync;
+  let paused=false;
+  const trash={folders:[],fail:false,async trashItem(targetFolder){
+    if(trash.fail)throw new Error('trash-unavailable');
+    if(!paused){
+      paused=true;
+      await new Promise(resolve=>{trash.release=resolve;});
+    }
+    const relative=path.relative(realpath(fixture),realpath(targetFolder));
+    assert.ok(relative.startsWith('SNSDownloader'+path.sep));
+    trash.folders.push(targetFolder);
+    fs.rmSync(targetFolder,{recursive:true,force:false,maxRetries:10,retryDelay:50});
+  }};
+  return trash;
+}
+module.exports={png,sample,fixtureLink,seedLibrarySamples,createSmokeTrash};
