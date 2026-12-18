@@ -123,16 +123,20 @@ async function checkHiddenCDP(){
   }});
   const wc=hidden.webContents,dbg=wc.debugger;
   const file=path.join(fixture,'cdp-response.json');
-  const url=require('node:url').pathToFileURL(file).href;
   const payload={statusCode:0,itemList:[],hasMore:false};
   const finished=Promise.withResolvers();
-  let requestId,timer;
+  let requestId,timer,realFile;
+  const sameFile=href=>{
+    try{return Boolean(realFile && href?.startsWith('file://') && fs.realpathSync(require('node:url').fileURLToPath(href))===realFile);}
+    catch{return false;}
+  };
   const onMessage=(_event,method,p)=>{
-    if(method==='Network.responseReceived' && p.response.url===url)requestId=p.requestId;
+    if(method==='Network.responseReceived' && sameFile(p.response?.url))requestId=p.requestId;
     if(method==='Network.loadingFinished' && requestId && p.requestId===requestId)finished.resolve(requestId);
   };
   try{
     fs.writeFileSync(file,JSON.stringify(payload),{mode:0o600,flag:'wx'});
+    realFile=fs.realpathSync(file);
     await hidden.loadURL('about:blank');
     assert.equal(hidden.isVisible(),false);
     dbg.attach('1.3');
@@ -140,7 +144,7 @@ async function checkHiddenCDP(){
     dbg.on('message',onMessage);
     await dbg.sendCommand('Network.enable',tiktok.networkBuffers);
     timer=setTimeout(()=>finished.resolve(null),10000);
-    await hidden.loadFile(file);
+    await hidden.loadFile(realFile);
     assert.ok(await finished.promise);
     const body=await dbg.sendCommand('Network.getResponseBody',{requestId});
     const {createWorkBudget}=require('../src/main/sns/workBudget');
@@ -240,6 +244,8 @@ app.whenReady().then(async()=>{
     })()`);
   }
   async function checkPrimary(){
+    app.focus({steal:true});
+    win.show();
     win.focus();
     await until('document.hasFocus()');
     win.webContents.sendInputEvent({type:'mouseMove',x:10,y:110});
