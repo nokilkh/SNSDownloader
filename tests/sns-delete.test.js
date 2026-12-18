@@ -8,7 +8,7 @@ const {createSmokeTrash,fixtureLink}=require('./sns-fixtures');
 
 test('desktop batch trash accepts an 8.3 temp alias and leaves only the unselected post',async t=>{
   const f=await fixture(t,{trashItem:folder=>trash.trashItem(folder)});
-  const profile=path.join(f.root,'runneradmin'),short=path.join(f.root,'RUNNER~1');
+  const profile=path.join(f.root,'profile-long-name'),short=path.join(f.root,'short-alias');
   await fs.mkdir(profile);
   await fixtureLink(t,profile,short);
   const fixtureDir=path.join(short,'sns-desktop-test');
