@@ -966,6 +966,7 @@ app.whenReady().then(async()=>{
     await assert.rejects(exec("sns.invoke('save-account','X','range_example','2026-11-23',null,'2026-11-22')"),/invalid-date/);
     await assert.rejects(exec("sns.invoke('save-account','X','range_example','2026-11-01',null,'2026-11-31')"),/invalid-date/);
     await assert.rejects(exec("sns.invoke('save-account','X','range_example',null,null,'2026-11-22')"),/invalid-date/);
+    await until('!document.querySelector("#add").disabled');
     await exec(`document.querySelector('[data-tab=accounts]').click();
       document.querySelector('#add').click();
       document.querySelector('#handle').value='range_example';
@@ -975,6 +976,7 @@ app.whenReady().then(async()=>{
       document.querySelector('#since').value='22/11/2026';
       document.querySelector('#until').value='31/11/2026';
       rangeForm.requestSubmit();`);
+    assert.equal(await exec('document.querySelector("#account-dialog").open'),true);
     assert.match(await exec('document.querySelector("#form-error").textContent'),/DD\/MM\/YYYY/);
     await exec(`document.querySelector('#until').value='22/11/2026';
       rangeForm.requestSubmit();`);
