@@ -151,16 +151,19 @@ if(process.platform==='win32')test('native Windows ACL is private on the namespa
   const auth=createAuthTemp(namespace,{diagnose:info=>t.diagnostic('ACL '+JSON.stringify(info))});
   const check=[
     "$ErrorActionPreference='Stop'",
+    "$t=$env:SNS_TEST_DIR",
     "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-    "$acl=Get-Acl -LiteralPath $env:SNS_TEST_DIR",
-    "$rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])",
-    "$aces=@(foreach($r in $rules){@{sid=$r.IdentityReference.Value;accessControlType=$r.AccessControlType.ToString();isInherited=$r.IsInherited;rights=$r.FileSystemRights.ToString();inheritanceFlags=$r.InheritanceFlags.ToString();propagationFlags=$r.PropagationFlags.ToString()}})",
+    "$isDir=[IO.Directory]::Exists($t)",
+    "$acl=if($isDir){[IO.Directory]::GetAccessControl($t)}else{[IO.File]::GetAccessControl($t)}",
+    "$idType=[Security.Principal.SecurityIdentifier]",
+    "$rules=@($acl.GetAccessRules($true,$true,$idType))",
     "$raw=[Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)",
     "$ok=$null -ne $raw.DiscretionaryAcl -and $raw.DiscretionaryAcl.Count -eq $rules.Count -and $rules.Count -gt 0",
-    "foreach($r in $rules){if($r.IdentityReference.Value -ne $sid -or $r.AccessControlType -ne 'Allow'){$ok=$false}}",
-    "$owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value",
-    "if([IO.Directory]::Exists($env:SNS_TEST_DIR)){$ok=$ok -and $acl.AreAccessRulesProtected -and $owner -eq $sid -and $rules.Count -eq 1 -and !$rules[0].IsInherited -and $rules[0].FileSystemRights -eq 'FullControl' -and [int]$rules[0].InheritanceFlags -eq 3 -and $rules[0].PropagationFlags -eq 'None'}",
-    "@{owner=$owner;currentUserSid=$sid;protected=$acl.AreAccessRulesProtected;aceCount=$rules.Count;aces=$aces;ok=$ok}|ConvertTo-Json -Depth 5 -Compress"
+    "$aces=[Collections.Generic.List[string]]::new()",
+    "foreach($r in $rules){if($r.IdentityReference.Value -ne $sid -or $r.AccessControlType.ToString() -ne 'Allow'){$ok=$false};[void]$aces.Add('{\"sid\":\"'+$r.IdentityReference.Value+'\",\"accessControlType\":\"'+$r.AccessControlType.ToString()+'\",\"isInherited\":'+$r.IsInherited.ToString().ToLowerInvariant()+',\"rights\":\"'+$r.FileSystemRights.ToString()+'\",\"inheritanceFlags\":\"'+$r.InheritanceFlags.ToString()+'\",\"propagationFlags\":\"'+$r.PropagationFlags.ToString()+'\"}')}",
+    "$owner=$acl.GetOwner($idType).Value",
+    "if($isDir){$ok=$ok -and $acl.AreAccessRulesProtected -and $owner -eq $sid -and $rules.Count -eq 1 -and !$rules[0].IsInherited -and $rules[0].FileSystemRights.ToString() -eq 'FullControl' -and [int]$rules[0].InheritanceFlags -eq 3 -and $rules[0].PropagationFlags.ToString() -eq 'None'}",
+    "[Console]::WriteLine(('{\"owner\":\"'+$owner+'\",\"currentUserSid\":\"'+$sid+'\",\"protected\":'+$acl.AreAccessRulesProtected.ToString().ToLowerInvariant()+',\"aceCount\":'+$rules.Count+',\"aces\":['+[string]::Join(',',$aces)+'],\"ok\":'+$ok.ToString().ToLowerInvariant()+'}'))"
   ].join(';');
   await auth.withJar('synthetic',async file=>{
     for(const target of [namespace,path.dirname(file),path.join(path.dirname(file),'owner.json'),file]){
