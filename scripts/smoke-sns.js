@@ -185,7 +185,8 @@ app.whenReady().then(async()=>{
   }
   const exec=script=>win.webContents.executeJavaScript(script);
   const key=(keyCode,modifiers=[])=>{
-    for(const type of ['keyDown','keyUp'])win.webContents.sendInputEvent({type,keyCode,modifiers});
+    const events=keyCode==='Enter'?[['keyDown','Enter'],['char','\r'],['keyUp','Enter']]:[['keyDown',keyCode],['keyUp',keyCode]];
+    for(const [type,code] of events)win.webContents.sendInputEvent({type,keyCode:code,modifiers});
   };
   async function checkDialog(selector){
     const expected=await exec(`(() => {
