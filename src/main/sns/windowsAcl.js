@@ -49,14 +49,26 @@ function safeAclDiagnostic(result){
     }))};
 }
 
-async function invoke(dir,mode,{systemRoot=process.env.SystemRoot,launch=spawn,timeout=10000}={}){
+async function invoke(dir,mode,{systemRoot=process.env.SystemRoot,baseEnv=process.env,launch=spawn,timeout=10000}={}){
   try{
     const system=system32(systemRoot);
-    const exe=path.win32.join(system,'WindowsPowerShell','v1.0','powershell.exe');
-    const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',helper,mode];
+    const psDir=path.win32.join(system,'WindowsPowerShell','v1.0');
+    const exe=path.win32.join(psDir,'powershell.exe');
+    const args=['-NoProfile','-NonInteractive','-InputFormat','None','-OutputFormat','Text','-ExecutionPolicy','Bypass','-File',helper,mode];
+    const env={
+      SystemRoot:systemRoot,
+      windir:systemRoot,
+      SystemDrive:systemRoot.slice(0,2),
+      PATH:system+';'+psDir,
+      ComSpec:path.win32.join(system,'cmd.exe'),
+      PATHEXT:'.COM;.EXE;.BAT;.CMD',
+      SNS_ACL_DIR:dir
+    };
+    for(const key of ['TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','ProgramData','ProgramFiles','CommonProgramFiles']){
+      if(typeof baseEnv?.[key]==='string' && baseEnv[key])env[key]=baseEnv[key];
+    }
     return await new Promise((resolve,reject)=>{
-      const child=launch(exe,args,{shell:false,windowsHide:true,stdio:['ignore','pipe','ignore'],
-        env:{SystemRoot:systemRoot,windir:systemRoot,PATH:system,SNS_ACL_DIR:dir}});
+      const child=launch(exe,args,{shell:false,windowsHide:true,stdio:['ignore','pipe','ignore'],env});
       let bytes=0,failed=false;
       const chunks=[];
       const stop=()=>{failed=true;child.kill('SIGKILL');};

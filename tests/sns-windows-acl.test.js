@@ -32,7 +32,7 @@ function helper(data,{code=0,hang=false}={}){
     });
     return child;
   };
-  return {systemRoot:'C:\\Windows',launch,calls,timeout:hang?10:10000};
+  return {systemRoot:'C:\\Windows',baseEnv:{TEMP:'C:\\Temp',SECRET_TOKEN:'must-not-leak'},launch,calls,timeout:hang?10:10000};
 }
 
 test('fixed inbox helper uses no compiler, never embeds the path and only repairs a fresh empty directory',async()=>{
@@ -41,15 +41,16 @@ test('fixed inbox helper uses no compiler, never embeds the path and only repair
   await acl.createPrivateWindowsDirectory(dir,fake);
   const [{exe,args,options}]=fake.calls;
   assert.equal(exe,'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
-  assert.deepEqual(args.slice(0,5),['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File']);
-  assert.equal(args[6],'create');
+  assert.deepEqual(args.slice(0,9),['-NoProfile','-NonInteractive','-InputFormat','None','-OutputFormat','Text','-ExecutionPolicy','Bypass','-File']);
+  assert.equal(args[10],'create');
   assert.ok(!args.join(' ').includes(dir));
   assert.equal(options.env.SNS_ACL_DIR,dir);
-  assert.deepEqual(Object.keys(options.env).sort(),['PATH','SNS_ACL_DIR','SystemRoot','windir']);
+  assert.deepEqual(Object.keys(options.env).sort(),['ComSpec','PATH','PATHEXT','SNS_ACL_DIR','SystemDrive','SystemRoot','TEMP','windir']);
+  assert.equal(options.env.SECRET_TOKEN,undefined);
   assert.equal(options.stdio[0],'ignore');
   assert.equal(options.windowsHide,true);
   assert.equal(options.shell,false);
-  const script=await fs.readFile(args[5],'utf8');
+  const script=await fs.readFile(args[9],'utf8');
   assert.doesNotMatch(script,/Add-Type|csc\.exe|DllImport|icacls|Invoke-Expression/i);
   assert.match(script,/CreateDirectory\(\$fresh, \$sd\)/);
   assert.match(script,/SetOwner\(\$sid\)[\s\S]+SetAccessRuleProtection\(\$true, \$false\)/);

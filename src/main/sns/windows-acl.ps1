@@ -32,7 +32,7 @@ if ($Mode -eq 'plain-file') {
         Assert-Plain $parent.FullName $true
         $parent = $parent.Parent
     }
-    Write-Output '{"plain":true}'
+    [Console]::WriteLine('{"plain":true}')
     exit 0
 }
 
