@@ -28,7 +28,7 @@ async function runXWithCooldown({read,save,signal,waitUntilRunning,ensureStorage
 
 // Only a successful listing proves "searched". Unresolved content reopens
 // individual days, including items omitted entirely by a subsequent search.
-async function scanHistory({ranges=[],searchedRanges=ranges,pending=[],search,save,commit,commitCoverage,
+async function scanHistory({ranges=[],searchedRanges=ranges,reopened=[],pending=[],search,save,commit,commitCoverage,
   report=()=>{},now=Date.now(),floor=firstDay,until,wait,accountFloor=()=>firstDay,
   signal,waitUntilRunning,ensureStorage,onResume}){
   const today=calendarDay(now);
@@ -36,7 +36,7 @@ async function scanHistory({ranges=[],searchedRanges=ranges,pending=[],search,sa
   const remaining=new Map(pending.map(p=>[p.key,p]));
   const relevant=()=>[...remaining.values()].filter(p=>p.day==null ||
     (p.day>=floor && p.day<(until??today+1)));
-  ranges=subtractPendingDays(closedRanges(ranges,today),pending);
+  ranges=subtractPendingDays(closedRanges(ranges,today),[...pending,...reopened.map(day=>({day}))]);
   searchedRanges=closedRanges(searchedRanges,today);
   while(end>Math.max(floor,accountFloor())){
     const covered=ranges.find(([a,b])=>a<end && end<=b);

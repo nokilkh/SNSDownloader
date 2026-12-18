@@ -49,6 +49,9 @@ test('unknown keeps known text and pending state, a verified shorter revision cr
   assert.ok(partial.errors.includes('content-unverified'));
   const revised=await archive({...post,text:short,sourceKind:'listing'},options);
   assert.equal(revised.record.text,short);
+  const markdown=await fs.readFile(path.join(revised.record.folder,'index.md'),'utf8');
+  assert.ok(markdown.includes('```\n'+short+'\n```'));
+  assert.ok(!markdown.includes(full));
   assert.equal(revised.record.versions[0].text,full);
   assert.equal(revised.record.versions.length,1);
   assert.equal(revised.pending,null);

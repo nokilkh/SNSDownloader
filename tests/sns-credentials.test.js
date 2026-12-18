@@ -177,15 +177,15 @@ test('IG import keeps the existing blob until a verified target read and never s
   await fs.writeFile(file,content,{mode:0o600});
   await f.importIG();
   assert.equal(f.state().login.IG,'no-target');
-  assert.equal(f.db.get('credentials.IG'),'AA==');
+  assert.equal(f.db.get('credentials.IG'),'AQ==');
   f.call('save-account','IG','example');
   await f.importIG();
   assert.equal(f.state().login.IG,'candidate-rejected');
-  assert.equal(f.db.get('credentials.IG'),'AA==');
+  assert.equal(f.db.get('credentials.IG'),'AQ==');
   identity=true;
   await f.importIG();
   assert.equal(f.state().login.IG,'authenticated-access');
-  assert.notEqual(f.db.get('credentials.IG'),'AA==');
+  assert.notEqual(f.db.get('credentials.IG'),'AQ==');
   assert.equal(f.state().job,null);
   assert.equal(f.state().accounts[0].result,undefined);
 });
@@ -195,7 +195,7 @@ test('four parallel yt-dlp transfers have private writable copies, released on c
   const registry=createAuthTemp(path.join(root,'auth'));
   const signal=new AbortController().signal;
   let snapshots=0;
-  const provider=createCredentialProvider(()=>{snapshots++;return jar;},{signal,registry});
+  const provider=createCredentialProvider(()=>{snapshots++;return jar;},{platform:'X',signal,registry});
   const media={type:'video',videoUseTool:true,postUrl:post.url};
   const sample=path.join(root,'sample.mp4');
   await fs.writeFile(sample,require('./sns-fixtures').sample());
@@ -217,7 +217,7 @@ test('four parallel yt-dlp transfers have private writable copies, released on c
     assert.equal(await fs.readFile(file,'utf8'),output);
     return {stdout:JSON.stringify({filepath:output,width:32,height:24})};
   };
-  const results=await Promise.all([0,1,2,3].map(i=>transfer(media,path.join(root,'out'+i),signal,provider,{runTool,toolLimiter})));
+  const results=await Promise.all([0,1,2,3].map(i=>transfer(media,path.join(root,'out'+i),signal,provider,{post,runTool,toolLimiter})));
   assert.equal(results.every(r=>r.source==='yt-dlp'),true);
   assert.equal(paths.size,4);
   assert.equal(snapshots,1);
@@ -239,7 +239,7 @@ test('child errors redact the temporary path and standalone copies are removed',
 
 test('registry retries safe cleanup after a temporary failure',async t=>{
   const root=await workspace(t);
-  const registry=createAuthTemp(root);
+  const registry=createAuthTemp(path.join(root,'work'));
   let extra;
   await assert.rejects(registry.withJar(jar,async file=>{
     extra=path.join(path.dirname(file),'unknown');
@@ -248,18 +248,18 @@ test('registry retries safe cleanup after a temporary failure',async t=>{
   assert.equal(await fs.readFile(extra,'utf8'),'keep');
   await fs.unlink(extra);
   await registry.drain();
-  assert.deepEqual(await fs.readdir(root),[]);
+  assert.deepEqual(await fs.readdir(path.join(root,'work')).catch(e=>{if(e.code!=='ENOENT')throw e;return [];}),[]);
 });
 
 test('no jar is acquired while queued, and failure and abort both clean up',async t=>{
   const root=await workspace(t);
-  const registry=createAuthTemp(root),toolLimiter=createSemaphore(1);
+  const registry=createAuthTemp(path.join(root,'work')),toolLimiter=createSemaphore(1);
   const controller=new AbortController(),{signal}=controller;
-  const provider=createCredentialProvider(()=>jar,{signal,registry});
+  const provider=createCredentialProvider(()=>jar,{platform:'X',signal,registry});
   const release=await toolLimiter.acquire(signal);
   const waiting=transfer({videoUseTool:true,postUrl:post.url},path.join(root,'out'),signal,provider,
-    {toolLimiter,runTool:()=>assert.fail('queued child started')});
-  assert.deepEqual(await fs.readdir(root),[]);
+    {post,toolLimiter,runTool:()=>assert.fail('queued child started')});
+  assert.deepEqual(await fs.readdir(path.join(root,'work')).catch(e=>{if(e.code!=='ENOENT')throw e;return [];}),[]);
   controller.abort();
   release();
   await assert.rejects(waiting,{name:'AbortError'});
@@ -272,7 +272,94 @@ test('no jar is acquired while queued, and failure and abort both clean up',asyn
       stop.signal.throwIfAborted();
       throw Error('child failed');
     }),abort?{name:'AbortError'}:/child failed/);
-    assert.deepEqual(await fs.readdir(root),[]);
+    assert.deepEqual(await fs.readdir(path.join(root,'work')).catch(e=>{if(e.code!=='ENOENT')throw e;return [];}),[]);
   }
   await registry.drain();
+});
+
+test('provider rechecks old saved data after a queue, expiration and generation changes',async()=>{
+  let now=100,current=true,files=0,children=0;
+  const registry={withJar:async(_data,fn)=>{files++;return fn('fixture');}};
+  const content=jar.replaceAll('\t0\t','\t200\t');
+  const provider=createCredentialProvider(()=>content,{platform:'X',registry,now:()=>now,isCurrent:()=>current});
+  await provider.withReadOnlyFile(()=>children++);
+  const limiter=createSemaphore(1);
+  const release=await limiter.acquire();
+  const pending=limiter.run(()=>provider.withWritableFile(()=>children++));
+  now=200;
+  release();
+  await assert.rejects(pending,{code:'expired'});
+  now=100;
+  current=false;
+  await assert.rejects(provider.withReadOnlyFile(()=>children++),{name:'AbortError'});
+  assert.deepEqual([files,children],[1,1]);
+  const wrong=createCredentialProvider(()=>jar,{platform:'IG',registry});
+  await assert.rejects(wrong.withWritableFile(assert.fail),{code:'unverified'});
+});
+
+test('revocation during preparation never writes a credential or starts a child',async t=>{
+  const root=await workspace(t);
+  let current=true,writes=0;
+  const io={...fs,open:async(file,...args)=>{
+    const handle=await fs.open(file,...args);
+    if(path.basename(file)==='session.txt'){
+      current=false;
+      handle.writeFile=async()=>{writes++;};
+    }
+    return handle;
+  }};
+  const registry=createAuthTemp(path.join(root,'private'),{io});
+  const provider=createCredentialProvider(()=>jar,{platform:'X',registry,isCurrent:()=>current});
+  await assert.rejects(provider.withWritableFile(assert.fail),{name:'AbortError'});
+  assert.equal(writes,0);
+  assert.deepEqual(await fs.readdir(path.join(root,'private')),[]);
+});
+
+test('transient cleanup errors retry and persistent failures remain registered until a successful drain',async t=>{
+  const root=await workspace(t);
+  let failures=1,calls=0;
+  const io={...fs,unlink:async file=>{
+    if(path.basename(file)==='session.txt'){
+      calls++;
+      if(failures-->0)throw Object.assign(Error('locked'),{code:'EBUSY'});
+    }
+    return fs.unlink(file);
+  }};
+  const registry=createAuthTemp(path.join(root,'private'),{io});
+  await registry.withJar(jar,async()=>{});
+  assert.equal(calls,2);
+  failures=Infinity;
+  await assert.rejects(registry.withJar(jar,async()=>{}),{code:'storage'});
+  assert.equal(calls,5);
+  assert.deepEqual(await registry.drain(),{removed:0,remaining:1,refused:0,failed:1});
+  failures=0;
+  assert.deepEqual(await registry.drain(),{removed:1,remaining:0,refused:0,failed:0});
+  assert.deepEqual(await registry.drain(),{removed:0,remaining:0,refused:0,failed:0});
+});
+
+test('the inline smoke history reader holds one checked copy only within the synthetic sweep',async t=>{
+  const root=await workspace(t),sample=path.join(root,'sample');
+  const credentials={createCredentialProvider};
+  const registry=createAuthTemp(path.join(root,'credentials'));
+  let current=true;
+  const files=new Set();
+  const history={scanHistory:async()=>{
+    for(let i=0;i<5;i++)await provider.withReadOnlyFile(async file=>{
+      await fs.access(file);
+      files.add(file);
+    });
+    await provider.withWritableFile(file=>assert.ok(!files.has(file)));
+    current=false;
+    await assert.rejects(provider.withReadOnlyFile(assert.fail),{name:'AbortError'});
+  }};
+  const {installHistoryReader}=require('./fixtures/fake-gallery');
+  const reset=installHistoryReader(history,credentials,sample,()=>jar,registry);
+  t.after(reset);
+  const provider=credentials.createCredentialProvider(()=>jar,{platform:'X',registry,isCurrent:()=>current});
+  await fs.writeFile(sample+'.auto-old','[]');
+  await history.scanHistory({signal:new AbortController().signal});
+  assert.equal(files.size,1);
+  await assert.rejects(fs.access([...files][0]),{code:'ENOENT'});
+  current=true;
+  await provider.withReadOnlyFile(file=>assert.ok(!files.has(file)));
 });

@@ -43,13 +43,18 @@ function collectPendingIssues(records,previousPending=[]) {
   }
   return [...pending.values()];
 }
-function isCoverageComplete(coverage) {
+function isCoverageComplete(coverage,{requireEmptyEvidence=false}={}) {
   if(!coverage)return false;
   if(coverage.scopes){
     const values=Object.values(coverage.scopes);
-    return values.length>0 && !coverage.pending?.length && values.every(isCoverageComplete);
+    return values.length>0 && !coverage.pending?.length && values.every(value=>isCoverageComplete(value,{requireEmptyEvidence}));
   }
-  return ['verified','empty'].includes(coverage.state) && !coverage.failed && !coverage.failedIds?.length &&
+  if((coverage.requireEmptyEvidence || requireEmptyEvidence) && (coverage.state==='empty' || !coverage.seen)){
+    if(coverage.state!=='empty' || coverage.stop!=='end' || !coverage.reachedEnd || !(coverage.pages>0) ||
+       coverage.seen!==0 || coverage.resolved!==0 || !['identityVerified','operationVerified','paginationVerified','emptyVerified']
+         .every(key=>coverage[key]===true))return false;
+  }
+  return !coverage.rateLimited && !coverage.stderrTruncated && ['verified','empty'].includes(coverage.state) && !coverage.failed && !coverage.failedIds?.length &&
     coverage.reachedEnd!==false && (coverage.seen==null || coverage.seen===coverage.resolved+(coverage.skippedForeign||0));
 }
 function finalizeAccountResult({status={},counts=createCounts(),reasons=[],postIssues=[],coverage,

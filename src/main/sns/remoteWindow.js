@@ -1,12 +1,26 @@
 const {randomUUID}=require('node:crypto');
 const {setTimeout:delay}=require('node:timers/promises');
 const {sites,own}=require('./sources');
+const {sessionSnapshot}=require('./login');
 
-const origins={
-  X:['https://x.com'],
-  IG:['https://www.instagram.com','https://instagram.com'],
-  TikTok:['https://www.tiktok.com','https://tiktok.com']
-};
+const {origins,prepareRemoteNetwork}=require('./networkPolicy');
+
+function windowSecurityPreferences({packaged,purpose}) {
+  if(!['main','verify','login','list'].includes(purpose))throw Error('invalid-window');
+  return {devTools:packaged===false,contextIsolation:true,sandbox:true,nodeIntegration:false,
+    webSecurity:true,allowRunningInsecureContent:false,webviewTag:false};
+}
+
+function guardDevTools(web,packaged) {
+  if(!packaged)return;
+  web.on('before-input-event',(event,input)=>{
+    const key=input.key?.toLowerCase();
+    if(key==='f12' || ((input.control && input.shift || input.meta && input.alt) &&
+       ['i','j','c'].includes(key)))event.preventDefault();
+  });
+  web.on('devtools-opened',()=>web.closeDevTools());
+}
+
 const cleanups=new Set();
 
 function allowedURL(value,allowedOrigins) {
@@ -17,8 +31,11 @@ function allowedURL(value,allowedOrigins) {
   }catch{return false;}
 }
 
-function hardenRemoteContents(web,{allowedOrigins,allowInitialBlank=false}) {
+function hardenRemoteContents(web,{platform,allowedOrigins,allowInitialBlank=false,packaged}) {
   const session=web.session;
+  let loadingBlank=false;
+  const revokeNetwork=prepareRemoteNetwork(session,{platform,allowBlank:()=>loadingBlank});
+  guardDevTools(web,packaged);
   const deny=event=>event.preventDefault();
   const guard=(event,details)=>{
     const url=event.url ?? (typeof details==='string'?details:details?.url);
@@ -35,14 +52,17 @@ function hardenRemoteContents(web,{allowedOrigins,allowInitialBlank=false}) {
   // Electron's navigation events do not cover programmatic loadURL calls.
   // Only the first main-process load can request a blank document.
   let initial=allowInitialBlank,disposed;
-  function load(url){
+  async function load(url){
     const blank=initial && url==='about:blank';
     initial=false;
     if(disposed || (!blank && !allowedURL(url,allowedOrigins)))return Promise.reject(Error('invalid-url'));
-    return web.loadURL(url);
+    loadingBlank=blank;
+    try{return await web.loadURL(url);}
+    finally{loadingBlank=false;}
   }
   function dispose(){
     if(disposed)return disposed;
+    revokeNetwork();
     for(const event of events)web.removeListener(event,guard);
     web.removeListener('will-attach-webview',deny);
     web.removeListener('will-prevent-unload',deny);
@@ -57,14 +77,14 @@ function hardenRemoteContents(web,{allowedOrigins,allowInitialBlank=false}) {
   return {load,dispose};
 }
 
-function createRemoteWindow(platform,{parent,visible=false,purpose,title,BrowserWindow=require('electron').BrowserWindow}={}) {
+function createRemoteWindow(platform,{parent,visible=false,purpose,title,packaged=require('electron').app?.isPackaged ?? true,BrowserWindow=require('electron').BrowserWindow}={}) {
   if(!Object.hasOwn(origins,platform))throw Error('invalid-account');
   const win=new BrowserWindow({parent,title,show:visible,width:purpose==='verify'?1440:940,height:760,
-    webPreferences:{partition:'sns-'+purpose+'-'+randomUUID(),sandbox:true,contextIsolation:true,
-      nodeIntegration:false,webSecurity:true,allowRunningInsecureContent:false,backgroundThrottling:visible}});
+    webPreferences:{partition:'sns-'+purpose+'-'+randomUUID(),...windowSecurityPreferences({packaged,purpose}),
+      backgroundThrottling:visible}});
   try {
     const policy=hardenRemoteContents(win.webContents,{
-      allowedOrigins:origins[platform],allowInitialBlank:purpose==='list'
+      packaged,platform,allowedOrigins:origins[platform],allowInitialBlank:purpose==='list'
     });
     win.once('closed',policy.dispose);
     return {win,...policy};
@@ -74,9 +94,17 @@ function createRemoteWindow(platform,{parent,visible=false,purpose,title,Browser
   }
 }
 
-async function installSnapshot(session,platform,jar,signal) {
-  for(const line of (jar || '').split('\n')){
+async function installSnapshot(session,platform,jar,signal,validate) {
+  if(!jar)return;
+  const check=()=>{
     signal.throwIfAborted();
+    validate?.();
+    const snapshot=sessionSnapshot(platform,jar);
+    if(!snapshot.content)throw Object.assign(Error(snapshot.status),{code:snapshot.status});
+    return snapshot.content;
+  };
+  for(const line of check().split('\n')){
+    check();
     const [domain,subs,cookiePath,secure,expiry,name,value]=line.replace(/^#HttpOnly_/,'').split('\t');
     const host=domain.replace(/^\./,'');
     if(!name || !/^[\w.-]+$/.test(host) || !own(host,sites[platform].host) ||
@@ -85,6 +113,7 @@ async function installSnapshot(session,platform,jar,signal) {
       path:cookiePath,name,value,secure:secure==='TRUE',httpOnly:line.startsWith('#HttpOnly_'),
       ...(Number(expiry)?{expirationDate:Number(expiry)}:{})});
   }
+  check();
 }
 
 // The target profile and the viewer are different identities. Look for the
@@ -99,7 +128,7 @@ function xViewerPresent(){
     node=>node.textContent.trim().toLowerCase()==='@'+handle.toLowerCase()));
 }
 
-async function verifyXViewer(account,jar,signal,{BrowserWindow}={}) {
+async function verifyXViewer(account,jar,signal,{BrowserWindow,validate}={}) {
   const {win,load,dispose}=createRemoteWindow('X',{purpose:'verify',BrowserWindow});
   const timeout=AbortSignal.timeout(15000);
   const stop=AbortSignal.any([signal,timeout]);
@@ -108,7 +137,7 @@ async function verifyXViewer(account,jar,signal,{BrowserWindow}={}) {
   try {
     stop.throwIfAborted();
     const web=win.webContents;
-    await installSnapshot(web.session,'X',jar,stop);
+    await installSnapshot(web.session,'X',jar,stop,validate);
     await load('https://x.com/'+account.handle);
     const code='('+xViewerPresent.toString()+')()';
     for(let i=0;i<20;i++){
@@ -130,4 +159,4 @@ async function verifyXViewer(account,jar,signal,{BrowserWindow}={}) {
 async function drainRemoteSessions(){
   while(cleanups.size)await Promise.allSettled([...cleanups]);
 }
-module.exports={createRemoteWindow,hardenRemoteContents,installSnapshot,verifyXViewer,drainRemoteSessions};
+module.exports={windowSecurityPreferences,guardDevTools,createRemoteWindow,hardenRemoteContents,installSnapshot,verifyXViewer,drainRemoteSessions};

@@ -15,29 +15,35 @@
   - X 選擇「全部」時會先儲存時間線，再以已儲存登入按香港曆月向前搜尋（密集月份自動拆分）；若遇平台限流會保留已完成結果，等待 15 分鐘後自動重試，並可隨時停止。
 - **單篇貼文補備**：在「貼上連結備份」貼上完整 X、Instagram 或 TikTok 原文連結（或使用「檔案 → 備份已複製的貼文連結」），沿用同一儲存位置與去重規則。
 - **安全本機登入**：
-  - **X**：於「設定 → 貼上 X 登入資料」貼上從 Chrome 開發人員工具取得的 `auth_token` 與 `ct0` 值並測試讀取。
+  - 在「設定 → 貼上 X 登入資料」輸入兩個欄位，按「驗證並儲存」。驗證失敗會保留原有登入。
   - **Instagram / TikTok**：使用 App 內建獨立登入視窗（Instagram 另支援於檔案選單匯入 Netscape `cookies.txt`）。
-  - 所有登入資料僅加密儲存於本機使用者資料目錄，絕不寫入備份資料夾或 Git 倉庫。
-- **跨平台時間線瀏覽**：於「已下載內容」以卡片形式檢視已備份貼文（預設由新到舊，可切換排序），支援按平台、帳戶、圖片／影片／純文字、日期、ALT 文字與關鍵字篩選，即時顯示符合數量；點擊卡片可查看原文、媒體、ALT 與文字／ALT 修改歷史版本。
+  - 永久登入資料只會加密儲存在本機使用者資料目錄。外部工具需要登入時，程式會先核對權限，再在私人暫存目錄建立短暫的明文工作副本。工具關閉後會刪除副本，失敗時會重試並提示。若提示持續，請關閉下載工具、重新啟動應用程式，並在平台撤銷相關登入。
+- 在「已下載內容」按平台、帳號、日期、文字或 ALT 搜尋。圖片、影片、純文字及 **IG Stories** 各有獨立分類。只選圖片或影片時不會混入 Stories。點擊卡片可查看媒體、文字與 ALT 的歷史版本。
 - **透明結果回報**：於「備份帳戶 → 查看結果」檢視失敗或受限的貼文連結，支援一鍵開啟或複製。
 - **清晰本機存檔結構**：每篇貼文獨立存放 `index.md`、`metadata.json` 與媒體原檔：
   ```text
-  <備份位置>/X/MomokoHashimoto/2024/08/2024-08-27_210800__1828419307900149793/
+  <備份位置>/X/sample/2024/08/2024-08-27_210800__1234567890/
   ```
 
 - 每批載入 60 篇。搜尋涵蓋全部最新內文及 ALT，開啟詳情時才載入所選版本。「全選目前結果」涵蓋所有符合條件的貼文，包括尚未顯示的項目。確認數量後，每批最多處理 250 篇，逐篇核對後移至系統垃圾桶。已變更或失敗的項目會保留。
 - 影片會比較音軌、解像度、幀率與位元率。最高品質無法核實時，會保留可用檔案並顯示限制。
 
+### 如果備份不完整
+
+- 卡片會區分缺檔、媒體損壞、文字或 ALT 未核實，以及畫質升級失敗。無法讀取或格式不支援的記錄會在列表上方列出數量。請檢查儲存位置及權限，再按「重新掃描」。
+- 「另存整篇」失敗時，請先補回缺檔再匯出。若顯示結果尚未儲存，請檢查磁碟空間及寫入權限，再按「重試儲存」。重試不會重新下載貼文。
+- 本輪只做離線驗證。實站登入、清單完整度、可取得的畫質與限流行為仍須實測。已過期且未加入精選的 Stories 可能無法補回。
+
 ### 環境與工具需求
 
-- **Node.js**（開發與測試使用 v22）
+- **Node.js >= 22.12.0**。專案在 CI 使用 Node.js 22。GitHub Actions 本身的執行環境為 Node.js 24。
 - 外部下載工具：`gallery-dl`、`yt-dlp`、`ffmpeg`、`ffprobe`
   - **macOS**：執行前可用以下指令確認工具已安裝並位於 `PATH`：
     ```sh
     command -v gallery-dl yt-dlp ffmpeg ffprobe
     ```
     macOS 單篇 TikTok 相冊會使用隨 App 附帶的 `gallery-dl 1.32.21` wheel 並由現有 Python 版 `gallery-dl` 啟動。
-  - **Windows**：開發時請將工具加入 `PATH`。x64 安裝包使用經校驗的內附工具。`scripts/windows-tools.json` 的 `gallery-dl` 仍是 `candidate`，暫停 Windows 打包及正式發佈。
+  - Windows 開發時請將工具加入 `PATH`。x64 打包以 [工具清單](scripts/windows-tools.json) 固定 `gallery-dl 1.32.22`、`yt-dlp 2026.08.19`、`Deno v2.9.7` 及 FFmpeg／ffprobe `autobuild-2026-11-30-12-45` 的來源與 SHA-256。gallery-dl 仍為 `candidate`，Windows 打包及正式發佈均會被阻擋。
 
 ### 快速開始
 
@@ -69,7 +75,9 @@ npm run build:win        # 打包 Windows
 npm run check:packages
 ```
 
-Windows 可執行 `node scripts/prepare-windows-tools.js --verify-only`，隔離核對下載來源、SHA-256、x64、版本、授權檔及實際路由。驗證不會更新 manifest。`v*` 標籤須通過兩個平台的測試、桌面驗證、ASAR、資源及成品雜湊核對才會發佈。
+**僅限原生 Windows**。`node scripts/prepare-windows-tools.js --verify-only` 會連網下載候選檔，在私人暫存目錄驗證下載摘要、安全解壓、檢查 x64 架構及授權文件，再執行五個工具核對版本與 gallery-dl 路由。結束時會清理暫存，不會建立或改動 `resources/tools/windows/`、修改清單、解除 `candidate` 或建立安裝檔。內檔摘要、二進制再分發授權與 NOTICE 仍須獨立核實。
+
+發佈 `v*` 標籤前，兩個平台須通過測試、桌面驗證、ASAR 及資源檢查。CI 分開核對兩份 SHA-256 清單，僅將六個已驗證安裝檔合併為一份 artifact。發佈工作只可按該 ID 下載。
 
 ### 免責聲明與授權
 
@@ -87,31 +95,37 @@ Windows 可執行 `node scripts/prepare-windows-tools.js --verify-only`，隔離
 - **Multi-Platform Backup (X / Instagram / TikTok)**: Manually update a single account or all accounts at once. Previously downloaded complete media is automatically skipped.
 - **Flexible Date Ranges**: Back up everything, posts after a specific date, or a custom date range (calculated in Hong Kong Time `UTC+08:00`, inclusive of both start and end dates). Pick dates via the calendar or enter `DD/MM/YYYY` directly (e.g., `26/11/2026`).
   - For X "All" backups, the app saves the timeline first and then searches backward month-by-month (splitting dense months automatically). On rate limits, partial progress is preserved and retried automatically after 15 minutes; you can stop at any time.
-- **Single-Post Backup**: Paste a full X, Instagram, or TikTok post URL under **Backup by URL** (or use **File → Back up copied post URL**). Uses the same storage folder and deduplication rules.
+- **Single-Post Backup**: Paste a full X, Instagram, or TikTok post URL under **Back Up by Link** (or use **File → Back up copied post URL**). Uses the same storage folder and deduplication rules.
 - **Local-Only Authentication**:
-  - **X**: Paste `auth_token` and `ct0` cookie values from Chrome DevTools under **Settings → Paste X Login** and test the session.
+  - For X, enter both values under **Settings → Paste X Login Data** and choose **Verify and Save**. If verification fails, your previous sign-in stays in place.
   - **Instagram / TikTok**: Sign in using the built-in isolated login window (Instagram also supports importing Netscape `cookies.txt` from the File menu).
-  - Credentials are stored encrypted locally in the app's user data directory and are never written to your archive or Git repository.
-- **Cross-Platform Timeline Browser**: Browse archived posts in **Downloaded** as cards (newest-first by default, toggleable sort). Filter by platform, account, media type (images / videos / text-only), date, ALT text, and keywords with live match counts. Click any card to inspect the full text, media, ALT text, and edit history versions.
+  - The app encrypts saved sign-in data in its local user data directory. When an external tool needs access, the app checks permissions before creating a short-lived plaintext copy in a private temporary folder. It removes the copy when the tool closes and retries failed cleanup. If the warning persists, close the tools, restart the app and revoke the session on the platform.
+- Search **Library** by platform, account, date, post text or ALT. Images, videos, text-only posts and **IG Stories** have separate filters. Selecting only images or videos excludes Stories. Open a card to see media and earlier versions of text and ALT.
 - **Clear Result Reporting**: Open **Accounts → View Results** to inspect, open, or copy links to failed or restricted posts.
 - **Clean Local Archive Structure**: Each post is stored in its own directory with `index.md`, `metadata.json`, and original media files:
   ```text
-  <backup-dir>/X/MomokoHashimoto/2024/08/2024-08-27_210800__1828419307900149793/
+  <backup-dir>/X/sample/2024/08/2024-08-27_210800__1234567890/
   ```
 
 - The library loads 60 cards at a time. Search covers full current text and ALT across all pages. Open a post to load a particular version. **Select All Matching Posts** includes unseen results. After you confirm the count, the app checks each folder and moves it to Trash in batches of up to 250. Changed or failed items stay in place.
 - Video checks compare audio, resolution, frame rate and bitrate. The app keeps usable files and reports any uncertainty about the highest quality.
 
+### If a backup is incomplete
+
+- Cards distinguish missing or damaged files, unverified text or ALT, and failed quality upgrades. The library counts unreadable records and unsupported formats above the results. Check the storage location and permissions, then choose **Rescan**.
+- If **Save Post** fails, recover missing files before exporting again. If results are unsaved, check free space and write permissions, then choose **Retry Save**. This retries the write without downloading posts again.
+- This revision was tested offline. Live sign-in, listing completeness, available quality and rate limits still need verification. Expired Stories may be unavailable unless saved to Highlights.
+
 ### Requirements
 
-- **Node.js** (v22 for development and testing)
+- **Node.js >= 22.12.0**. CI runs the project on Node.js 22. The GitHub Actions themselves run on Node.js 24.
 - External media tools: `gallery-dl`, `yt-dlp`, `ffmpeg`, `ffprobe`
   - **macOS**: Verify tool availability on your `PATH`:
     ```sh
     command -v gallery-dl yt-dlp ffmpeg ffprobe
     ```
     Single-post TikTok photo albums on macOS use the bundled `gallery-dl 1.32.21` wheel launched via your existing Python `gallery-dl`.
-  - **Windows**: Put the tools on `PATH` for development. The x64 build requires verified bundled tools. The `gallery-dl` entry in `scripts/windows-tools.json` is a `candidate`, which blocks Windows packaging and release.
+  - For Windows development, put the tools on `PATH`. The x64 [tool manifest](scripts/windows-tools.json) pins sources and SHA-256 digests for `gallery-dl 1.32.22`, `yt-dlp 2026.08.19`, `Deno v2.9.7` and FFmpeg/ffprobe `autobuild-2026-11-30-12-45`. The gallery-dl entry remains a `candidate`, blocking Windows packaging and release.
 
 ### Quick Start
 
@@ -122,10 +136,10 @@ npm start
 
 1. **Add an Account**: Open **Accounts**, add an X / Instagram / TikTok handle, choose a date range, and confirm the storage location.
 2. **Sign In**:
-   - **X**: Sign in to `x.com` in Chrome → open DevTools → `Application` → `Storage` → `Cookies` → `https://x.com` → copy the `Value` of `auth_token` and `ct0` → paste them in **Settings → Paste X Login** and click **Verify and Save**.
+   - **X**: Sign in to `x.com` in Chrome → open DevTools → `Application` → `Storage` → `Cookies` → `https://x.com` → copy the `Value` of `auth_token` and `ct0` → paste them in **Settings → Paste X Login Data** and click **Verify and Save**.
    - **Instagram / TikTok**: Use the built-in login window (or import Netscape TXT for Instagram).
-3. **Run Backup**: Click **Update** or **Update All Accounts**, or back up individual posts by pasting a URL.
-4. **Browse Offline**: Switch to **Downloaded** to search, filter, and view archived posts and media.
+3. **Run Backup**: Click **Update** or **Update All**, or back up individual posts by pasting a URL.
+4. **Browse Offline**: Switch to **Library** to search, filter, and view archived posts and media.
 
 ### Development, Testing & Building
 
@@ -143,7 +157,9 @@ npm run build:win        # Build Windows package
 npm run check:packages
 ```
 
-On Windows, `node scripts/prepare-windows-tools.js --verify-only` checks the download source, SHA-256, x64 architecture, version, license file and actual routes in isolation. It leaves the manifest unchanged. A `v*` release requires both platforms to pass tests, desktop smoke, ASAR and resource checks, followed by artifact digest verification.
+**Native Windows only.** `node scripts/prepare-windows-tools.js --verify-only` downloads candidates over the network into private staging. It verifies download hashes, extracts selected ZIP members, checks x64 binaries and license files, then runs all five tools to verify versions and gallery-dl routes. It cleans up staging and leaves `resources/tools/windows/` and the manifest untouched. It cannot promote a `candidate` or create installers. Inner file hashes, binary redistribution terms and NOTICE requirements still need independent review.
+
+Both platforms must pass tests, desktop smoke, ASAR and resource checks before a `v*` release. CI checks each platform’s SHA-256 list separately, then combines only the six verified installers into one artifact. Release downloads it by ID.
 
 ### Disclaimer & License
 
@@ -161,31 +177,37 @@ Licensed under the [MIT License](LICENSE) (Copyright (c) 2026 nokilkh).
 - **マルチプラットフォーム対応（X / Instagram / TikTok）**：個別アカウントまたは全アカウントを手動で更新できます。すでに完全取得済みのメディアは自動でスキップします。
 - **柔軟な期間指定**：「すべて」「指定日以降」「期間指定」から選択できます（香港時間 `UTC+08:00` 基準、開始日・終了日とも含む）。カレンダー選択のほか、`DD/MM/YYYY`（例：`26/11/2026`）の直接入力にも対応しています。
   - X で「すべて」を選んだ場合、まずタイムラインを保存し、その後保存済みログインを使って香港暦の月単位で遡って検索します（投稿が多い月は自動分割）。レート制限時は取得済み分を保持したまま 15 分待機して自動再試行し、いつでも停止できます。
-- **単一投稿の補完バックアップ**：「URL を貼り付けてバックアップ」に X / Instagram / TikTok の投稿 URL を貼り付ける（または「ファイル → コピー済み投稿 URL をバックアップ」）ことで、同じ保存先・重複排除ルールで単体保存できます。
+- **単一投稿の補完バックアップ**：「投稿リンクからバックアップ」に X / Instagram / TikTok の投稿 URL を貼り付ける（または「ファイル → コピー済み投稿 URL をバックアップ」）ことで、同じ保存先・重複排除ルールで単体保存できます。
 - **安全なローカルログイン**：
-  - **X**：「設定 → X ログイン情報を貼り付け」で、Chrome DevTools から取得した `auth_token` と `ct0` の値を貼り付けて接続テストを行います。
+  - X は「設定 → X のログイン情報を貼り付ける」で両方の値を入力し、「確認して保存」を押します。確認に失敗した場合、既存のログイン情報は保持されます。
   - **Instagram / TikTok**：アプリ内蔵の独立ログインウィンドウを使用します（Instagram はファイルメニューから Netscape `cookies.txt` のインポートにも対応）。
-  - 認証情報はローカルのユーザーデータ領域に暗号化保存され、アーカイブ先や Git リポジトリには一切書き込まれません。
-- **横断タイムライン閲覧**：「ダウンロード済み」画面で保存済み投稿をカード一覧で閲覧できます（初期設定は新しい順、並び替え可能）。プラットフォーム・アカウント・画像／動画／テキストのみ・日付・ALT・キーワードで絞り込み、該当件数をリアルタイム表示します。カードをクリックすると本文・メディア・ALT・テキスト／ALT の変更履歴を確認できます。
-- **結果レポート**：「バックアップアカウント → 結果を表示」から、失敗または制限された投稿の URL を確認・開く・コピーできます。
+  - 保存するログイン情報は端末のユーザーデータ領域で暗号化します。外部ツールが必要とする場合に限り、アクセス権を確認した専用の一時フォルダーに平文の作業用コピーを作成します。ツール終了後に削除し、失敗した場合は再試行します。警告が続く場合はツールを終了し、アプリを再起動して各サービスで該当のセッションを終了してください。
+- 「ライブラリ」でサービス、アカウント、日付、本文、ALT を検索できます。画像・動画・テキストのみ・**IG ストーリーズ** は別々に絞り込めます。画像や動画だけを選んだ場合、ストーリーズは含まれません。カードを開くと、メディアや本文・ALT の変更履歴を確認できます。
+- **結果レポート**：「バックアップ対象 → 結果を表示」から、失敗または制限された投稿の URL を確認・開く・コピーできます。
 - **分かりやすい保存構造**：投稿ごとにフォルダーを作成し、`index.md`、`metadata.json`、メディア原本を保存します。
   ```text
-  <保存先>/X/MomokoHashimoto/2024/08/2024-08-27_210800__1828419307900149793/
+  <保存先>/X/sample/2024/08/2024-08-27_210800__1234567890/
   ```
 
 - 一覧は 60 件ずつ読み込みます。検索対象は全投稿の最新の本文と ALT です。詳細を開くと選んだ版を読み込みます。「絞り込み結果をすべて選択」には未表示の投稿も含まれます。件数の確認後、最大 250 件ずつ処理し、各フォルダーを再確認してからゴミ箱に移します。変更された投稿や移動に失敗した投稿は残ります。
 - 動画の音声、解像度、フレームレート、ビットレートを比較します。最高画質を確認できない場合は取得できたファイルを保持し、その旨を表示します。
 
+### バックアップが不完全な場合
+
+- カードにはファイルの不足や破損、本文や ALT の確認状況、高画質版の取得失敗が表示されます。読み取れない記録や未対応の形式は一覧の上に件数が表示されます。保存先と権限を確認し、「再読み込み」を押してください。
+- 「投稿を保存」に失敗した場合は、不足ファイルを補ってから再度保存してください。結果が未保存の場合は、空き容量と書き込み権限を確認して「保存を再試行」を押してください。投稿の再取得は行いません。
+- 今回の検証はオフラインで実施しました。実際のサービスでのログイン、一覧の網羅性、取得できる画質、レート制限の挙動は未確認です。ハイライトに残っていない期限切れのストーリーズは取得できない場合があります。
+
 ### 動作要件
 
-- **Node.js**（開発・テスト環境は v22）
+- **Node.js >= 22.12.0**。CI ではプロジェクトに Node.js 22 を使用します。GitHub Actions 自体は Node.js 24 で動作します。
 - 外部ダウンロードツール：`gallery-dl`、`yt-dlp`、`ffmpeg`、`ffprobe`
   - **macOS**：起動前に `PATH` 上で利用可能か確認してください：
     ```sh
     command -v gallery-dl yt-dlp ffmpeg ffprobe
     ```
     macOS での単一 TikTok フォト投稿は、アプリ同梱の `gallery-dl 1.32.21` wheel を既存の Python 版 `gallery-dl` から起動して処理します。
-  - **Windows**：開発時は各ツールを `PATH` に追加してください。x64 ビルドには検証済みのツールを同梱します。`scripts/windows-tools.json` の `gallery-dl` は `candidate` のため、Windows のビルドと正式リリースを停止しています。
+  - Windows の開発環境では各ツールを `PATH` に追加してください。x64 用の[ツール一覧](scripts/windows-tools.json)で `gallery-dl 1.32.22`、`yt-dlp 2026.08.19`、`Deno v2.9.7`、FFmpeg／ffprobe `autobuild-2026-11-30-12-45` の配布元と SHA-256 を固定しています。gallery-dl は `candidate` のため、Windows のパッケージ作成と正式リリースを停止しています。
 
 ### クイックスタート
 
@@ -194,12 +216,12 @@ npm ci
 npm start
 ```
 
-1. **アカウントを追加**：「バックアップアカウント」で対象アカウントを追加し、バックアップ期間と保存先を確認します。
+1. **アカウントを追加**：「バックアップ対象」で対象アカウントを追加し、バックアップ期間と保存先を確認します。
 2. **ログイン設定**：
-   - **X**：Chrome で `x.com` にログイン → デベロッパーツール → `Application` → `Storage` → `Cookies` → `https://x.com` → `auth_token` と `ct0` の Value をコピー → アプリの「設定 → X ログイン情報を貼り付け」に貼り付けて「確認して保存」を押します。
+   - **X**：Chrome で `x.com` にログイン → デベロッパーツール → `Application` → `Storage` → `Cookies` → `https://x.com` → `auth_token` と `ct0` の Value をコピー → アプリの「設定 → X のログイン情報を貼り付ける」に貼り付けて「確認して保存」を押します。
    - **Instagram / TikTok**：内蔵ログインウィンドウからログインします（Instagram は Netscape TXT インポートも可）。
-3. **バックアップ実行**：「更新」または「すべてのアカウントを更新」を押すか、URL を貼り付けて単一投稿を保存します。
-4. **オフライン閲覧**：「ダウンロード済み」タブで投稿やメディアを検索・フィルタリングして閲覧できます。
+3. **バックアップ実行**：「更新」または「すべて更新」を押すか、URL を貼り付けて単一投稿を保存します。
+4. **オフライン閲覧**：「ライブラリ」タブで投稿やメディアを検索・フィルタリングして閲覧できます。
 
 ### 開発・テスト・ビルド
 
@@ -217,7 +239,9 @@ npm run build:win        # Windows パッケージをビルド
 npm run check:packages
 ```
 
-Windows では `node scripts/prepare-windows-tools.js --verify-only` で配布元、SHA-256、x64、バージョン、ライセンスファイル、実際の取得経路を隔離環境で検証できます。マニフェストは変更されません。`v*` タグでの公開には両 OS のテスト、デスクトップ動作確認、ASAR、リソースおよび成果物のハッシュ検証が必要です。
+**Windows 実機専用**。`node scripts/prepare-windows-tools.js --verify-only` はネットワーク経由で候補ファイルを専用の一時フォルダーにダウンロードします。ハッシュを照合して必要な ZIP 項目を展開し、x64 形式とライセンス文書を確認してから、5 つのツールを実行してバージョンと gallery-dl の取得経路を検証します。終了時に一時ファイルを削除します。`resources/tools/windows/` の作成・変更、マニフェストの変更、`candidate` の解除、インストーラーの作成は行いません。展開後のハッシュ、バイナリの再配布条件と NOTICE は別途確認が必要です。
+
+`v*` タグでの公開には両 OS のテスト、デスクトップ動作確認、ASAR とリソースの検証が必要です。CI は OS ごとに SHA-256 一覧を照合し、検証済みのインストーラー 6 点だけを 1 つのアーティファクトにまとめます。公開ジョブはその ID を指定して取得します。
 
 ### 免責事項・ライセンス
 

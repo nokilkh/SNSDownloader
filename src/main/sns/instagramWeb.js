@@ -1,7 +1,8 @@
 const {setTimeout:delay}=require('node:timers/promises');
-const {mapLimit}=require('./concurrency');
+const {createWorkBudget}=require('./workBudget');
 const {mergePost}=require('./contentMerge');
 const {decode,mediaURL,normalize,target}=require('./sources');
+const {sessionSnapshot}=require('./login');
 const {listingCoverage}=require('./coverage');
 const fullScan={requireEnd:true,allowKnownCutoff:false,allowDateCutoff:false};
 
@@ -20,7 +21,7 @@ const scopeIssue={reels:'reels-unverified',story:'stories-unverified',highlight:
 const bootstrapFailure='ig-web-bootstrap';
 const queryFailure='ig-web-query';
 const identityFailure='ig-web-identity';
-const stopCodes=new Set(['access','forbidden','network','rate-limit',invalid,bootstrapFailure,queryFailure,identityFailure]);
+const stopCodes=new Set(['expired','aborted','access','forbidden','network','rate-limit',invalid,bootstrapFailure,queryFailure,identityFailure]);
 
 function igCookies(jar) {
   const result=new Map();
@@ -51,7 +52,7 @@ function queryVariables(handle,cursor) {
   return result;
 }
 
-function updateIgCookies(cookies,headers,pathname) {
+function updateIgCookies({cookies,expires},headers,pathname) {
   for(const header of headers.getSetCookie()){
     const [pair,...fields]=header.split(';');
     const equals=pair.indexOf('=');
@@ -64,20 +65,23 @@ function updateIgCookies(cookies,headers,pathname) {
     }));
     const domain=attrs.get('domain')?.replace(/^\./,'').toLowerCase();
     const cookiePath=attrs.get('path') || pathname.slice(0,pathname.lastIndexOf('/')) || '/';
-    if((domain && !['instagram.com','www.instagram.com'].includes(domain)) || cookiePath!=='/' ||
+    if(!cookies.has(name) || (domain && !['instagram.com','www.instagram.com'].includes(domain)) || cookiePath!=='/' ||
       !/^[a-z\d_.-]+$/i.test(name) || /[^\x21-\x7e]|[;,]/.test(value))continue;
     const maxAge=attrs.get('max-age');
-    const expired=maxAge!==undefined && /^-?\d+$/.test(maxAge) ? Number(maxAge)<=0 :
-      Date.parse(attrs.get('expires') || '')<=Date.now();
-    if(!value || expired)cookies.delete(name);
-    else cookies.set(name,value);
+    const deadline=maxAge!==undefined && /^-?\d+$/.test(maxAge) ? Date.now()+Number(maxAge)*1000 :
+      Date.parse(attrs.get('expires') || '');
+    if(!value || deadline<=Date.now())cookies.delete(name);
+    else{
+      expires.set(name,deadline);
+      cookies.set(name,value);
+    }
   }
 }
 
-async function readResponse(fetcher,url,options,signal,cookies,stage) {
+async function readResponse(session,url,options,signal,stage) {
   let response;
   try{
-    response=await fetcher(url,{...options,redirect:'manual',signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])});
+    response=await session.fetcher(url,{...options,purpose:'ig-api',redirect:'manual',signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])});
   }catch{
     signal.throwIfAborted();
     throw new Error('network');
@@ -90,7 +94,6 @@ async function readResponse(fetcher,url,options,signal,cookies,stage) {
     throw new Error(stage);
   }
   if(!response.body)throw new Error(stage);
-  updateIgCookies(cookies,response.headers,new URL(url).pathname);
   let bytes=0;
   const chunks=[];
   for await(const chunk of response.body){
@@ -98,6 +101,10 @@ async function readResponse(fetcher,url,options,signal,cookies,stage) {
     if(bytes>16*1024*1024)throw new Error(stage);
     chunks.push(chunk);
   }
+  // A response that raced sign-out cannot rotate or restore cookies.
+  session.check();
+  updateIgCookies(session,response.headers,new URL(url).pathname);
+  session.check();
   return Buffer.concat(chunks).toString('utf8');
 }
 
@@ -109,18 +116,20 @@ function markDirect(posts) {
   return posts;
 }
 
-function graphqlConnection(payload) {
-  const queue=[payload?.data];
-  const seen=new Set();
-  while(queue.length){
-    const value=queue.shift();
-    if(!value || typeof value!=='object' || seen.has(value))continue;
-    seen.add(value);
-    if(Array.isArray(value.edges))return value;
-    if(seen.size>40)break;
-    for(const child of Object.values(value))if(child && typeof child==='object')queue.push(child);
-  }
-  return null;
+const reelsConnection=payload=>payload?.data?.fetch__XDTUserDict?.clips_connection;
+const reelMediaConnection=payload=>payload?.data?.xdt_api__v1__feed__reels_media__connection;
+const highlightsConnection=payload=>payload?.data?.highlights;
+
+function emptyProof({pages,stop,probe,identity,errors}) {
+  const ended=pages>0 && stop==='end' && !probe && !errors.length;
+  return {requireEmptyEvidence:true,identityVerified:identity,operationVerified:pages>0,
+    paginationVerified:ended,emptyVerified:ended && identity};
+}
+
+function checkOwnerHint(user,account,issue) {
+  if(!user)return;
+  if((user.username && String(user.username).toLowerCase()!==account.handle.toLowerCase()) ||
+     ((user.pk!=null || user.id!=null) && account.accountId && !matchesOwner(user,account)))throw Error(issue);
 }
 
 function payloadMessage(payload) {
@@ -212,8 +221,12 @@ async function scanOpsFromHtml(session,html,signal,targetName) {
     session.scannedBundles.add(href);
     let js='';
     try{
-      const response=await session.fetcher(href,{redirect:'manual',signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])});
-      if(!response.ok || !response.body){await response.body?.cancel().catch(()=>{});return;}
+      const response=await session.fetcher(href,{purpose:'ig-static',redirect:'manual',signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])});
+      if(!response.ok || !response.body){
+        await response.body?.cancel().catch(()=>{});
+        if(response.status===429)throw Error('rate-limit');
+        return;
+      }
       let bytes=0;
       const chunks=[];
       let oversized=false;
@@ -224,11 +237,13 @@ async function scanOpsFromHtml(session,html,signal,targetName) {
       }
       if(oversized){await response.body?.cancel().catch(()=>{});return;}
       js=Buffer.concat(chunks).toString('utf8');
-    }catch{
+    }catch(error){
       signal.throwIfAborted();
+      if(error.message==='rate-limit')throw error;
       return;
     }
     for(const match of js.matchAll(docRe)){
+      if(!/^\d{1,32}$/.test(match[2]))continue;
       const current=session.ops.get(match[1])||{};
       session.ops.set(match[1],{...current,docId:match[2]});
     }
@@ -238,13 +253,11 @@ async function scanOpsFromHtml(session,html,signal,targetName) {
       session.ops.set(match[1],{...current,params});
     }
   }
-  if(hrefs.length && !hasTarget()){
+  for(const href of hrefs){
+    if(hasTarget())break;
     signal.throwIfAborted();
-    await scanOne(hrefs[0]);
-  }
-  for(let index=1;index<hrefs.length && !hasTarget();index+=4){
-    signal.throwIfAborted();
-    await mapLimit(hrefs.slice(index,index+4),4,scanOne,{signal});
+    session.check();
+    await scanOne(href);
   }
 }
 
@@ -264,7 +277,7 @@ async function resolveOp(session,account,signal,op,{forceRefresh=false}={}) {
   if(resolved)return resolved;
   if(!forceRefresh){
     const cached=session.opCache?.get?.(op.name);
-    if(cached?.docId)return {docId:cached.docId,params:cached.params??op.params,fromCache:true};
+    if(/^\d{1,32}$/.test(cached?.docId || ''))return {docId:cached.docId,params:cached.params??op.params,fromCache:true};
   }
   await scanOpsFromHtml(session,session.home,signal,op.name);
   resolved=read();
@@ -276,9 +289,10 @@ async function resolveOp(session,account,signal,op,{forceRefresh=false}={}) {
     if(!session.profileHtml && !session.scannedProfile){
       session.scannedProfile=true;
       try{
-        session.profileHtml=await readResponse(session.fetcher,origin+'/'+account.handle+'/',{headers:{...session.headers(),accept:'text/html,*/*;q=0.8'}},signal,session.cookies,op.name);
-      }catch{
+        session.profileHtml=await readResponse(session,origin+'/'+account.handle+'/',{headers:{...session.headers(),accept:'text/html,*/*;q=0.8'}},signal,op.name);
+      }catch(error){
         signal.throwIfAborted();
+        if(['rate-limit','expired','aborted'].includes(error.message))throw error;
       }
     }
     if(session.profileHtml){
@@ -293,21 +307,37 @@ async function resolveOp(session,account,signal,op,{forceRefresh=false}={}) {
   return {docId:op.docId,params:op.params,fromCache:false};
 }
 
-async function openSession(account,jar,signal,{fetcher=fetch,userAgent,sessionBox,opCache}={}) {
+async function openSession(account,jar,signal,{fetcher=require('./safeRequest').safeRequest,userAgent,sessionBox,validate,opCache}={}) {
   const handle=account?.handle?.toLowerCase() || '';
-  if(sessionBox?.current && sessionBox.jar===jar && sessionBox.handle===handle){
+  if(sessionBox?.current && sessionBox.jar===jar && sessionBox.handle===handle && sessionBox.current.validate===validate){
+    sessionBox.current.check();
     if(opCache)sessionBox.current.opCache=opCache;
     return sessionBox.current;
   }
   if(account && !/^[a-z\d_][a-z\d_.]{0,29}$/i.test(handle))throw new Error(invalid);
-  const cookies=igCookies(jar || '');
-  if(!cookies.get('sessionid') || !cookies.get('csrftoken'))throw new Error('access');
-  const headers=()=>({
-    accept:'*/*',...(userAgent?{'user-agent':userAgent}:{}),
-    cookie:[...cookies].map(([name,value])=>name+'='+value).join('; '),
-    'x-csrftoken':cookies.get('csrftoken') || ''
-  });
-  const home=await readResponse(fetcher,origin+'/',{headers:headers()},signal,cookies,bootstrapFailure);
+  const expires=new Map();
+  const snapshot=()=>{
+    signal.throwIfAborted();
+    validate?.();
+    const saved=sessionSnapshot('IG',jar);
+    if(!saved.content)throw Error(saved.status==='expired'?'expired':'access');
+    return saved.content;
+  };
+  const cookies=igCookies(snapshot());
+  const check=()=>{
+    snapshot();
+    if([...expires.values()].some(deadline=>deadline<=Date.now()))throw Error('expired');
+    if(!cookies.has('sessionid') || !cookies.has('csrftoken'))throw Error('access');
+  };
+  const headers=()=>{
+    check();
+    return {accept:'*/*',...(userAgent?{'user-agent':userAgent}:{}),
+      cookie:[...cookies].map(([name,value])=>name+'='+value).join('; '),
+      'x-csrftoken':cookies.get('csrftoken')};
+  };
+  const session={cookies,expires,headers,fetcher,jar,handle,check,validate,opCache};
+  const home=await readResponse(session,origin+'/',{headers:headers()},signal,bootstrapFailure);
+  check();
   const tokens={
     fb_dtsg:home.match(/"DTSGInitialData",\[\],\{[^{}]*"token":"([^"]+)"/)?.[1],
     lsd:home.match(/"LSD",\[\],\{[^{}]*"token":"([^"]+)"/)?.[1],
@@ -315,7 +345,7 @@ async function openSession(account,jar,signal,{fetcher=fetch,userAgent,sessionBo
   };
   if(tokens.av==='0')throw new Error('access');
   if(Object.values(tokens).some(value=>!value))throw new Error(bootstrapFailure);
-  const session={cookies,headers,tokens,fetcher,jar,handle,home,ops:new Map(),scannedBundles:new Set(),scannedHome:false,scannedProfile:false,opCache};
+  Object.assign(session,{tokens,home,ops:new Map(),scannedBundles:new Set(),scannedHome:false,scannedProfile:false});
   if(sessionBox)Object.assign(sessionBox,{jar,handle:session.handle,current:session});
   return session;
 }
@@ -324,17 +354,17 @@ async function graphqlPage(session,account,signal,stage,docId,variables) {
   if(!session.cookies.get('sessionid') || !session.cookies.get('csrftoken'))throw new Error('access');
   const body=new URLSearchParams({...session.tokens,doc_id:docId,
     variables:JSON.stringify(variables),server_timestamps:'true'});
-  const raw=await readResponse(session.fetcher,origin+'/api/graphql',{method:'POST',body,
+  const raw=await readResponse(session,origin+'/api/graphql',{method:'POST',body,
     headers:{...session.headers(),origin,referer:origin+'/'+account.handle+'/', 'x-fb-lsd':session.tokens.lsd,
-      'x-ig-app-id':appId,'x-asbd-id':asbdId,'sec-fetch-dest':'empty','sec-fetch-site':'same-origin'}},signal,session.cookies,stage);
+      'x-ig-app-id':appId,'x-asbd-id':asbdId,'sec-fetch-dest':'empty','sec-fetch-site':'same-origin'}},signal,stage);
   try{return decode(raw.replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/,''));}
   catch{throw new Error(stage);}
 }
 
 async function apiGet(session,account,signal,url,stage) {
   if(!session.cookies.get('sessionid') || !session.cookies.get('csrftoken'))throw new Error('access');
-  const raw=await readResponse(session.fetcher,url,{headers:{...session.headers(),'x-ig-app-id':appId,'x-asbd-id':asbdId,
-    'x-requested-with':'XMLHttpRequest',referer:account.referer || origin+'/'+account.handle+'/'}},signal,session.cookies,stage);
+  const raw=await readResponse(session,url,{headers:{...session.headers(),'x-ig-app-id':appId,'x-asbd-id':asbdId,
+    'x-requested-with':'XMLHttpRequest',referer:account.referer || origin+'/'+account.handle+'/'}},signal,stage);
   try{return decode(raw.replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/,''));}
   catch{throw new Error(stage);}
 }
@@ -387,15 +417,17 @@ function isForeignCollabNode(node,account,hasVerifiedOwnPosts) {
   return listedCoauthor || hasVerifiedOwnPosts;
 }
 
-async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=fetch,interval=DEFAULT_INTERVAL_MS,userAgent,onScan,onPage,sessionBox,opCache,coveragePolicy=fullScan}={}) {
+async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=require('./safeRequest').safeRequest,interval=DEFAULT_INTERVAL_MS,userAgent,onScan,onPage,sessionBox,validate,opCache,coveragePolicy=fullScan,budget=createWorkBudget()}={}) {
   const posts=new Map();
   const issues=new Set();
   let cursor,pages=0,stop='end',failed=0,authenticatedEvidence=false;
   const cursors=new Set();
   const seenCollabs=new Set(),failedIds=new Set();
+  let identity=false;
   try{
-    const session=await openSession(account,jar,signal,{fetcher,userAgent,sessionBox,opCache});
+    const session=await openSession(account,jar,signal,{fetcher,userAgent,sessionBox,validate,opCache});
     while(true){
+      budget.consume('pages');
       if(pages)await waitInterval(interval,signal);
       const payload=await graphqlPage(session,account,signal,queryFailure,documentId,queryVariables(account.handle,cursor));
       assertPayload(payload);
@@ -412,6 +444,13 @@ async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=fetch,i
       if(payload?.errors && !onlyLocationErrors)issues.add(queryFailure);
       const page=payload?.data?.[timelineField];
       if(!Array.isArray(page?.edges))throw new Error(queryFailure);
+      const owner=page.user || payload.data.user;
+      checkOwnerHint(owner,account,identityFailure);
+      identity=Boolean(owner && /^\d+$/.test(ownerId(owner)) &&
+        (account.accountId || owner.username?.toLowerCase()===account.handle.toLowerCase()));
+      budget.consume('items',page.edges.length);
+      if(!page.edges.length && !posts.size && !identity)issues.add(identityFailure);
+      if(!page.edges.length && payload.errors?.length)issues.add(queryFailure);
       pages++;
       const parsedEdges=page.edges.map(edge=>({node:edge?.node,post:normalize(account,'posts',rowsForNode(edge?.node,account))[0] || null}));
       const hasVerifiedOwnPosts=posts.size>0 || parsedEdges.some(entry=>Boolean(entry.post));
@@ -470,7 +509,7 @@ async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=fetch,i
   }
   const errors=[...issues];
   return {posts:[...posts.values()],errors,...(probe?{authenticatedEvidence}:{}),coverage:listingCoverage('posts',{
-    pages,stop,errors,resolved:[...posts.keys()].filter(id=>!failedIds.has(id)).length,
+    ...emptyProof({pages,stop,probe,identity,errors}),pages,stop,errors,resolved:[...posts.keys()].filter(id=>!failedIds.has(id)).length,
     failed:failed+failedIds.size,failedIds:[...failedIds],skippedForeign:seenCollabs.size})};
 }
 
@@ -492,8 +531,8 @@ async function mediaInfo(session,account,signal,id,issue) {
   return {...full,pk:id};
 }
 
-async function instagramWebReels(account,jar,signal,{probe=false,fetcher=fetch,interval=DEFAULT_INTERVAL_MS,userAgent,
-  onScan,onPage,sessionBox,opCache,knownPosts,coveragePolicy=fullScan}={}) {
+async function instagramWebReels(account,jar,signal,{probe=false,fetcher=require('./safeRequest').safeRequest,interval=DEFAULT_INTERVAL_MS,userAgent,
+  onScan,onPage,sessionBox,validate,opCache,knownPosts,coveragePolicy=fullScan,budget=createWorkBudget()}={}) {
   const posts=new Map(),seenIds=new Set(),failedIds=new Map(),foreignIds=new Set();
   const issue=scopeIssue.reels;
   const issues=new Set(),cursors=new Set();
@@ -501,14 +540,19 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=fetch,i
   const usable=post=>post?.date && post.media.length && !(post.expected>post.media.length);
   try{
     if(!/^\d+$/.test(account.accountId||''))throw new Error(issue);
-    const session=await openSession(account,jar,signal,{fetcher,userAgent,sessionBox,opCache});
+    const session=await openSession(account,jar,signal,{fetcher,userAgent,sessionBox,validate,opCache});
     while(true){
+      budget.consume('pages');
       if(pages)await waitInterval(interval,signal);
       const payload=await graphqlPage(session,account,signal,issue,reelsDocumentId,reelsVariables(account.accountId,cursor));
       assertPayload(payload);
-      const page=graphqlConnection(payload);
-      if(!page)throw new Error(issue);
-      if(payload.errors?.length)issues.add(issue);
+      const page=reelsConnection(payload);
+      if(!Array.isArray(page?.edges))throw new Error(issue);
+      checkOwnerHint(payload.data.fetch__XDTUserDict,account,issue);
+      checkOwnerHint(payload.data.user,account,issue);
+      checkOwnerHint(page.user,account,issue);
+      budget.consume('items',page.edges.length);
+      if(payload.errors && (!Array.isArray(payload.errors) || payload.errors.length))issues.add(issue);
       pages++;
       const before=seenIds.size;
       const pageFresh=[];
@@ -573,7 +617,7 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=fetch,i
     }
   }catch(error){
     signal.throwIfAborted();
-    const kept=['rate-limit','network'].includes(error.message)?error.message:issue;
+    const kept=['rate-limit','network','expired','aborted'].includes(error.message)?error.message:issue;
     if(stop==='end')stop=kept;
     issues.add(kept);
   }finally{
@@ -582,23 +626,29 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=fetch,i
   if(invalidIdCount || failedIds.size)issues.add(issue);
   for(const error of failedIds.values())issues.add(error);
   const errors=[...issues];
-  return {posts:[...posts.values()],errors,coverage:listingCoverage('reels',{pages,stop,errors,
+  return {posts:[...posts.values()],errors,coverage:listingCoverage('reels',{
+    ...emptyProof({pages,stop,probe,identity:pages>0,errors}),pages,stop,errors,
     seen:seenIds.size+invalidIdCount,resolved:[...posts.keys()].filter(id=>!failedIds.has(id)).length,
     failed:failedIds.size+invalidIdCount,
     failedIds:[...failedIds.keys()],skippedForeign:foreignIds.size})};
 }
 
-async function fetchConnection(session,account,signal,issue,op,{interval,onPage,variables,connection}) {
+async function fetchConnection(session,account,signal,issue,op,{interval,onPage,budget,variables,connection}) {
   const cursors=new Set();
   let cursor=null;
   while(true){
+    budget.consume('pages');
     if(cursor)await waitInterval(interval,signal);
     const payload=await graphqlPage(session,account,signal,issue,op.docId,relayVariables(variables(cursor),op.params));
     assertPayload(payload);
     const page=connection(payload);
     if(!Array.isArray(page?.edges))throw new Error(issue);
-    await onPage(page.edges);
-    if(payload.errors?.length || typeof page.page_info?.has_next_page!=='boolean')throw new Error(issue);
+    checkOwnerHint(page.user,account,issue);
+    checkOwnerHint(payload.data.user,account,issue);
+    budget.consume('items',page.edges.length);
+    await onPage(page.edges,page.page_info?.has_next_page===false);
+    if((payload.errors && (!Array.isArray(payload.errors) || payload.errors.length)) ||
+       typeof page.page_info?.has_next_page!=='boolean')throw new Error(issue);
     if(!page.page_info.has_next_page)return;
     cursor=page.page_info.end_cursor;
     if(!page.edges.length || typeof cursor!=='string' || !cursor || cursors.has(cursor))throw new Error(issue);
@@ -606,10 +656,10 @@ async function fetchConnection(session,account,signal,issue,op,{interval,onPage,
   }
 }
 
-async function fetchHighlightsTray(session,account,signal,op,{interval,onPage}) {
-  return fetchConnection(session,account,signal,scopeIssue.highlight,op,{interval,onPage,
+async function fetchHighlightsTray(session,account,signal,op,{interval,onPage,budget}) {
+  return fetchConnection(session,account,signal,scopeIssue.highlight,op,{interval,onPage,budget,
     variables:after=>({user_id:account.accountId,...(after?{after}:{})}),
-    connection:payload=>payload?.data?.highlights});
+    connection:highlightsConnection});
 }
 
 async function runWithOpRetry(session,account,signal,opDef,issue,run) {
@@ -627,26 +677,32 @@ async function runWithOpRetry(session,account,signal,opDef,issue,run) {
 async function readStories(account,jar,signal,options,highlight) {
   const scope=highlight?'highlight':'story',issue=scopeIssue[scope];
   const posts=new Map(),issues=new Set(),failedIds=new Set(),titles=new Map();
+  const budget=options.budget || createWorkBudget();
   const interval=options.interval ?? DEFAULT_INTERVAL_MS;
   let stop='end',seen=0,pages=0,failed=0,hydrated=0,resolved=0;
   try{
     if(!/^\d+$/.test(account.accountId||''))throw new Error(issue);
     const session=await openSession(account,jar,signal,options);
-    const readReel=async reel=>{
+    const readReel=async (reel,lastPage)=>{
       if(!Array.isArray(reel.items)){issues.add(issue);return;}
-      const user=reel.user || {pk:account.accountId,username:account.handle};
-      if(!matchesOwner(user,account)){issues.add(issue);failed+=reel.items.length;seen+=reel.items.length;return;}
+      const user=reel.user;
+      if(!user && !reel.items.length && lastPage && String(reel.reel_id ?? reel.id)===account.accountId)return;
+      if(!matchesOwner(user,account) && (user || !reel.items.length)){
+        issues.add(issue);failed+=reel.items.length;seen+=reel.items.length;return;
+      }
       const fresh=[];
       for(let item of reel.items){
+        budget.consume('items');
         seen++;
         const id=mediaId(item),variant=bestVariant(item);
         let limited=false;
-        if((!item?.user || matchesOwner(item.user,account)) && /^\d+$/.test(id) && (!variant || !(variant.width>0 && variant.height>0) || !item?.taken_at)){
+        if((!item?.user || matchesOwner(item.user,account)) && /^\d+$/.test(id) && ((!user && !item?.user) || !variant || !(variant.width>0 && variant.height>0) || !item?.taken_at)){
           try{
             if(hydrated++)await waitInterval(Math.min(interval,800),signal);
             const full=await mediaInfo(session,account,signal,id,issue);
             if(!matchesOwner(full.user,account))throw new Error(issue);
             const better=bestVariant(full);
+            if(!user && !item?.user)item={...item,user:full.user};
             if(better && (!variant || (better.width>0 && better.height>0)))item={...full,caption:full.caption ?? item.caption,taken_at:full.taken_at||item.taken_at};
           }catch(error){
             signal.throwIfAborted();
@@ -654,7 +710,7 @@ async function readStories(account,jar,signal,options,highlight) {
             if(error.message==='network')issues.add('network');
           }
         }
-        const parsed=storyRows({...reel,user,items:[item]},account,highlight);
+        const parsed=storyRows({...reel,user:user || item?.user,items:[item]},account,highlight);
         const [post]=markDirect(normalize(account,scope,parsed.rows));
         if(!post || parsed.failed.length){
           failed++;
@@ -678,11 +734,12 @@ async function readStories(account,jar,signal,options,highlight) {
     if(highlight){
       try{
         await runWithOpRetry(session,account,signal,highlightsTrayOp,issue,op=>
-          fetchHighlightsTray(session,account,signal,op,{interval,onPage:edges=>{
+          fetchHighlightsTray(session,account,signal,op,{interval,budget,onPage:edges=>{
             pages++;
             for(const edge of edges){
               const id=String(edge?.node?.id||edge?.node?.reel_id||'');
               if(!/^highlight:\d+$/.test(id)){issues.add(issue);continue;}
+              checkOwnerHint(edge.node.user,account,issue);
               titles.set(id,edge.node.title);
             }
           }}));
@@ -699,16 +756,17 @@ async function readStories(account,jar,signal,options,highlight) {
       const batch=ids.slice(index,index+5);
       const returned=new Set();
       await runWithOpRetry(session,account,signal,storiesGalleryOp,issue,op=>
-        fetchConnection(session,account,signal,issue,op,{interval,
+        fetchConnection(session,account,signal,issue,op,{interval,budget,
           variables:after=>({after,initial_reel_id:batch[0],reel_ids:batch,first:Math.max(3,batch.length),last:2}),
-          connection:payload=>payload?.data?.xdt_api__v1__feed__reels_media__connection || graphqlConnection(payload),
-          onPage:async edges=>{
+          connection:reelMediaConnection,
+          onPage:async (edges,lastPage)=>{
             pages++;
             for(const edge of edges){
-              const reel=edge?.node,id=String(reel?.id||'');
+              const reel=edge?.node,id=String(reel?.id ?? reel?.reel_id ?? '');
+              if(!highlight && reel?.reel_id!=null && String(reel.reel_id)!==account.accountId){issues.add(issue);continue;}
               if(!batch.includes(id)){issues.add(issue);continue;}
               returned.add(id);
-              await readReel({...reel,title:reel.title || titles.get(id)});
+              await readReel({...reel,id,title:reel.title || titles.get(id)},lastPage);
             }
           }
         }));
@@ -716,13 +774,13 @@ async function readStories(account,jar,signal,options,highlight) {
     }
   }catch(error){
     signal.throwIfAborted();
-    stop=['rate-limit','network'].includes(error.message)?error.message:issue;
+    stop=['rate-limit','network','expired','aborted'].includes(error.message)?error.message:issue;
     issues.add(stop);
   }
   const errors=[...issues];
   options.onScan?.({posts:posts.size,pages,stop});
   return {posts:[...posts.values()],errors,coverage:listingCoverage(scope,{
-    stop,errors,seen,pages,failed,resolved,failedIds:[...failedIds]})};
+    ...emptyProof({pages,stop,probe:options.probe,identity:pages>0,errors}),stop,errors,seen,pages,failed,resolved,failedIds:[...failedIds]})};
 }
 
 function linkedResult(post,errors=[]) {
@@ -741,10 +799,10 @@ function shortcodeId(code) {
   return String(value);
 }
 
-async function instagramWebLinkedPost(link,jar,signal,{fetcher=fetch,userAgent,sessionBox,accounts=[]}={}) {
+async function instagramWebLinkedPost(link,jar,signal,{fetcher=require('./safeRequest').safeRequest,userAgent,sessionBox,validate,accounts=[]}={}) {
   try{
     const id=shortcodeId(link.id);
-    const session=await openSession(null,jar,signal,{fetcher,userAgent,sessionBox});
+    const session=await openSession(null,jar,signal,{fetcher,userAgent,sessionBox,validate});
     const reel=link.url.includes('/reel/');
     const referer=origin+(reel?'/reel/':'/p/')+link.id+'/';
     const full=await mediaInfo(session,{referer},signal,id,queryFailure);
@@ -764,10 +822,10 @@ async function instagramWebLinkedPost(link,jar,signal,{fetcher=fetch,userAgent,s
   }
 }
 
-async function instagramWebStory(account,storyId,jar,signal,{fetcher=fetch,userAgent,sessionBox}={}) {
+async function instagramWebStory(account,storyId,jar,signal,{fetcher=require('./safeRequest').safeRequest,userAgent,sessionBox,validate}={}) {
   if(!/^\d+$/.test(String(storyId||'')))return linkedResult(null,[invalid]);
   try{
-    const session=await openSession(account,jar,signal,{fetcher,userAgent,sessionBox});
+    const session=await openSession(account,jar,signal,{fetcher,userAgent,sessionBox,validate});
     const info=await apiGet(session,account,signal,origin+'/api/v1/media/'+storyId+'/info/',queryFailure);
     assertPayload(info);
     const full=Array.isArray(info?.items)?info.items[0]:null;

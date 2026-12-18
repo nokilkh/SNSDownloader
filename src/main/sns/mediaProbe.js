@@ -302,7 +302,7 @@ async function checkImage(file,size,codec,signal) {
     return window.subarray(pos-start,pos-start+length);
   }
   try{
-    if(codec==='png')return await pngComplete(read,size);
+    if(codec==='png')return await pngComplete(read,size,signal);
     if(codec==='mjpeg')return await jpegComplete(read,size);
     if(codec==='gif')return await gifComplete(read,size);
     if(codec==='webp')return await webpComplete(read,size);
@@ -312,12 +312,21 @@ async function checkImage(file,size,codec,signal) {
   }finally{await handle.close();}
 }
 
-async function pngComplete(read,size) {
+async function pngComplete(read,size,signal) {
+  const {limits,exceeded}=require('./workBudget');
+  const deadline=AbortSignal.timeout(limits.pngMs);
+  const stop=signal?AbortSignal.any([signal,deadline]):deadline;
+  const until=performance.now()+limits.pngMs;
+  const check=()=>{
+    signal?.throwIfAborted();
+    if(deadline.aborted || performance.now()>=until)throw exceeded();
+  };
   const {crc32,createInflate}=require('node:zlib');
   const {pipeline}=require('node:stream/promises');
   const header=await read(16,13);
   if(header.length!==13 || header[10] || header[11] || header[12]>1)return false;
   const width=header.readUInt32BE(0),height=header.readUInt32BE(4);
+  if(BigInt(width)*BigInt(height)>limits.pixels)throw exceeded();
   const channels={0:1,2:3,3:1,4:2,6:4}[header[9]];
   if(!channels || ![1,2,4,8,16].includes(header[8]))return false;
   const bits=channels*header[8];
@@ -325,6 +334,7 @@ async function pngComplete(read,size) {
   async function* compressed(){
     let payload=false;
     for(let pos=8;pos+12<=size;){
+      check();
       const head=await read(pos,8);
       if(head.length!==8)return;
       const length=head.readUInt32BE(0);
@@ -334,6 +344,7 @@ async function pngComplete(read,size) {
       if(type==='IHDR' && (pos!==8 || length!==13))return;
       let crc=crc32(head.subarray(4));
       for(let offset=pos+8;offset<end;offset+=65536){
+        check();
         const bytes=await read(offset,Math.min(65536,end-offset));
         crc=crc32(bytes,crc);
         if(type==='IDAT'){payload=true;yield bytes;}
@@ -351,6 +362,14 @@ async function pngComplete(read,size) {
   // the original scan order, including the seven Adam7 passes.
   const passes=header[12]?[[0,0,8,8],[4,0,8,8],[0,4,4,8],[2,0,4,4],
     [0,2,2,4],[1,0,2,2],[0,1,1,2]]:[[0,0,1,1]];
+  let expected=0n;
+  for(const [x,y,dx,dy] of passes){
+    if(x>=width || y>=height)continue;
+    const columns=BigInt(Math.ceil((width-x)/dx));
+    expected+=BigInt(Math.ceil((height-y)/dy))*(1n+(columns*BigInt(bits)+7n)/8n);
+  }
+  if(expected>BigInt(limits.inflate))throw exceeded();
+  let decoded=0;
   function* rows(){
     for(const [x,y,dx,dy] of passes){
       if(x>=width)continue;
@@ -364,6 +383,8 @@ async function pngComplete(read,size) {
   try{
     await pipeline(compressed(),createInflate(),async stream=>{
       for await(const data of stream){
+        check();
+        if((decoded+=data.length)>Number(expected))throw invalid;
         let pos=0;
         while(pos<data.length){
           if(!remaining){
@@ -376,12 +397,14 @@ async function pngComplete(read,size) {
           pos+=consumed;
         }
       }
-    });
+    },{signal:stop});
+    check();
   }catch(error){
+    check();
     if(error===invalid || ['Z_BUF_ERROR','Z_DATA_ERROR','Z_NEED_DICT'].includes(error.code))return false;
     throw error;
   }
-  return complete && !remaining && lengths.next().done;
+  return complete && decoded===Number(expected) && !remaining && lengths.next().done;
 }
 
 async function jpegComplete(read,size) {

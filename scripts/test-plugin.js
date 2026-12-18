@@ -1,6 +1,9 @@
 const {spawnSync}=require('node:child_process');
+const {runChecked}=require('./run-checked');
+const {safeErrorCode}=require('../src/main/sns/diagnostics');
 const fs=require('node:fs');
 const path=require('node:path');
+const {buildToolEnvironment}=require('../src/main/sns/toolPolicy');
 const version='2026.08.19';
 const pythonName=/^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i;
 
@@ -58,29 +61,49 @@ function* candidates(env,platform){
 }
 
 function testPlugin({env=process.env,platform=process.platform,run=spawnSync}={}){
-  const options={env,encoding:'utf8',timeout:30000,windowsHide:true,shell:false};
+  const childEnv=buildToolEnvironment('python',{env,platform});
+  const deadline=Date.now()+90000;
+  const execute=(exe,args)=>{
+    const timeout=Math.min(30000,deadline-Date.now());
+    if(timeout<=0)throw Error('timeout');
+    return String(runChecked(exe,args,{env:childEnv,timeout,run})).trim();
+  };
+  let reason='missing-tool';
   const tried=new Set();
   for(const [exe,...prefix] of candidates(env,platform)){
     if(tried.has(exe))continue;
     tried.add(exe);
-    const probe=run(exe,[...prefix,'-B','-c','from yt_dlp.version import __version__; print(__version__)'],options);
-    if(probe.status!==0 || probe.stdout.trim()!==version)continue;
-    const result=run(exe,[...prefix,'-B',path.resolve('tests/fixtures/test_plugin.py'),
-      path.resolve('resources/tiktok-plugins/sns/yt_dlp_plugins/extractor/sns_tiktok.py')],options);
-    if(result.status===0 && result.stdout.trim().split(/\r?\n/).filter(x=>x==='OK').length===2)return;
-    throw Error('Plugin fixture failed with yt-dlp=='+version+'. Expected two successful offline scenarios.');
+    let probe;
+    try{probe=execute(exe,[...prefix,'-B','-c','from yt_dlp.version import __version__; print(__version__)']);}
+    catch(error){
+      reason=safeErrorCode(error);
+      if(Date.now()>=deadline)break;
+      continue;
+    }
+    if(probe!==version){reason='invalid-output';continue;}
+    try{
+      const output=execute(exe,[...prefix,'-B',path.resolve('tests/fixtures/test_plugin.py'),
+        path.resolve('resources/tiktok-plugins/sns/yt_dlp_plugins/extractor/sns_tiktok.py')]);
+      const rows=output.split(/\r?\n/);
+      const summary=rows.pop();
+      if(rows.length && rows.every(line=>line==='OK') && summary==='TOTAL '+rows.length)return rows.length;
+      throw Error('invalid-output');
+    }catch(error){
+      throw Object.assign(Error('Plugin fixture failed with yt-dlp=='+version+'. Expected a complete offline scenario count.'),
+        {code:safeErrorCode(error)});
+    }
   }
   const source=env.SNS_TEST_PYTHON?'The selected interpreter is unavailable or incompatible.':'No compatible Python found on PATH or via yt-dlp.';
-  throw Error(source+' Set SNS_TEST_PYTHON to Python with yt-dlp=='+version+'.');
+  throw Object.assign(Error(source+' Set SNS_TEST_PYTHON to Python with yt-dlp=='+version+'.'),{code:reason});
 }
 
 module.exports={testPlugin};
 if(require.main===module){
   try{
-    testPlugin();
-    console.log('TikTok plugin tests passed (2 offline scenarios).');
+    const count=testPlugin();
+    console.log('TikTok plugin tests passed ('+count+' offline scenarios).');
   }catch(error){
-    console.error(error.message);
+    console.error('Plugin test',safeErrorCode(error),'Check SNS_TEST_PYTHON and yt-dlp=='+version+'.');
     process.exitCode=1;
   }
 }

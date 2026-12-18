@@ -106,7 +106,7 @@ test('legacy schema 1 is read without rewriting and gains optional fields on man
   assert.equal(result.record.missing,2);
   assert.deepEqual(result.record.versions,legacy.versions);
   assert.equal(result.record.schema,1);
-  assert.equal(result.record.markdownVersion,1);
+  assert.equal(result.record.markdownVersion,2);
 });
 
 async function unknown(t){
@@ -204,7 +204,7 @@ test('a compact index preserves all prior revisions through inspection and repai
   await inspectSavedRecord(compact,{root:{real,dev,ino},signal:new AbortController().signal});
   assert.equal(compact.versions,undefined);
   const [saved]=await scan(real);
-  assert.equal(saved.markdownVersion,1);
+  assert.equal(saved.markdownVersion,2);
   assert.deepEqual(saved.versions,metadata.versions);
   assert.equal(saved.versionCount,undefined);
 });

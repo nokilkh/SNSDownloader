@@ -1,5 +1,5 @@
 const {contextBridge,ipcRenderer}=require('electron');
-const channels=new Set(['state','retry-index','save-account','remove-account','start','backup-post','control','folder','library','library-query','library-detail','library-selection','delete-posts','login','check-login',
+const channels=new Set(['state','retry-save','retry-index','save-account','remove-account','start','backup-post','control','folder','library','library-query','library-detail','library-selection','library-cancel-selection','delete-posts','login','check-login',
   'paste-x-login','cancel-x-check','clear-login','language','source','reveal','copy','copy-text']);
 contextBridge.exposeInMainWorld('sns',{
   invoke:(name,...args)=>{

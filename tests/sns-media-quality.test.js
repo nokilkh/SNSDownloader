@@ -268,8 +268,8 @@ test('a worse tool result cannot erase the higher resolution direct candidate',a
   const file=path.join(root,'video.part'),better=sample('mp4',128,72),lower=sample('mp4',64,36);
   let calls=0;
   const result=await transfer({type:'video',ext:'mp4',directBest:true,videoUseTool:true,urls:['direct'],
-    width:128,height:72,postUrl:post.url||'fixture',expectedAudio:'required'},file,signal,null,{
-    download:async(_,dest)=>fs.writeFile(dest,better),
+    width:128,height:72,postUrl:'https://x.com/example/status/'+post.id,expectedAudio:'required'},file,signal,null,{
+    post,download:async(_,dest)=>fs.writeFile(dest,better),
     runTool:async(_,args)=>{
       calls++;
       const filepath=args[args.indexOf('-o')+1].replace('%(ext)s','mp4');
@@ -338,8 +338,8 @@ test('merging repeated source observations keeps the strongest audio and FPS evi
 });
 test('a selected tool format is checked even when the listing reports a smaller size',async t=>{
   const {root,signal}=await fixture(t);
-  const result=await transfer({type:'video',videoUseTool:true,width:64,height:36,postUrl:'fixture',expectedAudio:'required'},
-    path.join(root,'tool.part'),signal,null,{runTool:async(_,args)=>{
+  const result=await transfer({type:'video',videoUseTool:true,width:64,height:36,postUrl:'https://x.com/example/status/'+post.id,expectedAudio:'required'},
+    path.join(root,'tool.part'),signal,null,{post,runTool:async(_,args)=>{
       const filepath=args[args.indexOf('-o')+1].replace('%(ext)s','mp4');
       await fs.writeFile(filepath,sample('mp4',64,36));
       return {stdout:JSON.stringify({filepath,width:128,height:72,acodec:'aac'})};

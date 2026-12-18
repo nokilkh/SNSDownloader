@@ -3,7 +3,7 @@ function output(args,sample){
   const exists=suffix=>fs.existsSync(sample+'.'+suffix);
   const read=suffix=>fs.readFileSync(sample+(suffix?'.'+suffix:''),'utf8');
   const write=(suffix,text='')=>fs.writeFileSync(sample+'.'+suffix,text);
-  if(args[0]==='--version')return exists('version')?read('version'):'1.32.22';
+  if(args.includes('--version'))return exists('version')?read('version'):'1.32.22';
   const url=args.at(-1);
   const jar=args.indexOf('--cookies');
   if(jar>=0){
@@ -57,14 +57,42 @@ function createGalleryRunner(sample,node){
       return {stdout:'',stderr:''};
     }
     return runFileStream(node,[__filename,...args],{
-      signal,timeout,env:{...process.env,...env,SNS_SMOKE_FIXTURE:sample},...stream
+      signal,timeout,env:{...require('../../src/main/sns/toolPolicy').buildToolEnvironment(node),SNS_SMOKE_FIXTURE:sample},...stream
     });
   };
   runner.resolve=()=>({path:__filename,stamp:__filename});
   return runner;
 }
 
-module.exports={createGalleryRunner};
+// The full-history adapter reads hundreds of synthetic months in-process.
+// Hold one validated file for this reader so those months do not each start
+// a Windows ACL helper. External processes and writable files stay isolated.
+function installHistoryReader(history,credentials,sample,getJar,registry){
+  const scope=new (require('node:async_hooks').AsyncLocalStorage)();
+  const {scanHistory}=history;
+  const {createCredentialProvider}=credentials;
+  history.scanHistory=options=>{
+    if(!fs.existsSync(sample+'.auto-old'))return scanHistory(options);
+    const reader=createCredentialProvider(getJar,{platform:'X',signal:options.signal,registry});
+    return reader.withReadOnlyFile(file=>scope.run({file,content:reader.validate()},()=>scanHistory(options)));
+  };
+  credentials.createCredentialProvider=(get,options)=>{
+    const provider=createCredentialProvider(get,options);
+    if(options?.platform!=='X')return provider;
+    return {...provider,withReadOnlyFile:async fn=>{
+      const lease=scope.getStore();
+      if(!lease)return provider.withReadOnlyFile(fn);
+      if(!fs.existsSync(sample+'.auto-old') || provider.validate()!==lease.content)throw Error('fixture changed');
+      return fn(lease.file);
+    }};
+  };
+  return ()=>{
+    history.scanHistory=scanHistory;
+    credentials.createCredentialProvider=createCredentialProvider;
+  };
+}
+
+module.exports={createGalleryRunner,installHistoryReader};
 if(require.main===module){
   try{process.stdout.write(output(process.argv.slice(2),process.env.SNS_SMOKE_FIXTURE));}
   catch{process.exitCode=4;}

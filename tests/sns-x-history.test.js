@@ -102,3 +102,11 @@ test('cooldown cancellation prevents another search and mixed network errors do 
     save:async()=>[],wait:async()=>assert.fail('mixed errors must stop')});
   assert.deepEqual(result.errors,['rate-limit','network']);
 });
+
+test('a reopened HK day overrides earlier proof and keeps both adjacent spans sealed',async()=>{
+  const calls=[];
+  const date=Date.parse('2026-06-15')/day;
+  await scanHistory({now,floor:date-5,until:date+5,ranges:[[date-5,date+5]],reopened:[date,date],
+    search:async(...args)=>{calls.push(args);return {posts:[],errors:[]};},save:async()=>[]});
+  assert.deepEqual(calls,[['2026-06-14','2026-06-16']]);
+});

@@ -381,7 +381,41 @@ function visibleReasons(report) {
   const rest=reasons.filter(reason=>!['profile-unverified','extractor','unverified'].includes(reason));
   return stale?[...rest,'ig-scopes-pending']:rest;
 }
+labels.expired=loginCopy.expired;
 const messages={
+  'date-manual':['未能開啟日曆。請手動輸入日期，格式為 DD/MM/YYYY。','The calendar could not open. Enter the date manually as DD/MM/YYYY.','カレンダーを開けませんでした。DD/MM/YYYY の形式で日付を手入力してください。'],
+  'credential-temp-failed':['未能建立安全的暫存空間。請檢查系統權限後再試。','Could not create a private temporary folder. Check system permissions and try again.','安全な一時フォルダーを作成できませんでした。システムの権限を確認して再試行してください。'],
+  'unsafe-address':['未能安全連接指定來源，已停止請求。請檢查連結及網絡設定。','The request stopped because the destination was unsafe. Check the link and network settings.','接続先の安全性を確認できないため、通信を停止しました。リンクとネットワーク設定を確認してください。'],
+  'work-limit':['已達處理上限。已保留取得的內容，部分資料仍未核實。','A processing limit was reached. Retrieved content was kept, but some items remain unverified.','処理上限に達しました。取得済みの内容は保持しましたが、一部の項目は未確認です。'],
+  'export-incomplete':['貼文檔案不完整或已變更，未能另存。請重新掃描並補下載缺少的檔案。','The post could not be exported because files are missing or changed. Rescan and download any missing files.','ファイルが不足または変更されたため、投稿を保存できませんでした。再スキャンし、不足分を再取得してください。'],
+  'card-media-missing':['媒體缺失或未下載','Media missing or not downloaded','メディア不足・未ダウンロード'],
+  'card-media-invalid':['媒體檔案損壞','Damaged media','メディア破損'],
+  'card-media-unverified':['媒體完整性未核實','Media integrity unverified','メディアの完全性未確認'],
+  'card-content-unverified':['文字未核實','Text unverified','本文未確認'],
+  'card-alt-unverified':['ALT 未核實','ALT unverified','ALT 未確認'],
+  'card-quality-upgrade-failed':['畫質升級失敗','Quality upgrade failed','高画質版の取得失敗'],
+  'card-quality-unverified':['圖片畫質未核實','Image quality unverified','画像の画質未確認'],
+  'card-video-quality-unverified':['影片畫質未核實','Video quality unverified','動画の画質未確認'],
+  'card-audio-unverified':['音軌未核實','Audio unverified','音声未確認'],
+  'card-metadata-corrupt':['貼文記錄損壞','Damaged post record','投稿データ破損'],
+  'card-metadata-changed':['貼文記錄已變更，請重新掃描','Post record changed. Rescan.','投稿データが変更されました。再スキャンしてください。'],
+  'card-metadata-missing':['缺少貼文記錄','Missing post record','投稿データなし'],
+  'card-storage':['儲存位置無法讀取','Storage unavailable','保存先を読み取れません'],
+  'card-unknown':['部分內容未能核對','Some content unverified','一部の内容が未確認'],
+  'library-issues':[
+    '部分備份無法完整顯示。記錄損壞 {corrupt}、不支援的版本 {unsupported}、缺少檔案 {missing}、無法讀取 {unavailable}。請檢查檔案及權限後重新掃描。',
+    'Some backups could not be fully displayed. Damaged records {corrupt}, unsupported versions {unsupported}, missing files {missing}, unreadable items {unavailable}. Check files and permissions, then rescan.',
+    '一部のバックアップを完全に表示できません。破損した記録 {corrupt} 件、未対応のバージョン {unsupported} 件、ファイル不足 {missing} 件、読み取り不可 {unavailable} 件。ファイルと権限を確認して再スキャンしてください。'
+  ],
+  'retry-save':['重試儲存','Retry Save','保存を再試行'],
+  'save-failed':['工作結果尚未儲存。請檢查磁碟空間及權限，然後重試儲存或再次退出。','Results have not been saved. Check disk space and permissions, then retry saving or quit again.','処理結果を保存できませんでした。空き容量と権限を確認し、保存または終了を再試行してください。'],
+  interrupted:['上次工作中斷，結果可能不完整。請檢查備份並手動更新。','The last operation was interrupted. Results may be incomplete. Check your backup and update manually.','前回の処理が中断されました。バックアップを確認し、手動で更新してください。'],
+  aborted:['登入狀態已更改，請確認登入後再試。','Your sign-in changed. Check your sign-in and try again.','ログイン状態が変わりました。ログインを確認してから再試行してください。'],
+  'credential-cleanup-failed':[
+    '暫存的登入資料可能仍在此裝置上。請關閉下載工具，稍後重新開啟應用程式再試。若問題持續，請在平台撤銷相關登入。',
+    'Temporary sign-in data may remain on this device. Close the download tools and reopen the app later. If this persists, revoke the session on the platform.',
+    '一時的なログイン情報がこの端末に残っている可能性があります。ダウンロードツールを閉じ、後でアプリを再度開いてください。問題が続く場合は、各サービスで該当のセッションを終了してください。'
+  ],
   selectAllMatching:['全選目前結果','Select All Matching Posts','絞り込み結果をすべて選択'],
   language:['語言','Language','言語'],
   'tool-capability-unverified':['未能確認下載工具是否支援完整貼文及回覆清單，請更新下載工具。','Could not verify support for the full post and reply listing. Update the download tool.','投稿と返信の一覧に対応しているか確認できませんでした。ダウンロードツールを更新してください。'],
@@ -400,6 +434,11 @@ for(const [key,[zh,en,ja]] of Object.entries(messages)){
 function loginPresentation(status){
   const className=loginClass(status);
   return {className,warning:className==='warning',authenticated:className==='success'};
+}
+function cardIssueLabels(post){
+  const reasons=Array.isArray(post.issues)?post.issues:[];
+  const keys=reasons.length?reasons:post.missing?['media-missing']:post.hasError?['unknown']:[];
+  return [...new Set(keys.map(reason=>labels['card-'+reason]||labels['card-unknown']))];
 }
 const isLanguage=lang=>['zh-Hant','en','ja'].includes(lang);
 function createTranslator(lang,context={}){
@@ -470,6 +509,6 @@ function createRequestGuard(){
   let latest=0;
   return {start(){const n=++latest;return ()=>latest===n;},cancel(){latest++;}};
 }
-return {translations,labels,pageTitles,phases,metrics,loginCopy,libraryTypes,loginClass,loginPresentation,
+return {translations,labels,pageTitles,phases,metrics,loginCopy,libraryTypes,loginClass,loginPresentation,cardIssueLabels,
   visibleReasons,createTranslator,formatCooldownCountdown,isLanguage,createRequestGuard};
 });

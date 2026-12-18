@@ -1,40 +1,44 @@
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const {pipeline}=require('node:stream/promises');
-const {Readable,Transform}=require('node:stream');
-const {validateManifest,checkRoutes}=require('./check-gallery-routes');
-const {sha256}=require('../src/main/sns/galleryRoutes');
-const manifest=require('./windows-tools.json');
-const crypto = require('crypto');
-const { execFileSync } = require('child_process');
-
-const projectRoot = path.resolve(__dirname, '..');
-const toolsDir = path.join(projectRoot, 'resources', 'tools', 'windows');
-const ytDlpVersion = '2026.08.19';
-const ytdlpBase = `https://github.com/yt-dlp/yt-dlp/releases/download/${ytDlpVersion}/`;
-const denoVersion = 'v2.9.7';
-const denoBase = `https://github.com/denoland/deno/releases/download/${denoVersion}/`;
-const ffmpegBase = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/';
-const ffmpegAsset = 'ffmpeg-master-latest-win64-gpl.zip';
-const ffmpegUrl = ffmpegBase + ffmpegAsset;
+const fs = require('node:fs');
+const fsp = fs.promises;
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const assert = require('node:assert/strict');
+const {pipeline} = require('node:stream/promises');
+const {Readable,Transform} = require('node:stream');
+const {verifyBinary,checkRoutes} = require('./check-gallery-routes');
+const {sha256} = require('../src/main/sns/galleryRoutes');
+const {validateToolsManifest,validateReleaseEligibility,tools,licenses,hashFile,wheel,wheelDigest} = require('./tool-manifest');
+const {extractVerifiedZip} = require('./safe-zip');
+const manifest = require('./windows-tools.json');
+const {runChecked} = require('./run-checked');
+const {safeErrorCode} = require('../src/main/sns/diagnostics');
+const {createPrivateWindowsDirectory,assertPlainWindowsFile} = require('../src/main/sns/windowsAcl');
+const root = path.resolve(__dirname,'..');
+const MiB = 1024*1024;
 
 function checkLocation(location,origin){
-  const url=new URL(location);
-  const valid=origin==='codeberg.org'?
-    url.hostname===origin && /^\/(?:mikf\/gallery-dl\/releases\/download\/|attachments\/)/.test(url.pathname):
-    [origin,'release-assets.githubusercontent.com','objects.githubusercontent.com'].includes(url.hostname);
-  if(!valid || url.protocol!=='https:' || url.port || url.username || url.password)throw Error('Disallowed asset origin');
-  return url;
+  try{return require('../src/main/sns/networkPolicy').checkURL(location,'tool-download',{origin});}
+  catch{throw Error('Disallowed asset origin');}
 }
 
-async function download(url,destination,{fetcher=fetch,limit=256*1024*1024,expected,timeout=120000}={}){
+async function download(url,destination,{fetcher=require('../src/main/sns/safeRequest').safeRequest,
+  limit=256*MiB,expected,expectedBytes,policy,signal,timeout=120000}={}){
+  if(policy){
+    assert.equal(url,policy.url);
+    expected=policy.sha256;
+    expectedBytes=policy.bytes;
+  }
   const host=new URL(url).hostname;
-  const signal=AbortSignal.timeout(timeout);
+  const deadline=AbortSignal.timeout(timeout);
+  signal=signal?AbortSignal.any([signal,deadline]):deadline;
   if(!['github.com','raw.githubusercontent.com','codeberg.org'].includes(host))throw Error('Disallowed asset origin');
+  if(expectedBytes)limit=Math.min(limit,expectedBytes);
   for(let i=0;i<=5;i++){
+    signal.throwIfAborted();
     const checked=checkLocation(url,host);
-    const response=await fetcher(checked,{redirect:'manual',signal,headers:{'Accept-Encoding':'identity'}});
+    const response=await fetcher(checked,{purpose:'tool-download',origin:host,maxBytes:limit,redirect:'manual',
+      signal,headers:{'Accept-Encoding':'identity'}});
     if([301,302,303,307,308].includes(response.status)){
       await response.body?.cancel();
       const target=response.headers.get('location');
@@ -42,168 +46,217 @@ async function download(url,destination,{fetcher=fetch,limit=256*1024*1024,expec
       url=new URL(target,checked).href;
       continue;
     }
-    const length=Number(response.headers.get('content-length'));
-    if(response.status!==200 || !response.body || length>limit){
+    const length=response.headers.get('content-length');
+    if((response.headers.get('content-encoding')||'identity')!=='identity' || response.status!==200 || !response.body ||
+       (length!==null && (!/^\d+$/.test(length) || Number(length)>limit))){
       await response.body?.cancel();
       throw Error('Asset unavailable or too large');
     }
     const hash=crypto.createHash('sha256');
-    let bytes=0;
+    let bytes=0,created=false;
     const bounded=new Transform({transform(chunk,_,done){
       bytes+=chunk.length;
       if(bytes>limit)return done(Error('Asset too large'));
       hash.update(chunk);
       done(null,chunk);
     }});
-    await pipeline(Readable.fromWeb(response.body),bounded,fs.createWriteStream(destination,{flags:'w',mode:0o600}),{signal});
-    if(!bytes || (length && bytes!==length))throw Error('Truncated asset');
-    const digest=hash.digest('hex');
-    if(expected && digest!==expected)throw Error('Asset checksum mismatch');
-    return digest;
+    const output=fs.createWriteStream(destination,{flags:'wx',mode:0o600}).once('open',()=>{created=true;});
+    try{
+      await pipeline(Readable.fromWeb(response.body),bounded,output,{signal});
+      if(!bytes || (length!==null && bytes!==Number(length)) || (expectedBytes && bytes!==expectedBytes))
+        throw Error('Truncated asset');
+      const digest=hash.digest('hex');
+      if(expected && digest!==expected)throw Error('Asset checksum mismatch');
+      return digest;
+    }catch(error){
+      if(created)await fsp.unlink(destination);
+      throw error;
+    }
   }
   throw Error('Too many redirects');
 }
 
-// The bundled wheel and the locally inspected 1.32.22 Python distribution
-// carry identical license bytes. Only extract the license, never run the wheel.
-function galleryLicense(){
-  return execFileSync(require('7zip-bin').path7za,['e','-so',
-    path.join(projectRoot,'resources/tools/macos/gallery_dl-1.32.21-py3-none-any.whl'),
+async function galleryLicense(){
+  const file=path.join(root,'resources',wheel);
+  assert.ok((await fsp.lstat(file)).isFile());
+  assert.equal(await sha256(file),wheelDigest);
+  return runChecked(require('7zip-bin').path7za,['e','-so',file,
     'gallery_dl-1.32.21.dist-info/licenses/LICENSE'],{timeout:10000});
 }
 
-async function prepareGallery(dir,{data=manifest,fetcher,runner,license=galleryLicense,isolated=false}={}){
-  const entry=validateManifest(data,{release:!isolated});
-  const target=path.join(dir,entry.file);
-  const tmp=fs.mkdtempSync(path.join(dir,'.gallery-'));
+async function plainFile(file,limit,bytes) {
+  const stat=await fsp.lstat(file);
+  assert.ok(stat.isFile() && stat.nlink===1 && stat.size>0 && stat.size<=limit &&
+    (!bytes || stat.size===bytes),'Invalid asset size or type');
+  if(process.platform==='win32')await assertPlainWindowsFile(file);
+}
+async function asset(entry,directory,{cache,fetcher,signal},limit=256*MiB){
+  const target=path.join(directory,entry.file);
+  const cached=cache && path.join(cache,entry.file);
+  if(cached && await optionalStat(cached)){
+    await plainFile(cached,limit,entry.bytes);
+    assert.equal(await sha256(cached),entry.sha256,'Cached asset checksum mismatch');
+    await fsp.copyFile(cached,target,fs.constants.COPYFILE_EXCL);
+    assert.equal(await sha256(target),entry.sha256,'Asset changed');
+  }else{
+    await download(entry.url,target,{fetcher,signal,limit,policy:entry});
+  }
+  return target;
+}
+async function optionalStat(file) {
+  try{return await fsp.lstat(file);}
+  catch(error){if(error.code!=='ENOENT')throw error;}
+}
+
+const versionArgs={
+  'yt-dlp.exe':[...require('../src/main/sns/toolPolicy').ytFlags,'--version'],
+  'deno.exe':['--version'],'ffmpeg.exe':['-version'],'ffprobe.exe':['-version']
+};
+function checkVersion(name,stdout,data){
+  const line=String(stdout).trim().split(/\r?\n/)[0];
+  if(name==='yt-dlp.exe')return assert.equal(line,data.ytDlp.version,'Unexpected yt-dlp version');
+  if(name==='deno.exe')return assert.equal(/^deno (\S+)(?: |$)/.exec(line)?.[1],data.deno.version.slice(1),'Unexpected Deno version');
+  const match=/^(ffmpeg|ffprobe) version (\S+)/.exec(line);
+  const revision=data.ffmpeg.file.slice('ffmpeg-'.length).split('-win64-')[0];
+  assert.ok(match && match[1]+'.exe'===name && (match[2]===revision || match[2].startsWith(revision+'-')),
+    'Unexpected FFmpeg revision');
+}
+
+function nativeRunner(file,args){
+  return {stdout:runChecked(file,args,{timeout:20000}).toString('utf8')};
+}
+async function verifyToolSet(dir,data,hashes,runner=nativeRunner) {
+  assert.deepEqual((await fsp.readdir(dir)).sort(),[...tools,...licenses].sort(),'Unexpected Windows files');
+  const evidence={};
+  for(const name of tools){
+    const entry=name===data.galleryDl.file?data.galleryDl:name===data.ytDlp.file?data.ytDlp:{sha256:hashes[name]};
+    await verifyBinary(path.join(dir,name),entry,{limit:name===data.galleryDl.file?64*MiB:512*MiB});
+    assert.equal(hashes[name],entry.sha256);
+  }
+  const markers={'LICENSE-DENO.txt':/Permission is hereby granted/i,
+    'LICENSE-YT-DLP.txt':/public domain|unlicense/i,'LICENSE-FFMPEG.txt':/GNU GENERAL PUBLIC LICENSE/};
+  for(const name of licenses){
+    const file=path.join(dir,name);
+    await plainFile(file,2*MiB);
+    assert.equal(await sha256(file),hashes[name],'License checksum mismatch');
+    if(markers[name])assert.match(await fsp.readFile(file,'utf8'),markers[name],'Invalid license');
+    else assert.equal(hashes[name],data.galleryDl.licenseSha256,'License checksum mismatch');
+  }
+  // The whole set must pass static checks before even the first candidate runs.
+  const checkedRun=async(file,args)=>{
+    const digest=hashes[path.basename(file)];
+    assert.equal(await sha256(file),digest,'Executable changed before probe');
+    const result=await runner(file,args);
+    assert.equal(await sha256(file),digest,'Executable changed during probe');
+    return result;
+  };
+  evidence.galleryDl=await checkRoutes(path.join(dir,data.galleryDl.file),data.galleryDl,checkedRun);
+  for(const [name,args] of Object.entries(versionArgs)){
+    const {stdout}=await checkedRun(path.join(dir,name),args);
+    checkVersion(name,stdout,data);
+  }
+  assert.deepEqual((await fsp.readdir(dir)).sort(),[...tools,...licenses].sort());
+  for(const name of [...tools,...licenses]){
+    const file=path.join(dir,name);
+    await plainFile(file,tools.includes(name)?512*MiB:2*MiB);
+    assert.equal(await sha256(file),hashes[name],'File changed during probe');
+  }
+  return {...evidence,hashes};
+}
+
+async function stageTools(stage,data,options={}) {
+  const {fetcher,signal,license=galleryLicense,runner,reviewed}=options;
+  const dir=path.join(stage,'tools');
+  await fsp.mkdir(dir,{mode:0o700});
+  const hashes={};
+  for(const entry of [data.galleryDl,data.ytDlp]){
+    await asset(entry,dir,options,64*MiB);
+    hashes[entry.file]=entry.sha256;
+  }
+  function member(name,names=[name]){
+    return {names,path:reviewed?.members[name],sha256:reviewed?.hashes[name],
+      limit:name.endsWith('.txt')?2*MiB:512*MiB};
+  }
+  for(const [entry,outputs] of [
+    [data.deno,{'deno.exe':member('deno.exe')}],
+    [data.ffmpeg,{'ffmpeg.exe':member('ffmpeg.exe'),'ffprobe.exe':member('ffprobe.exe'),
+      'LICENSE-FFMPEG.txt':member('LICENSE-FFMPEG.txt',['LICENSE.txt','COPYING.GPLv3','LICENSE'])}]
+  ]){
+    const file=await asset(entry,stage,{fetcher,signal});
+    Object.assign(hashes,await extractVerifiedZip(file,dir,{outputs,signal}));
+  }
+  const gallery='LICENSE-GALLERY-DL.txt';
+  await fsp.writeFile(path.join(dir,gallery),await license(),{flag:'wx',mode:0o600});
+  hashes[gallery]=data.galleryDl.licenseSha256;
+  for(const [name,source] of [
+    ['LICENSE-DENO.txt','denoland/deno/'+data.deno.version+'/LICENSE.md'],
+    ['LICENSE-YT-DLP.txt','yt-dlp/yt-dlp/'+data.ytDlp.version+'/LICENSE']
+  ]){
+    hashes[name]=await download('https://raw.githubusercontent.com/'+source,path.join(dir,name),
+      {fetcher,signal,limit:2*MiB,expected:reviewed?.hashes[name]});
+  }
+  if(reviewed)assert.deepEqual(hashes,reviewed.hashes);
+  return verifyToolSet(dir,data,hashes,runner);
+}
+
+// Move complete sets only. On a rollback failure keep the recovery files in staging.
+async function installSet(stage,directory,index,hashes){
+  const table=path.join(stage,'hashes.json');
+  await fsp.writeFile(table,JSON.stringify(Object.fromEntries(tools.map(name=>[name,hashes[name]])))+'\n',
+    {flag:'wx',mode:0o600});
+  const undo=[];
+  const move=async(from,to)=>{
+    await fsp.rename(from,to);
+    undo.push(()=>fsp.rename(to,from));
+  };
   try{
-    const file=path.join(tmp,entry.file);
-    if(fs.existsSync(target) && fs.lstatSync(target).isFile() && await sha256(target)===entry.sha256)
-      fs.copyFileSync(target,file);
-    else await download(entry.url,file,{expected:entry.sha256,limit:64*1024*1024,fetcher});
-    const name='LICENSE-GALLERY-DL.txt';
-    const licensePath=path.join(tmp,name);
-    fs.writeFileSync(licensePath,license());
-    if(await sha256(licensePath)!==entry.licenseSha256)throw Error('License checksum mismatch');
-    const evidence=await checkRoutes(file,entry,runner);
-    if(!isolated){
-      fs.renameSync(licensePath,path.join(dir,name));
-      fs.renameSync(file,target);
+    const old=await optionalStat(directory);
+    if(old){
+      assert.ok(old.isDirectory());
+      assert.deepEqual((await fsp.readdir(directory)).sort(),[...tools,...licenses].sort());
+      await move(directory,path.join(stage,'previous'));
     }
-    return evidence;
-  }finally{fs.rmSync(tmp,{recursive:true,force:true,maxRetries:3});}
-}
-
-function findFile(root, filename) {
-  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-    const entryPath = path.join(root, entry.name);
-    if (entry.isFile() && entry.name.toLowerCase() === filename.toLowerCase()) return entryPath;
-    if (entry.isDirectory()) {
-      const result = findFile(entryPath, filename);
-      if (result) return result;
+    const previous=await optionalStat(index);
+    if(previous){
+      assert.ok(previous.isFile());
+      await move(index,path.join(stage,'previous.json'));
     }
-  }
-  return null;
-}
-
-function assertExecutable(filePath, label) {
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).size < 1024 * 1024) {
-    throw new Error(`${label} was not downloaded correctly: ${filePath}`);
+    await move(path.join(stage,'tools'),directory);
+    await move(table,index);
+  }catch(error){
+    try{for(const restore of undo.reverse())await restore();}
+    catch{throw Object.assign(Error('Windows tool rollback failed'),{preserveStage:true});}
+    throw error;
   }
 }
 
-async function main() {
-  if (process.platform !== 'win32') {
-    throw new Error('Windows media tools must be prepared on Windows. Use the Windows GitHub runner for build:win.');
-  }
-
-  fs.mkdirSync(toolsDir, { recursive: true });
-  const isolated=process.argv.includes('--verify-only');
-  console.log(await prepareGallery(toolsDir,{isolated}));
-  if(isolated)return;
-  const ytDlpPath = path.join(toolsDir, 'yt-dlp.exe');
-
-  const ffmpegPath = path.join(toolsDir, 'ffmpeg.exe');
-  const ffprobePath = path.join(toolsDir, 'ffprobe.exe');
-  const denoPath = path.join(toolsDir, 'deno.exe');
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sns-tools-'));
-
-  try {
-    const sums=path.join(tempDir,'yt-dlp-sums.txt');
-    await download(ytdlpBase+'SHA2-256SUMS',sums);
-    const expected=fs.readFileSync(sums,'utf8').split(/\r?\n/).map(line=>line.trim().split(/\s+/)).find(parts=>parts[1]==='yt-dlp.exe')?.[0];
-    if(!/^[a-f0-9]{64}$/.test(expected || '')) throw new Error('yt-dlp checksum missing');
-    if (!fs.existsSync(ytDlpPath) || await sha256(ytDlpPath)!==expected) {
-      const downloadedYtDlp = path.join(tempDir, 'yt-dlp.exe');
-      console.log('Downloading yt-dlp for the Windows package...');
-      await download(ytdlpBase+'yt-dlp.exe', downloadedYtDlp);
-      if(await sha256(downloadedYtDlp)!==expected) throw new Error('yt-dlp checksum mismatch');
-      fs.copyFileSync(downloadedYtDlp, ytDlpPath);
-    }
-    assertExecutable(ytDlpPath, 'yt-dlp');
-
-    const denoName='deno-x86_64-pc-windows-msvc.zip';
-    const denoZip=path.join(tempDir,denoName),denoSums=path.join(tempDir,'deno-sums.txt');
-    await download(denoBase+denoName+'.sha256sum',denoSums);
-    await download(denoBase+denoName,denoZip);
-    // Windows release assets use PowerShell Get-FileHash output, unlike Unix sha256sum.
-    const denoHashes=fs.readFileSync(denoSums,'utf8').match(/\b[a-f0-9]{64}\b/gi) || [];
-    if(denoHashes.length!==1 || await sha256(denoZip)!==denoHashes[0].toLowerCase()) throw new Error('Deno checksum mismatch');
-    const denoExtract=path.join(tempDir,'deno');
-    execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',
-      `Expand-Archive -LiteralPath '${denoZip.replace(/'/g,"''")}' -DestinationPath '${denoExtract.replace(/'/g,"''")}'`],{stdio:'inherit'});
-    fs.copyFileSync(findFile(denoExtract,'deno.exe'),denoPath);
-    assertExecutable(denoPath,'Deno');
-    await download(`https://raw.githubusercontent.com/denoland/deno/${denoVersion}/LICENSE.md`,path.join(toolsDir,'LICENSE-DENO.txt'));
-    await download(`https://raw.githubusercontent.com/yt-dlp/yt-dlp/${ytDlpVersion}/LICENSE`,path.join(toolsDir,'LICENSE-YT-DLP.txt'));
-    // Validate bundled executables without any account, network extraction or media download.
-    execFileSync(denoPath,['--version'],{stdio:'inherit'});
-    execFileSync(ytDlpPath,['--ignore-config','--js-runtimes',`deno:${denoPath}`,'--version'],{stdio:'inherit'});
-
-    {
-      const ffmpegSums = path.join(tempDir, 'ffmpeg-sums.txt');
-      await download(ffmpegBase + 'checksums.sha256', ffmpegSums);
-      const ffmpegExpected = fs.readFileSync(ffmpegSums, 'utf8')
-        .split(/\r?\n/)
-        .map(line => line.trim().split(/\s+/))
-        .find(parts => parts[1]?.replace(/^\*/, '') === ffmpegAsset)?.[0]?.toLowerCase();
-      if (!/^[a-f0-9]{64}$/.test(ffmpegExpected || '')) throw new Error('ffmpeg checksum missing');
-
-      const ffmpegZip = path.join(tempDir, 'ffmpeg.zip');
-      const extractDir = path.join(tempDir, 'ffmpeg');
-      console.log('Downloading ffmpeg for the Windows package...');
-      await download(ffmpegUrl, ffmpegZip);
-      if (await sha256(ffmpegZip) !== ffmpegExpected) throw new Error('ffmpeg checksum mismatch');
-      fs.mkdirSync(extractDir, { recursive: true });
-      execFileSync('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `Expand-Archive -LiteralPath '${ffmpegZip.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`
-      ], { stdio: 'inherit' });
-
-      const extractedFfmpeg = findFile(extractDir, 'ffmpeg.exe');
-      const extractedFfprobe = findFile(extractDir, 'ffprobe.exe');
-      if (!extractedFfmpeg || !extractedFfprobe) {
-        throw new Error('The downloaded ffmpeg archive does not contain ffmpeg.exe and ffprobe.exe.');
-      }
-      const license=findFile(extractDir,'LICENSE.txt') || findFile(extractDir,'COPYING.GPLv3');
-      if(!license || !fs.readFileSync(license,'utf8').includes('GNU GENERAL PUBLIC LICENSE'))throw Error('Missing FFmpeg license');
-      fs.copyFileSync(license,path.join(toolsDir,'LICENSE-FFMPEG.txt'));
-      fs.copyFileSync(extractedFfmpeg, ffmpegPath);
-      fs.copyFileSync(extractedFfprobe, ffprobePath);
-    }
-
-    assertExecutable(ffmpegPath, 'ffmpeg');
-    assertExecutable(ffprobePath, 'ffprobe');
-    console.log('Windows media tools verified');
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+async function prepareWindowsTools({verifyOnly=false,platform=process.platform,temporaryRoot=os.tmpdir(),
+  project=root,data=manifest,stageCandidate=stageTools,...options}={}){
+  validateToolsManifest(data);
+  const reviewed=verifyOnly?undefined:validateReleaseEligibility(data);
+  assert.equal(platform,'win32','Windows media tools require Windows');
+  const directory=path.join(project,'resources/tools/windows');
+  const parent=verifyOnly?temporaryRoot:path.dirname(directory);
+  const stage=path.join(parent,'sns-tools-'+crypto.randomUUID());
+  if(process.platform==='win32')await createPrivateWindowsDirectory(stage);
+  else await fsp.mkdir(stage,{mode:0o700});
+  let cleanup=true;
+  try{
+    const result=await stageCandidate(stage,data,{...options,reviewed,cache:verifyOnly?undefined:directory});
+    if(!verifyOnly)await installSet(stage,directory,path.join(project,hashFile),result.hashes);
+    return result;
+  }catch(error){
+    if(!verifyOnly && error.preserveStage)cleanup=false;
+    throw error;
+  }finally{
+    if(cleanup)await fsp.rm(stage,{recursive:true,force:true,maxRetries:3});
   }
 }
 
-module.exports={download,prepareGallery,galleryLicense};
-if(require.main===module)main().catch(error => {
-  console.error(error.message);
-  process.exitCode = 1;
+module.exports={download,stageTools,prepareWindowsTools,verifyToolSet,checkVersion,galleryLicense};
+if(require.main===module)prepareWindowsTools({verifyOnly:process.argv.includes('--verify-only')}).then(result=>{
+  console.log('Windows tool probes passed',result.galleryDl.profile,'Redistribution review is separate.');
+}).catch(error=>{
+  console.error('Windows tools',safeErrorCode(error));
+  process.exitCode=1;
 });

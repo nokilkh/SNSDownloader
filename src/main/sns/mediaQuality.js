@@ -68,7 +68,13 @@ async function validateMediaFile(file,{type,expected,signal,toolLimiter,commandR
   signal?.throwIfAborted();
   const stat=await fs.lstat(file);
   if(!stat.isFile() || !stat.size || !['image','video'].includes(type))return {...invalid};
-  const envelope=await inspectEnvelope(file,stat.size,type,signal);
+  let envelope;
+  try{envelope=await inspectEnvelope(file,stat.size,type,signal);}
+  catch(error){
+    signal?.throwIfAborted();
+    if(error.message==='work-limit')return {...unverified};
+    throw error;
+  }
   if(!envelope)return {...invalid};
   const video=type==='video';
   const run=async(name,args)=>{
@@ -76,6 +82,7 @@ async function validateMediaFile(file,{type,expected,signal,toolLimiter,commandR
     const call=()=>commandRunner(name,args,signal,video?300000:30000);
     const result=await (toolLimiter?toolLimiter.run(call,signal):call());
     signal?.throwIfAborted();
+    if(result.stderrTruncated || result.rateLimited)throw Error('unverified');
     if(result.stderr?.trim())throw Object.assign(Error('decode'),{code:1,stderr:result.stderr});
     return result.stdout;
   };

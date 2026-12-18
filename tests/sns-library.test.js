@@ -72,7 +72,10 @@ test('generation, filter, foreign IDs, oversized exclusions and replays expire s
     {mode:'explicit',ids:['invalid']},{count:2},{excludedIds:Array(50001).fill('id-2')}]){
     assert.throws(()=>index.prepareSelection({...input,...patch}),/expired/);
   }
+  assert.throws(()=>index.prepareSelection({...input,mode:'explicit',ids:Array(50001).fill('id-1')}),/expired/);
+  const old=index.prepareSelection({...input,mode:'explicit',ids:Array(50000).fill('id-1')});
   const receipt=index.prepareSelection(input);
+  assert.equal(index.cancelSelection(old),false);
   assert.equal(receipt.single.id,'1');
   await index.queryLibrary({generation,filters:{query:'different'}});
   assert.throws(()=>index.consumeSelection(receipt),/expired/);
@@ -127,7 +130,7 @@ test('only unchanged posts reach trash, a mid-operation replacement and failed t
 
 test('real renderer callbacks retain 120 cards across languages and select all 10,001 matching posts',async()=>{
   const text=require('../src/renderer/sns/uiText');
-  const index=await indexOf(Array.from({length:10001},(_,i)=>synthetic(i)));
+  let index=await indexOf(Array.from({length:10001},(_,i)=>synthetic(i)));
   const controls=new Map(),tabs=['library','settings'].map(tab=>({dataset:{tab},setAttribute(){}}));
   const node=()=>({
     children:[],dataset:{},value:'',checked:false,attributes:{},classList:{toggle(){},add(){}},
@@ -135,7 +138,7 @@ test('real renderer callbacks retain 120 cards across languages and select all 1
     append(...items){this.children.push(...items);},prepend(...items){this.children.unshift(...items);},
     replaceChildren(...items){this.children=items;},addEventListener(event,handler){this['on'+event]=handler;},
     querySelector(selector){return this.children.find(item=>'.'+item.className===selector);},
-    showModal(){this.open=true;},focus(){document.activeElement=this;}
+    showModal(){this.open=true;},close(){this.open=false;this.onclose?.();},focus(){document.activeElement=this;}
   });
   const get=id=>{
     if(!controls.has(id))controls.set(id,{...node(),id});
@@ -145,10 +148,12 @@ test('real renderer callbacks retain 120 cards across languages and select all 1
     querySelectorAll:selector=>selector==='[data-tab]'?tabs:[],querySelector:()=>null};
   for(const type of Object.keys(text.libraryTypes))get('library-'+type).checked=true;
   const starts=[];
-  let lang='zh-Hant',scans=0,selection,delayed;
+  let unsaved=false;
+  let lang='zh-Hant',scans=0,selection,delayed,cancelled=0;
   const sns={onDeleteProgress(){},onChange(){},async invoke(name,...args){
     const [input]=args;
-    if(name==='state')return {lang,library:'fixture',accounts:[{platform:'X',key:'X:demo',handle:'demo',canRetry:true}]};
+    if(name==='state')return {lang,library:'fixture',operation:unsaved?{kind:'storage-error',busy:true}:null,accounts:[{platform:'X',key:'X:demo',handle:'demo',canRetry:true}]};
+    if(name==='retry-save')unsaved=false;
     if(name==='language')lang=input;
     if(name==='start')starts.push(args);
     if(name==='library'){
@@ -160,6 +165,7 @@ test('real renderer callbacks retain 120 cards across languages and select all 1
       if(input.filters?.query==='hello')await delayed.promise;
       return result;
     }
+    if(name==='library-cancel-selection'){if(index.cancelSelection(input))cancelled++;return;}
     if(name==='library-selection'){selection=input;return index.prepareSelection(input);}
   }};
   const settle=()=>new Promise(resolve=>setImmediate(resolve));
@@ -200,6 +206,21 @@ test('real renderer callbacks retain 120 cards across languages and select all 1
   assert.equal(selection.count,10001);
   assert.match(get('delete-posts-title').textContent,/10,001/);
   assert.equal(get('delete-posts-dialog').open,true);
+  assert.equal(document.activeElement,get('delete-posts-cancel'));
+  for(const shiftKey of [false,true]){
+    let prevented=false;
+    get('delete-posts-dialog').onkeydown({key:'Tab',shiftKey,preventDefault(){prevented=true;}});
+    assert.equal(prevented,true);
+    assert.equal(document.activeElement,get(shiftKey?'delete-posts-cancel':'delete-posts-confirm'));
+  }
+  for(const cancel of [()=>get('delete-posts-cancel').onclick(),()=>get('delete-posts-dialog').oncancel({}),
+    ()=>get('delete-posts-dialog').close()]){
+    cancel();
+    await settle();
+    get('delete-selected-posts').onclick();
+    await settle();
+  }
+  assert.equal(cancelled,3);
   const filter=async value=>{
     const target=get('search');
     target.value=value;
@@ -208,11 +229,30 @@ test('real renderer callbacks retain 120 cards across languages and select all 1
   };
   delayed=Promise.withResolvers();
   await filter('hello');
+  assert.equal(cancelled,4);
   await filter('tail');
   delayed.resolve();
   await settle();
   assert.equal(cards().length,1);
   assert.equal(cards()[0].dataset.postId,'id-10001');
+  index=await createLibraryIndex('fixture',{read:async(_,{onIssue})=>{
+    onIssue({kind:'corrupt'});onIssue({kind:'unsupported'});return [];
+  }});
+  await get('reload-library').onclick();
+  await settle();
+  const issues={corrupt:1,unsupported:1,missing:0,unavailable:0};
+  unsaved=true;
+  for(const value of ['en','ja','zh-Hant']){
+    await get('language').onchange({target:{value}});
+    const translator=text.createTranslator(value);
+    assert.equal(get('library-issues').hidden,false);
+    assert.equal(get('library-issues').textContent,translator.format('library-issues',issues));
+    assert.equal(get('library-empty').hidden,true);
+    assert.equal(get('retry-save').hidden,false);
+    assert.equal(get('save-message').textContent,translator.tr(text.labels['save-failed']));
+  }
+  await get('retry-save').onclick();
+  assert.equal(get('save-warning').hidden,true);
 });
 
 test('desktop fixtures exercise mixed media and existing ALT after a real isolated archive scan',async t=>{
@@ -226,4 +266,56 @@ test('desktop fixtures exercise mixed media and existing ALT after a real isolat
   assert.ok(page.records[0].preview.href.startsWith('sns-media://'));
   const detail=await f.call('library-detail',{generation,exportId:page.records[0].exportId});
   assert.equal(detail.selectedVersion.media[0].alt,'IG 圖片描述');
+});
+
+test('card issues distinguish missing files, damage, uncertain text, ALT, audio, upgrades and safe fallback',async t=>{
+  const dir=await fs.mkdtemp(path.join(require('node:os').tmpdir(),'sns-card-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file='media-1234567890abcdef.png';
+  const item={id:'a',file,type:'image',bytes:4,quality:'best',altState:'empty'};
+  await fs.writeFile(path.join(dir,file),'test');
+  const view=async (patch={},record={})=>{
+    const entry={...synthetic(0),textState:'present',expected:1,media:[{...item,...patch}],...record};
+    entry.snapshot.folder=dir;
+    const index=await indexOf([entry]);
+    const {records:[card]}=await index.queryLibrary({generation:index.generation});
+    assert.equal(card.hasError,Boolean(card.issues.length));
+    assert.ok(!JSON.stringify(card).includes(dir));
+    return card;
+  };
+  assert.deepEqual((await view()).issues,[]);
+  for(const [patch,code] of [[{bytes:8},'media-invalid'],[{integrity:'invalid'},'media-invalid'],
+    [{integrity:'unverified'},'media-unverified'],[{error:'storage'},'storage'],
+    [{altState:'unknown'},'alt-unverified'],[{type:'video',qualityIssue:'audio-unverified'},'audio-unverified'],
+    [{type:'video',qualityIssue:'video-quality-unverified'},'video-quality-unverified'],
+    [{upgradeError:'rate-limit'},'quality-upgrade-failed'],[{error:'archive-inconsistent'},'metadata-corrupt'],
+    [{error:'raw-untrusted-tool-message'},'unknown']]){
+    const card=await view(patch);
+    assert.deepEqual(card.issues,[code]);
+    assert.doesNotMatch(JSON.stringify(card),/raw-untrusted-tool-message/);
+  }
+  assert.deepEqual((await view({altState:'unknown'},{platform:'IG'})).issues,[]);
+  assert.deepEqual((await view({},{contentMissing:true})).issues,['content-unverified']);
+  const mixed=await view({altState:'unknown',upgradeError:'failed'},{textState:'unknown'});
+  assert.deepEqual(mixed.issues,['content-unverified','alt-unverified','quality-upgrade-failed']);
+  assert.ok(mixed.preview);
+  await fs.unlink(path.join(dir,file));
+  assert.deepEqual((await view()).issues,['media-missing']);
+  await fs.mkdir(path.join(dir,file));
+  assert.deepEqual((await view()).issues,['storage']);
+});
+test('unreadable metadata is counted at scan and later changes invalidate the preview',async t=>{
+  const f=await fixture(t);
+  const {record}=await archive(post,{root:f.root});
+  const file=path.join(record.folder,'metadata.json');
+  const index=await createLibraryIndex(f.root);
+  const page=async()=> (await index.queryLibrary({generation:index.generation})).records[0];
+  assert.deepEqual((await page()).issues,[]);
+  await fs.writeFile(file,'{');
+  assert.deepEqual((await page()).issues,['metadata-changed']);
+  const summary=(await createLibraryIndex(f.root)).summary();
+  assert.equal(summary.issues.corrupt,1);
+  assert.equal(summary.size,0);
+  await fs.unlink(file);
+  assert.deepEqual((await page()).issues,['metadata-missing']);
 });

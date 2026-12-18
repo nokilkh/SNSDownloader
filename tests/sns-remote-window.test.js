@@ -14,7 +14,7 @@ class Window extends EventEmitter{
     this.cleaned=[];
     this.loaded=[];
     const session=Object.assign(new EventEmitter(),{
-      cookies:new EventEmitter(),
+      webRequest:{onBeforeRequest:fn=>{this.before=fn;}},cookies:new EventEmitter(),
       setPermissionCheckHandler:fn=>{this.permission=fn;},
       setPermissionRequestHandler:fn=>{this.request=fn;},
       clearStorageData:()=>this.cleaned.push('storage'),
@@ -235,4 +235,58 @@ test('public access never closes a sign-in window, and closing it cancels a pend
   assert.equal(cookies.listenerCount('changed'),0);
   assert.equal(win.webContents.listenerCount('did-finish-load'),0);
   assert.equal(f.state().job,null);
+});
+
+test('installing a TikTok snapshot excludes unrelated cookies and rechecks revocation after setting them',async()=>{
+  const {installSnapshot}=require('../src/main/sns/remoteWindow');
+  const installed=[];
+  const signal=new AbortController().signal;
+  const jar='.tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture\n.tiktok.com\tTRUE\t/\tTRUE\t0\ttracking\textra\n';
+  const session={cookies:{set:async cookie=>installed.push(cookie.name)}};
+  await assert.rejects(installSnapshot(session,'TikTok',jar.replace('\t0\t','\t1\t'),signal),/expired/);
+  await assert.rejects(installSnapshot(session,'TikTok',jar,signal,()=>{
+    if(installed.length)throw Error('aborted');
+  }),/aborted/);
+  assert.deepEqual(installed,['sessionid']);
+});
+
+test('packaged main, login, verification and CDP windows deny DevTools and common accelerators',async t=>{
+  const {windowSecurityPreferences}=require('../src/main/sns/remoteWindow');
+  for(const purpose of ['main','login','verify','list']){
+    assert.equal(windowSecurityPreferences({purpose,packaged:true}).devTools,false);
+    assert.equal(windowSecurityPreferences({purpose,packaged:false}).devTools,true);
+  }
+  const f=await fixture(t);
+  assert.equal(f.preferences.devTools,false);
+  assert.doesNotMatch(JSON.stringify(f.menu),/viewMenu|toggleDevTools/i);
+  assert.match(JSON.stringify(f.menu),/zoomIn/);
+  const {win}=createRemoteWindow('TikTok',{purpose:'list',BrowserWindow:Window,packaged:true});
+  assert.equal(win.options.webPreferences.devTools,false);
+  for(const input of [{key:'F12'},{key:'i',control:true,shift:true},{key:'J',meta:true,alt:true}]){
+    let blocked=false;
+    win.webContents.emit('before-input-event',{preventDefault(){blocked=true;}},input);
+    assert.ok(blocked);
+  }
+  win.destroy();
+});
+
+test('one per-session listener enforces frame, platform, socket and offline restrictions together',()=>{
+  const {prepareRemoteNetwork}=require('../src/main/sns/networkPolicy');
+  const {win}=createRemoteWindow('IG',{purpose:'login',BrowserWindow:Window});
+  const allowed=(url,resourceType='image')=>{
+    let allowed;
+    win.before({url,resourceType},({cancel})=>{allowed=!cancel;});
+    return allowed;
+  };
+  const cdn='https://static.cdninstagram.com/rsrc.php/a.js';
+  assert.ok(allowed(cdn));
+  assert.ok(allowed('https://www.instagram.com/','mainFrame'));
+  for(const type of ['mainFrame','subFrame','webSocket'])assert.equal(allowed(cdn,type),false);
+  for(const url of ['file:///local','about:blank','http://www.instagram.com/','https://pbs.twimg.com/pic',
+    'https://private.invalid/','https://127.0.0.1/','wss://www.instagram.com/'])assert.equal(allowed(url),false);
+  win.webContents.session.webRequest.onBeforeRequest=assert.fail;
+  prepareRemoteNetwork(win.webContents.session,{offline:true});
+  assert.equal(allowed(cdn),false);
+  win.destroy();
+  assert.equal(allowed('about:blank'),false);
 });

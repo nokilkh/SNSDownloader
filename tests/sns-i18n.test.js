@@ -21,7 +21,8 @@ for(const lang of ['zh-Hant','en','ja'])assert.equal(tables.isLanguage(lang),tru
 for(const lang of ['fr',undefined,42])assert.equal(tables.isLanguage(lang),false);
 const cantonese=/[嘅喺揀冇搵唔睇吓畀]|呢[篇個次]|遲過|先會|先可|今次|讀到|未入|一條/;
 assert.doesNotMatch(html+JSON.stringify(tables.translations),cantonese);
-for(const key of ['listing-incomplete','post-incomplete','history-pending','listing-order-unverified','media-rate-limit','range-changed',
+assert.equal(tables.labels.expired,tables.loginCopy.expired);
+for(const key of ['library-issues','retry-save','save-failed','interrupted','aborted','credential-cleanup-failed','listing-incomplete','post-incomplete','history-pending','listing-order-unverified','media-rate-limit','range-changed',
   'media-invalid','media-unverified','quality-upgrade-failed','archive-inconsistent','archive-conflict','content-unverified']){
   assert.ok(tables.labels[key],key);
 }
@@ -91,6 +92,111 @@ assert.deepEqual(
   Object.keys(tables.translations.ja).sort(),
   'English and Japanese translation keys must match'
 );
+require('node:test')('dialog titles, safe issue labels and date guidance have three matching translations',()=>{
+  for(const [id,title] of [['account','form-title'],['remove','remove-title'],['delete-posts','delete-posts-title']]){
+    assert.ok(html.includes('<dialog id="'+id+'-dialog" aria-labelledby="'+title+'"'));
+    assert.ok(html.includes('<h2 id="'+title+'"'));
+  }
+  assert.match(html,/<button id="delete-posts-cancel"[^>]*autofocus/);
+  assert.equal(html.match(/role="status" hidden data-t>未能開啟日曆/g).length,2);
+  for(const code of ['date-manual','credential-temp-failed','unsafe-address','work-limit','export-incomplete',
+    'card-media-missing','card-media-invalid','card-content-unverified','card-alt-unverified','card-storage',
+    'card-quality-upgrade-failed','card-audio-unverified','card-video-quality-unverified','card-metadata-corrupt','card-unknown']){
+    const zh=tables.labels[code];
+    const values=['zh-Hant','en','ja'].map(lang=>tables.createTranslator(lang).tr(zh));
+    assert.equal(new Set(values).size,3,code);
+    for(const value of values){
+      assert.ok(value.trim());
+      if(code==='date-manual')assert.match(value,/DD\/MM\/YYYY/);
+    }
+  }
+  assert.deepEqual(tables.cardIssueLabels({issues:['unknown-raw','/private/fixture','__proto__']}),[tables.labels['card-unknown']]);
+  assert.deepEqual(tables.cardIssueLabels({hasError:true}),[tables.labels['card-unknown']]);
+  assert.deepEqual(tables.cardIssueLabels({issues:['alt-unverified','audio-unverified']}),
+    [tables.labels['card-alt-unverified'],tables.labels['card-audio-unverified']]);
+});
+
+function rendererFixture(){
+  const elements=new Map();
+  function get(id){
+    if(!elements.has(id))elements.set(id,{id,dataset:{},hidden:true,value:'',
+      addEventListener(event,handler){this['on'+event]=handler;},
+      focus(){document.activeElement=this;}});
+    return elements.get(id);
+  }
+  const controls=['since','from'].map(id=>({
+    querySelector:()=>get(id),closest:()=>id==='since'?get('account-form'):null,
+    append(template){this.button=template.querySelector('button');}
+  }));
+  const document={body:{},getElementById:get,querySelector:()=>document.modal,
+    querySelectorAll:selector=>selector==='.date-control'?controls:[],
+    importNode(){
+      const button={},picker={showPicker(){throw Error('unavailable');}};
+      return {querySelector:selector=>selector==='button'?button:picker};
+    }};
+  const sns={onChange(){},onDeleteProgress(){},invoke:()=>new Promise(()=>{})};
+  const context=vm.createContext({document,window:{sns,snsText:tables,addEventListener(){}},IntersectionObserver:class {}});
+  vm.runInContext(fs.readFileSync(path.join(root,'src/renderer/sns/app.js'),'utf8'),context);
+  return {context,get,document,controls,sns};
+}
+require('node:test')('export failure appears inside the active post dialog without exposing internal details',async()=>{
+  const {get,context,sns}=rendererFixture();
+  get('post-dialog').open=true;
+  sns.invoke=async()=>{throw Error('archive-changed /private/fixture');};
+  await context.action('copy');
+  assert.equal(get('post-notice').textContent,tables.labels['export-incomplete']);
+  assert.equal(get('post-notice').hidden,false);
+  assert.equal(get('notice').hidden,true);
+});
+require('node:test')('date picker failures preserve typed text and focus the affected field until editing resumes',()=>{
+  const {get,document,controls}=rendererFixture();
+  for(const control of controls){
+    const input=control.querySelector('input');
+    const hint=get(input.id==='since'?'account-date-hint':'library-date-hint');
+    input.value='18/12/2026';
+    control.button.onclick();
+    assert.equal(document.activeElement,input);
+    assert.equal(input.value,'18/12/2026');
+    assert.equal(hint.hidden,false);
+    input.oninput();
+    assert.equal(hint.hidden,true);
+  }
+});
+require('node:test')('stable row and action restore focus across reordering without stealing modal or user focus',()=>{
+  const {get,context,document}=rendererFixture();
+  for(const [id,action] of [['targets','edit'],['logins','check']]){
+    const row=focusRow=>{
+      const node={dataset:{focusRow}};
+      const button={dataset:{action},closest:()=>node,focus(){document.activeElement=this;}};
+      node.querySelectorAll=()=>[get('unrelated'),button];
+      node.button=button;
+      return node;
+    };
+    const container={id,children:[row('a'),row('b')],closest:()=>null,
+      contains(button){return this.children.some(item=>item.button===button);}};
+    container.children[0].button.focus();
+    const saved=context.captureActionFocus(container);
+    container.children=[row('b'),row('a')];
+    const restore=()=>context.restoreActionFocus(container,saved);
+    get('another-control').focus();
+    restore();
+    assert.equal(document.activeElement,get('another-control'));
+    document.activeElement=document.body;
+    document.modal={};
+    restore();
+    assert.equal(document.activeElement,document.body);
+    document.modal=null;
+    restore();
+    assert.equal(document.activeElement,container.children[1].button);
+    document.activeElement=document.body;
+    container.children[1].button.disabled=true;
+    restore();
+    assert.equal(document.activeElement,document.body);
+    container.children.pop();
+    restore();
+    assert.equal(document.activeElement,container.children[0].button);
+  }
+});
 
 // 5. Verify #job-status aria-live boundary and trilingual cooldown formatters / DOM sync.
 assert.match(html,/<span id="job-status" aria-live="polite"><\/span><span id="job-countdown" hidden><\/span>/);

@@ -1,22 +1,22 @@
 const {sourceText,mergeAltField}=require('./contentMerge');
 const {listingCoverage}=require('./coverage');
 const { spawn } = require('node:child_process');
-const { accessSync, constants: fsConstants, existsSync, readdirSync, realpathSync, statSync } = require('node:fs');
+const {ytFlags,resolveExecutable,resolveCommandPath,prepareCommand,buildToolEnvironment,listingURL}=require('./toolPolicy');
 const path = require('node:path');
 
 const {recordParser}=require('./records');
 const {resolveXRoutes,inspectGalleryDlCapabilities,sha256,classifyRoutes}=require('./galleryRoutes');
 const MAX_COMMAND_BUFFER = 1 * 1024 * 1024;
 const MIN_X_GALLERY_DL_VERSION = '1.32.22';
-const RATE_LIMIT_PATTERN = /(?:\bHTTP(?:\/[\d.]+)?(?: Error)?\s+429\b|\b429\s+(?:too many requests|client error)\b|\bstatus(?:\s+code)?\s*[:=]?\s*429\b|(?<!\d)429(?=\s+rate[- ]?limit\b)|\brate[- ]?limit(?:ed|ing|s|error)?\b)/i;
-const ACCESS_PATTERN = /login|authrequired|authorizationerror|authenticated cookies|could not authenticate|private account|sign in|\bHTTP(?:\/[\d.]+)?(?: Error)?\s+401\b/i;
+const {classifyToolDiagnostic,createDiagnosticCollector}=require('./diagnostics');
+const {system32}=require('./windowsAcl');
 const galleryDlVersionCache = new Map();
 const sites = {
   X: { host:'x.com', aliases:['twitter.com'], login:'https://x.com/i/flow/login', loginCookies:['auth_token','ct0'] },
   IG: { host:'instagram.com', aliases:[], login:'https://www.instagram.com/accounts/login/', loginCookies:['sessionid','csrftoken'] },
   TikTok: { host:'tiktok.com', aliases:[], login:'https://www.tiktok.com/login', loginCookies:['sessionid'] }
 };
-const own = (host, domain) => host === domain || host.endsWith('.' + domain);
+const {own,mediaURL}=require('./networkPolicy');
 
 function target(platform, input) {
   if (!Object.hasOwn(sites, platform) || typeof input !== 'string') throw new Error('invalid-account');
@@ -47,17 +47,6 @@ function routes(account,capabilities) {
   const ig = 'https://www.instagram.com/';
   return [['posts',ig+handle+'/posts/'],['reels',ig+handle+'/reels/'],
     ['story',ig+'stories/'+handle+'/'],['highlight',ig+handle+'/highlights/']];
-}
-
-function mediaURL(value) {
-  if (typeof value !== 'string') return false;
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && !url.port && !url.username && !url.password &&
-      (/^v\d+[a-z]*-webapp-prime\.tiktok\.com$/i.test(url.hostname) ||
-      ['twimg.com','cdninstagram.com','fbcdn.net','tiktokcdn.com','tiktokcdn-us.com','tiktokcdn-eu.com','tiktokv.com','byteoversea.com','ibytedtos.com','muscdn.com','ttwstatic.com']
-        .some(domain => own(url.hostname, domain)));
-  } catch { return false; }
 }
 
 function sourceDate(value) {
@@ -169,34 +158,23 @@ function normalize(account, scope, rows, posts=new Map(), finish=true) {
   });
 }
 
-function pythonFrameworkBins() {
-  if (process.platform !== 'darwin') return [];
-  const root = '/Library/Frameworks/Python.framework/Versions';
-  try {
-    return readdirSync(root, { withFileTypes: true })
-      .filter(entry => entry.isDirectory() && /^\d+\.\d+/.test(entry.name))
-      .map(entry => entry.name)
-      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-      .map(version => path.join(root, version, 'bin'))
-      .filter(existsSync);
-  } catch {
-    return [];
-  }
-}
-
 const activeChildren=new Set();
 const childTasks=new Map();
 
 function killProcessTree(child) {
   if (!child.pid || child.exitCode!=null || child.signalCode!=null) return;
+  let forced=false;
   const force=()=>{
+    if(forced)return;
+    forced=true;
     try { child.kill('SIGKILL'); } catch {}
   };
   if (process.platform === 'win32') {
     return new Promise(resolve=>{
       try{
-        const killer=spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-        killer.on('error',force);
+        const killer=spawn(path.win32.join(system32(),'taskkill.exe'),['/pid',String(child.pid),'/T','/F'],
+          {env:buildToolEnvironment('taskkill'),windowsHide:true,shell:false,stdio:['ignore','ignore','ignore'],timeout:5000,killSignal:'SIGKILL'});
+        killer.once('error',force);
         killer.once('close',code=>{if(code!==0)force();resolve();});
       }catch{force();resolve();}
     });
@@ -220,11 +198,8 @@ function runFile(exe,args,options){
   return runFileStream(exe,args,options);
 }
 function runFileStream(exe, args, { signal, timeout = 120000, env, maxBuffer = MAX_COMMAND_BUFFER,
-  onStdout,stderrLimit=256*1024,format,maxRecordBytes,onRecord } = {}) {
-  const parser=onRecord && recordParser({format,maxRecordBytes,onRecord,decode});
-  const cookieIndex=args.indexOf('--cookies');
-  const cookieFile=cookieIndex<0?null:args[cookieIndex+1];
-  const redact=value=>cookieFile?value.replaceAll(cookieFile,'[redacted]'):value;
+  onStdout,stderrLimit=256*1024,format,maxRecordBytes,maxTotalBytes,maxRecords,budget,onRecord } = {}) {
+  const parser=onRecord && recordParser({format,maxRecordBytes,maxTotalBytes,maxRecords,budget,onRecord,decode});
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       const err = new Error('The operation was aborted');
@@ -234,18 +209,22 @@ function runFileStream(exe, args, { signal, timeout = 120000, env, maxBuffer = M
       reject(err);
       return;
     }
-    const child = spawn(exe, args, {
-      env,
+    let child;
+    try{child=spawn(exe,args,{
+      env:env ?? buildToolEnvironment(exe),
       windowsHide: true,
       shell: false,
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe']
-    });
+    });}catch{
+      reject(Object.assign(Error('spawn'),{code:'spawn',toolError:true}));
+      return;
+    }
     const stdoutChunks = [];
-    let diagnostic=Buffer.alloc(0),rateLimited=false,stderrTruncated=false;
+    const diagnostic=createDiagnosticCollector({stderrLimit});
     let stdoutBytes = 0;
 
-    let spawnError,termination,resolveClosed;
+    let spawnError,termination,resolveClosed,outputLimited=false;
     const closed=new Promise(resolve=>{resolveClosed=resolve;});
     let killed = false;
     let killReason = null;
@@ -274,21 +253,21 @@ function runFileStream(exe, args, { signal, timeout = 120000, env, maxBuffer = M
         for await(const chunk of child.stdout){
           if(killed)continue;
           if(parser)await parser.write(chunk);
-          else if(onStdout)await onStdout(chunk);
+          else if(onStdout){
+            if((stdoutBytes+=chunk.length)>(maxTotalBytes ?? require('./workBudget').limits.output))terminate('maxBuffer');
+            else await onStdout(chunk);
+          }
           else if((stdoutBytes+=chunk.length)>maxBuffer)terminate('maxBuffer');
           else stdoutChunks.push(chunk);
         }
         if(parser && !killed)await parser.end();
-      }catch{
+      }catch(error){
+        outputLimited=error.message==='work-limit';
         terminate('invalid-output');
       }
     })();
-    child.stderr.on('data',chunk=>{
-      const data=Buffer.concat([diagnostic,chunk]);
-      rateLimited ||= RATE_LIMIT_PATTERN.test(data.subarray(Math.max(0,diagnostic.length-128)).toString());
-      stderrTruncated ||= data.length>stderrLimit;
-      diagnostic=data.subarray(Math.max(0,data.length-stderrLimit));
-    });
+    child.stderr.on('data',diagnostic.write);
+    child.stderr.on('error',()=>terminate('invalid-output'));
 
     child.on('error', error => { spawnError=error; });
     child.once('close', async (code, exitSignal) => {
@@ -299,101 +278,38 @@ function runFileStream(exe, args, { signal, timeout = 120000, env, maxBuffer = M
       childTasks.delete(child);
       resolveClosed();
       if(spawnError && (!killReason || killReason==='invalid-output')){
-        spawnError.toolError=true;
-        if(cookieFile)delete spawnError.spawnargs;
-        reject(spawnError);
+        const code=spawnError.code==='ENOENT'?'ENOENT':'spawn';
+        reject(Object.assign(Error('spawn'),{code,toolError:true}));
         return;
       }
-      const stdout = redact(Buffer.concat(stdoutChunks).toString('utf8'));
-      const stderr = redact(diagnostic.toString('utf8'));
-      if(killReason==='invalid-output'){
-        reject(Object.assign(Error('Invalid extractor output'),{code:rateLimited?'rate-limit':'extractor',killReason,stderr}));
+      const stdout=Buffer.concat(stdoutChunks).toString('utf8');
+      const summary=diagnostic.result();
+      if(code===0 && !killed && !exitSignal){
+        resolve({stdout,...summary});
         return;
       }
-      if (killReason === 'abort') {
-        const err = Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR', killReason: 'abort', killed: true, stdout, stderr });
-        reject(err);
-        return;
-      }
-      if (killReason === 'maxBuffer') {
-        const err = Object.assign(new Error('Command stdout/stderr maxBuffer exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killReason: 'maxBuffer', killed: true, stdout, stderr });
-        reject(err);
-        return;
-      }
-      if (killReason === 'timeout') {
-        const err = Object.assign(new Error(`Command timed out: ${exe}`), { name: 'TimeoutError', code: 'ETIMEDOUT', killReason: 'timeout', killed: true, stdout, stderr });
-        reject(err);
-        return;
-      }
-      if (code === 0 && !killed) {
-        resolve({ stdout, stderr,rateLimited,stderrTruncated });
-        return;
-      }
-      const err = Object.assign(new Error(`Command failed: ${exe}`), {
-        code: rateLimited?'rate-limit':code ?? exitSignal ?? 1,
-        signal: exitSignal,
-        killed,
-        stdout,
-        stderr
-      });
+      const reason=killReason || (exitSignal?'signal':'nonzero-exit');
+      // Extract structured errors while stdout is still private. Only share
+      // the classification, including when a timeout follows an earlier 429.
+      const structured=toolIssue({stdout});
+      const issue=summary.rateLimited || structured==='rate-limit'?'rate-limit':
+        structured!=='extractor'?structured:diagnostic.issue();
+      const err=Object.assign(Error(reason),summary,{killReason,killed});
+      if(issue && issue!=='extractor')err.diagnosticCode=issue;
+      if(reason==='abort')Object.assign(err,{name:'AbortError',code:'ABORT_ERR'});
+      else if(reason==='maxBuffer')err.code='ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      else if(reason==='timeout')Object.assign(err,{name:'TimeoutError',code:'ETIMEDOUT'});
+      else if(reason==='invalid-output')err.code=issue==='rate-limit'?'rate-limit':outputLimited?'unverified':'extractor';
+      else err.code=issue==='rate-limit'?'rate-limit':code ?? 'signal';
       reject(err);
     });
   });
 }
 
-function commandSearchDirs() {
-  const key = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH') || 'PATH';
-  const bundled = process.platform === 'win32' && process.resourcesPath ? path.join(process.resourcesPath, 'tools', 'windows') : null;
-  const pathEntries = String(process.env[key] || '').split(path.delimiter).filter(Boolean);
-  return {
-    key,
-    bundled,
-    dirs: [
-      bundled,
-      ...pathEntries,
-      '/opt/homebrew/bin',
-      '/usr/local/bin',
-      process.env.HOME && path.join(process.env.HOME, '.local', 'bin'),
-      ...pythonFrameworkBins()
-    ].filter(Boolean)
-  };
-}
-
-function resolveExecutable(name) {
-  const { dirs } = commandSearchDirs();
-  const candidates = process.platform === 'win32'
-    ? (name.toLowerCase().endsWith('.exe') ? [name] : [name + '.exe', name])
-    : [name];
-  for (const dir of dirs) {
-    for (const file of candidates) {
-      const full = path.join(dir, file);
-      try {
-        const st = statSync(full);
-        if (!st.isFile()) continue;
-        if (process.platform !== 'win32') accessSync(full, fsConstants.X_OK);
-        let real = full;
-        try { real = realpathSync(full); } catch {}
-        return { path: full, stamp: `${full}\0${real}\0${st.ino}:${st.mtimeMs}:${st.size}` };
-      } catch {}
-    }
-  }
-  return null;
-}
-
-function resolveCommandPath(name,{platform=process.platform,bundled,pathApi=path,resolveExecutable:lookup=resolveExecutable}={}){
-  if(pathApi.isAbsolute(name))return name;
-  if(/[\\/]/.test(name))throw Error('invalid-tool-path');
-  const resolved=lookup(name);
-  if(resolved)return resolved.path;
-  if(platform==='win32' && bundled)return pathApi.join(bundled,/\.exe$/i.test(name)?name:name+'.exe');
-  return name;
-}
-
-function command(name,args,signal,timeout=120000,environment,stream={}){
-  const {key,bundled,dirs}=commandSearchDirs();
-  const exe=resolveCommandPath(name,{bundled});
-  const env={...process.env,...environment,[key]:dirs.join(path.delimiter)};
-  return runFileStream(exe,args,{signal,timeout,env,...stream});
+async function command(name,args,signal,timeout=120000,environment,stream={}){
+  signal?.throwIfAborted();
+  const prepared=await prepareCommand(name,args,environment);
+  return runFileStream(prepared.exe,prepared.args,{...stream,signal,timeout,env:prepared.env});
 }
 
 function parseVersion(text) {
@@ -420,7 +336,9 @@ async function galleryDlVersion(signal, runner = command) {
   const resolved = runner === command ? resolveExecutable('gallery-dl') : runner.resolve?.();
   const cacheKey = resolved ? resolved.stamp+':'+await sha256(resolved.path) : null;
   if (cacheKey && galleryDlVersionCache.has(cacheKey)) return galleryDlVersionCache.get(cacheKey);
-  const { stdout } = await runner(resolved ? resolved.path : 'gallery-dl', ['--version'], signal, 10000);
+  const {stdout,rateLimited,stderrTruncated}=await runner(resolved ? resolved.path : 'gallery-dl',
+    ['--config-ignore','--version'],signal,10000);
+  if(rateLimited || stderrTruncated)throw Object.assign(Error('unverified'),{rateLimited,code:'unverified'});
   const parsed = parseVersion(stdout);
   const version = parsed ? parsed.join('.') : null;
   if (cacheKey && version && versionAtLeast(parsed, MIN_X_GALLERY_DL_VERSION)) {
@@ -453,7 +371,7 @@ async function ensureXGalleryDlCapabilities(signal,runner=command){
     result=await inspectGalleryDlCapabilities(resolved?.path || 'gallery-dl',{signal,runner,version});
   }catch(error){
     signal?.throwIfAborted();
-    if(error.name==='AbortError')throw error;
+    if(error.name==='AbortError' || toolIssue(error)==='rate-limit')throw error;
     return {version,x:classifyRoutes()};
   }
   if(key && result.x.repliesIncluded){
@@ -464,47 +382,7 @@ async function ensureXGalleryDlCapabilities(signal,runner=command){
   return result;
 }
 
-function structuredStdoutIssue(stdout) {
-  if (typeof stdout !== 'string') return null;
-  const trimmed = stdout.trim();
-  if (!trimmed.startsWith('[')) return null;
-  let rows;
-  try { rows = decode(trimmed); } catch { return null; }
-  if (!Array.isArray(rows)) return null;
-  const issues = rows
-    .filter(row => Array.isArray(row) && row[0] === -1 && row[1] && typeof row[1] === 'object')
-    .map(row => toolIssue({ error: row[1].error, message: row[1].message }));
-  if (!issues.length) return null;
-  return ['outdated-tool','missing-tool','rate-limit','access','forbidden','profile-unverified','storage','network']
-    .find(issue => issues.includes(issue)) || issues[0];
-}
-
-function toolIssue(error) {
-  const structuredError = typeof error?.error === 'string' ? error.error : '';
-  const details = [structuredError, error?.stderr || error?.message || error].filter(Boolean).join(' ').slice(-16000);
-  if (error?.code === 'ENOENT') return 'missing-tool';
-  if (['tool-capability-unverified','access','rate-limit','network','forbidden','missing-tool','outdated-tool','storage','unverified'].includes(error?.code)) return error.code;
-  if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || error?.killReason === 'maxBuffer') return 'extractor';
-  if (error?.status===429 || error?.statusCode===429) return 'rate-limit';
-  if (['media-invalid','media-unverified','archive-inconsistent','archive-conflict','quality-upgrade-failed','content-unverified'].includes(error?.code)) return error.code;
-  if (error?.code === 'invalid-media') return 'media-invalid';
-  if (error?.code === 'incomplete-media') return 'network';
-  if (/^(?:RateLimitError)$/i.test(structuredError)) return 'rate-limit';
-  if (/^(?:AuthRequired|AuthorizationError)$/i.test(structuredError)) return 'access';
-  const stdoutIssue = structuredStdoutIssue(error?.stdout);
-  if (stdoutIssue && ['outdated-tool','missing-tool','rate-limit','access','forbidden','profile-unverified','storage'].includes(stdoutIssue)) {
-    return stdoutIssue;
-  }
-  if (RATE_LIMIT_PATTERN.test(details)) return 'rate-limit';
-  if (ACCESS_PATTERN.test(details)) return 'access';
-  if (/\b403 Forbidden\b|\bHTTP(?:\/[\d.]+)?(?: Error)?\s+403\b/i.test(details)) return 'forbidden';
-  if (/^NotFoundError Requested user could not be found\b|^KeyError ['"]username['"]$/i.test(details)) return 'profile-unverified';
-  if (/no space|enospc/i.test(details)) return 'storage';
-  if (stdoutIssue === 'network') return 'network';
-  if (error?.name === 'TimeoutError' || error?.killReason === 'timeout' || error?.code === 'ETIMEDOUT') return 'network';
-  if (/network|connection|timeout|timed out|permission|resolve host|operation not permitted/i.test(details)) return 'network';
-  return 'extractor';
-}
+const toolIssue=classifyToolDiagnostic;
 
 function buildEnumerateArgs(account, url, cookieFile, probe=false) {
   const args = ['--config-ignore','--no-download','--no-colors','--http-timeout',probe?'8':'20','-R',probe?'0':'1',
@@ -530,15 +408,13 @@ function buildEnumerateArgs(account, url, cookieFile, probe=false) {
   return args;
 }
 
-async function enumerate(account, scope, url, cookieFile, signal, probe=false,runner=command) {
+async function enumerate(account, scope, url, cookieFile, signal, probe=false,runner=command,budget) {
+  url=listingURL(account,scope,url);
   if (account.platform === 'X') await ensureXGalleryDlVersion(signal,runner);
   const args = buildEnumerateArgs(account, url, cookieFile, probe);
   let environment;
   if (process.platform==='darwin' && account.platform==='TikTok' && /^https:\/\/www\.tiktok\.com\/@[^/]+\/photo\/\d+$/.test(url)) {
-    const name='gallery_dl-1.32.21-py3-none-any.whl';
-    const roots=[process.resourcesPath,path.resolve(__dirname,'../../../resources')].filter(Boolean);
-    const archive=roots.map(root=>path.join(root,'tools','macos',name)).find(existsSync);
-    if (archive) environment={PYTHONPATH:[archive,process.env.PYTHONPATH].filter(Boolean).join(path.delimiter)};
+    environment={useGalleryWheel:true};
   }
   function invalidRow(row){
     if(!Array.isArray(row))return true;
@@ -551,7 +427,7 @@ async function enumerate(account, scope, url, cookieFile, signal, probe=false,ru
       !m?.author?.name || (m.user?.id && String(m.user.id)!==String(m.author.id));
   }
   const issues=new Set(),collected=new Map();
-  let unresolved=0,seen=false;
+  let unresolved=0,seen=false,truncated=false;
   const onRecord=row=>{
     if(row[0]===-1)issues.add(toolIssue(row[1]));
     if([2,3,6].includes(row[0]))seen=true;
@@ -559,12 +435,14 @@ async function enumerate(account, scope, url, cookieFile, signal, probe=false,ru
     normalize(account,scope,[row],collected,false);
   };
   try {
-    const {stderr,rateLimited,stderrTruncated}=await runner('gallery-dl',[...args,'--',url],signal,probe?25000:480000,environment,{format:'array',onRecord});
-    if(stderrTruncated && !rateLimited)issues.add('extractor');
-    if(rateLimited || RATE_LIMIT_PATTERN.test(stderr))issues.add('rate-limit');
+    const {stderr,rateLimited,stderrTruncated,diagnosticCode}=await runner('gallery-dl',[...args,'--',url],signal,probe?25000:480000,environment,{format:'array',onRecord,budget});
+    if(stderrTruncated){truncated=true;issues.add('extractor');}
+    if(rateLimited || toolIssue({stderr})==='rate-limit')issues.add('rate-limit');
+    else if(diagnosticCode)issues.add(diagnosticCode);
     else if(/\b(error|critical)\b|login required|authenticated cookies/i.test(stderr))issues.add(toolIssue({stderr}));
   }catch(error){
     if(error.toolError || error.name==='AbortError' || error.code==='ENOENT' || (!seen && error.name==='TimeoutError'))throw error;
+    if(error.stderrTruncated){truncated=true;issues.add('extractor');}
     const issue=toolIssue(error);
     if(!issues.size || issue!=='extractor')issues.add(issue);
   }
@@ -575,7 +453,7 @@ async function enumerate(account, scope, url, cookieFile, signal, probe=false,ru
   if(unresolved)issues.add('listing-incomplete');
   const errors=[...issues];
   const stop=probe?'probe':errors.length?'unverified':search || linked?'end':'timeline';
-  return {posts,errors:[...new Set(errors)],coverage:listingCoverage(scope,{
+  return {posts,errors:[...new Set(errors)],...(truncated?{stderrTruncated:true}:{}),coverage:listingCoverage(scope,{
     stop,resolved:posts.length,failed:unresolved,errors})};
 }
 
@@ -596,12 +474,13 @@ function tiktokPlaylist(account, stdout) {
   return {posts:normalize(account,'posts',rows).map(post=>({...post,fromPublicPlaylist:true})),errors:['photos-unverified']};
 }
 
-async function findTikTokAlbum(post,signal) {
+async function findTikTokAlbum(post,signal,{gate}={}) {
   const account=target('TikTok',post.account);
   if (!/^\d+$/.test(post.id)) return null;
   const url='https://www.tiktok.com/@'+account.handle+'/photo/'+post.id;
   try {
     const result=await enumerate(account,'posts',url,null,signal,true);
+    if(result.stderrTruncated && gate)gate.stderrTruncated=true;
     if(result.errors.includes('rate-limit'))throw Object.assign(Error('rate-limit'),{code:'rate-limit'});
     return result.posts.find(candidate=>candidate.id===post.id && candidate.accountId===post.accountId &&
       candidate.url===url && candidate.media.some(media=>media.type==='image') &&
@@ -613,25 +492,27 @@ async function findTikTokAlbum(post,signal) {
   }
 }
 
-async function publicFallback(account, signal, probe=false) {
+async function publicFallback(account, signal, probe=false,budget) {
   if (account.platform === 'X') {
     const routes=resolveXRoutes(account,await ensureXGalleryDlCapabilities(signal));
-    const result=await enumerate(account,'posts',routes.fallback,null,signal,probe);
+    const result=await enumerate(account,'posts',routes.fallback,null,signal,probe,undefined,budget);
     result.errors.push('replies-unverified');
     return result;
   }
-  const args = ['--ignore-config','--flat-playlist','--no-progress','--no-warnings','--socket-timeout','12','--retries','0','--dump-json'];
+  if(account.platform!=='TikTok' || target('TikTok',account.handle).handle!==account.handle)throw Error('invalid-account');
+  const args = [...ytFlags,'--flat-playlist','--no-progress','--no-warnings','--socket-timeout','12','--retries','0','--dump-json'];
   if (probe) args.push('--playlist-items','1:3');
   const result={posts:[],errors:['photos-unverified']};
   try{
-    const {stderr,rateLimited,stderrTruncated}=await command('yt-dlp',[...args,'--','https://www.tiktok.com/@'+account.handle],signal,probe?25000:480000,{},{
-      format:'jsonl',onRecord:item=>result.posts.push(...tiktokPlaylist(account,JSON.stringify(item)).posts)
+    const {stderr,rateLimited,stderrTruncated,diagnosticCode}=await command('yt-dlp',[...args,'--','https://www.tiktok.com/@'+account.handle],signal,probe?25000:480000,{},{
+      format:'jsonl',budget,onRecord:item=>result.posts.push(...tiktokPlaylist(account,JSON.stringify(item)).posts)
     });
-    if(stderrTruncated && !rateLimited)result.errors.push('extractor');
-    if(rateLimited || /\berror\b/i.test(stderr))result.errors.push(rateLimited?'rate-limit':toolIssue({stderr}));
+    if(stderrTruncated){result.stderrTruncated=true;result.errors.push('extractor');}
+    if(rateLimited || diagnosticCode || /\berror\b/i.test(stderr))result.errors.push(rateLimited?'rate-limit':diagnosticCode || toolIssue({stderr}));
   }catch(error){
     signal?.throwIfAborted();
     if(!result.posts.length)throw error;
+    if(error.stderrTruncated){result.stderrTruncated=true;result.errors.push('extractor');}
     result.errors.push(toolIssue(error));
   }
   return result;

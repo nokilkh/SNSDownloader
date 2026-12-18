@@ -78,7 +78,7 @@ function instagramEmbedPost(html, shortcode, url = 'https://www.instagram.com/p/
 
 async function readEmbed(link,signal,fetch) {
   const response = await fetch(link.url+'embed/',{
-    signal:AbortSignal.any([signal,AbortSignal.timeout(20000)]),redirect:'error'
+    purpose:'post-embed',signal:AbortSignal.any([signal,AbortSignal.timeout(20000)]),redirect:'error'
   });
   if (!response.ok) {
     await response.body?.cancel();
@@ -128,11 +128,11 @@ function linkedCandidate(link,result,accounts) {
 }
 
 async function readLinkedPost(link,signal,cookieFile,options={}) {
-  const {accounts=[],fetcher=fetch,enumerate:read=enumerate}=options;
+  const {accounts=[],fetcher=require('./safeRequest').safeRequest,enumerate:read=enumerate}=options;
   const account=accounts.find(a=>a.key===link.account?.key) || link.account;
   const login=()=>options.jar || options.getLogin?.();
   const stopped=['rate-limit','network','missing-tool','outdated-tool','storage'];
-  let best=null,errors=[],secUid,sequence=0;
+  let best=null,errors=[],secUid,sequence=0,truncated=false;
   async function attempt(fn) {
     signal.throwIfAborted();
     let result;
@@ -141,6 +141,7 @@ async function readLinkedPost(link,signal,cookieFile,options={}) {
       signal.throwIfAborted();
       result={errors:[error instanceof TypeError?'network':toolIssue(error)]};
     }
+    truncated ||= Boolean(result.stderrTruncated);
     if(result.secUid)secUid=result.secUid;
     const candidate=linkedCandidate(link,result,accounts);
     let post=candidate.post;
@@ -179,10 +180,11 @@ async function readLinkedPost(link,signal,cookieFile,options={}) {
     if(more)more=await attempt(()=>read(account,'posts',link.url,cookieFile,signal));
     if(more && !cookieFile){
       const jar=login();
-      if(tiktok)more=await attempt(()=>web(account,jar,signal,{id:link.id}));
+      if(tiktok)more=await attempt(()=>web(account,jar,signal,{id:link.id,validate:options.validate}));
       if(more && jar && options.withJar)await attempt(()=>options.withJar(jar,file=>read(account,'posts',link.url,file,signal)));
     }
   }
+  if(truncated)errors.push('extractor');
   errors=[...new Set(errors)];
   return {post:best,errors,coverage:listingCoverage('post',{resolved:best?1:0,failed:best?0:1,
     stop:best?'end':'unverified',errors}),...(secUid?{secUid}:{})};

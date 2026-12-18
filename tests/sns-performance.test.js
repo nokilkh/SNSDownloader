@@ -264,22 +264,17 @@ test('X progressive mp4 video gets directBest and transfer tries direct first be
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sns-direct-first-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const mp4Bytes = sample('mp4',1280,720);
-  const oldFetch = global.fetch;
   let calls=0;
-  global.fetch = async () => new Response(mp4Bytes, { headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(mp4Bytes.length) } });
-  try {
-    const outFile = path.join(dir, 'clip.part');
-    const res = await transfer(post.media[0], outFile, new AbortController().signal, null,{runTool:async()=>{calls++;throw Error('unexpected');}});
-    assert.equal(res.source, 'direct');
-    assert.equal(res.quality, 'best');
-    assert.equal(res.width, 1280);
-    assert.equal(res.height, 720);
-    assert.equal(res.hasAudio, true);
-    assert.equal(res.sha256, createHash('sha256').update(mp4Bytes).digest('hex'));
-    assert.equal(calls,0);
-  } finally {
-    global.fetch = oldFetch;
-  }
+  const request = async () => new Response(mp4Bytes, { headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(mp4Bytes.length) } });
+  const outFile = path.join(dir, 'clip.part');
+  const res = await transfer(post.media[0], outFile, new AbortController().signal, null,{post,request,runTool:async()=>{calls++;throw Error('unexpected');}});
+  assert.equal(res.source, 'direct');
+  assert.equal(res.quality, 'best');
+  assert.equal(res.width, 1280);
+  assert.equal(res.height, 720);
+  assert.equal(res.hasAudio, true);
+  assert.equal(res.sha256, createHash('sha256').update(mp4Bytes).digest('hex'));
+  assert.equal(calls,0);
 });
 
 test('transfer falls back to yt-dlp when directBest video returns 403 or low resolution', async t => {
@@ -301,27 +296,24 @@ test('transfer falls back to yt-dlp when directBest video returns 403 or low res
     return require('../src/main/sns/sources').runFile(process.execPath,
       [path.join(__dirname,'fixtures','fake-ytdlp.js'),...args],{signal,env:{...process.env,SNS_TEST_VIDEO:video}});
   };
-  const oldFetch=global.fetch;
-  try {
-    // Case 1: direct 403 -> cleans up and falls back to yt-dlp
-    global.fetch = async () => new Response(null, { status: 403 });
-    const f1 = path.join(dir, 'case1.part');
-    const r1 = await transfer(media, f1, new AbortController().signal, null,{runTool});
-    assert.equal(r1.source, 'yt-dlp');
-    assert.equal(r1.quality, 'best');
+  const post={platform:'TikTok',account:'sample',id:'7709134472410631445'};
+  let request;
+  // Case 1: direct 403 -> cleans up and falls back to yt-dlp
+  request = async () => new Response(null, { status: 403 });
+  const f1 = path.join(dir, 'case1.part');
+  const r1 = await transfer(media, f1, new AbortController().signal, null,{post,request,runTool});
+  assert.equal(r1.source, 'yt-dlp');
+  assert.equal(r1.quality, 'best');
 
-    // Case 2: direct returns low-resolution mp4 -> upgrades via yt-dlp
-    global.fetch = async () => new Response(loResMp4, { headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(loResMp4.length) } });
-    const f2 = path.join(dir, 'case2.part');
-    const r2 = await transfer(media, f2, new AbortController().signal, null,{runTool});
-    assert.equal(r2.source, 'yt-dlp');
-    assert.equal(r2.quality, 'best');
-    assert.equal(r2.width, 1080);
+  // Case 2: direct returns low-resolution mp4 -> upgrades via yt-dlp
+  request = async () => new Response(loResMp4, { headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(loResMp4.length) } });
+  const f2 = path.join(dir, 'case2.part');
+  const r2 = await transfer(media, f2, new AbortController().signal, null,{post,request,runTool});
+  assert.equal(r2.source, 'yt-dlp');
+  assert.equal(r2.quality, 'best');
+  assert.equal(r2.width, 1080);
 
-    assert.equal(calls,2);
-  } finally {
-    global.fetch = oldFetch;
-  }
+  assert.equal(calls,2);
 });
 
 const {replacePostStats,archivePages}=require('../src/main/sns/concurrency');
@@ -384,8 +376,8 @@ test('large streamed output applies backpressure, rolls stderr and preserves ear
   assert.equal(count,10000);
   assert.equal(result.rateLimited,true);
   assert.equal(result.stderrTruncated,true);
-  assert.equal(result.stderr.length,4096);
-  assert.ok(result.stderr.endsWith('tail'));
+  assert.equal(result.stderrBytes,600013);
+  assert.equal(result.stderr,'[redacted]');
 });
 
 test('a partial gallery listing retains valid posts without claiming a clean exit',async()=>{

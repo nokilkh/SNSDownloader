@@ -2,6 +2,7 @@
 node_modules/
 
 # Build output
+/src/main/sns/windows-tool-hashes.json
 dist/
 out/
 *.app/
@@ -46,7 +47,40 @@ docs/
 PROGRESS.md
 REQUIREMENTS.md
 RELEASE_NOTES.md
+AGENTS.md
+.cursorignore
 
-# Environment
-.env
-.env.local
+# Private settings and local development
+.env*
+GEMINI.md
+CLAUDE.md
+.plans/
+.cursor/
+.codex/
+.gemini/
+cookies*.txt
+cookies*.json
+session.txt
+sns-downloader-*/
+sns-credentials-*/
+.sns-settings-*.tmp
+
+# Generated tools, packages and test captures
+resources/tools/windows/
+release-files/
+test-results/
+playwright-report/
+screenshots/
+recordings/
+traces/
+*.har
+*.trace
+trace*.zip
+screenshot*.png
+Screenshot*.png
+*.asar
+*.dmg
+*.exe
+*.msi
+*.pkg
+SNS-Downloader-*.zip

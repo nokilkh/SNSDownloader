@@ -5,7 +5,8 @@ const jarHeader = '# Netscape HTTP Cookie File';
 
 function loginSnapshot(cookies, platform, now = Date.now()/1000, importLegacy = false) {
   const site = sites[platform];
-  const required = new Set(site.loginCookies);
+  const allowed = new Set(site.loginCookies);
+  const required = new Set(allowed);
   const loginHost = new URL(site.login).hostname;
   const rows = new Map();
   for (const cookie of cookies) {
@@ -21,7 +22,8 @@ function loginSnapshot(cookies, platform, now = Date.now()/1000, importLegacy = 
     if (!own(host,site.host)) continue;
     const subdomains = !cookie.hostOnly && cookie.domain.startsWith('.');
     const domain = subdomains ? '.' + host : host;
-    if (path === '/' && (host === loginHost || (subdomains && own(loginHost,host)))) required.delete(name);
+    if (!allowed.has(name) || path!=='/' || !(host===loginHost || (subdomains && own(loginHost,host)))) continue;
+    required.delete(name);
     rows.set([domain,path,name].join('\t'),[
       (httpOnly ? '#HttpOnly_' : '') + domain,
       subdomains ? 'TRUE' : 'FALSE', path,
@@ -133,6 +135,8 @@ function accessStatus(result, error, context={accessMode:'public'}) {
       const issue = toolIssue({
         code: error.code === 'ETIMEDOUT' ? undefined : error.code,
         error: error.error,
+        diagnosticCode:error.diagnosticCode,
+        rateLimited:error.rateLimited,
         stdout: error.stdout,
         stderr: error.stderr,
         message: error.message

@@ -27,6 +27,10 @@ const sample=path.join(fixture,'sample.json');
 const row=text=>JSON.stringify([[2,{tweet_id:'1828419307900149793',author:{name:'Boss',id:'99'},
   user:{name:'Boss',id:'99'},content:text,date:'2024-08-27 13:08:00'}]]);
 fs.writeFileSync(sample,row('初次備份'));
+const transport=require('../src/main/sns/safeRequest');
+const originalRequest=transport.safeRequest;
+restore.push(()=>{transport.safeRequest=originalRequest;});
+transport.safeRequest=async()=>{throw Error('offline');};
 const sources=require('../src/main/sns/sources');
 const enumerate=sources.enumerate;
 const command=sources.command;
@@ -39,9 +43,13 @@ sources.command=async(name,...args)=>{
   if(!['ffmpeg','ffprobe'].includes(name))throw Error('offline');
   return command(name,...args);
 };
-const {createGalleryRunner}=require('../tests/fixtures/fake-gallery');
+const {createGalleryRunner,installHistoryReader}=require('../tests/fixtures/fake-gallery');
 const runner=createGalleryRunner(sample,process.env.SNS_SMOKE_NODE);
-sources.enumerate=(account,scope,url,jar,signal,probe)=>enumerate(account,scope,url,jar,signal,probe,runner);
+let enumerations=0;
+sources.enumerate=(account,scope,url,jar,signal,probe,_runner,budget)=>{
+  enumerations++;
+  return enumerate(account,scope,url,jar,signal,probe,runner,budget);
+};
 const checkRoutes=sources.ensureXGalleryDlCapabilities;
 restore.push(()=>{sources.ensureXGalleryDlCapabilities=checkRoutes;});
 sources.ensureXGalleryDlCapabilities=async()=>({x:{profile:'combined-tweets',repliesIncluded:true}});
@@ -57,6 +65,8 @@ async function finishSmoke(code,reason='failed'){
   // windows. Restore the adapters only once no task can touch live services.
   app.once('will-quit',()=>{
     clearTimeout(deadline);
+    const privateRoots=fs.readdirSync(fixture).filter(name=>/^sns-downloader-|^history-reader$/.test(name));
+    if(sources.activeChildren.size || privateRoots.some(name=>fs.readdirSync(path.join(fixture,name)).length))code=1;
     for(const reset of restore)reset();
     if(!code)fs.writeFileSync(path.join(fixture,'passed'),'ok');
   });
@@ -64,6 +74,12 @@ async function finishSmoke(code,reason='failed'){
   app.quit();
 }
 const history=require('../src/main/sns/xHistory');
+const xJar='# Netscape HTTP Cookie File\n'+
+  '.x.com\tTRUE\t/\tTRUE\t0\tauth_token\tfixture-paste\n'+
+  '.x.com\tTRUE\t/\tTRUE\t0\tct0\tfixture-csrf\n';
+const {createAuthTemp}=require('../src/main/sns/authTemp');
+restore.push(installHistoryReader(history,require('../src/main/sns/credentials'),sample,()=>xJar,
+  createAuthTemp(path.join(fixture,'history-reader'))));
 const tiktok=require('../src/main/sns/tiktokWeb');
 for(const [obj,key] of [[history,'getCooldownMs'],[tiktok,'creatorPosts']]){
   const previous=obj[key];restore.push(()=>{obj[key]=previous;});
@@ -84,7 +100,73 @@ remote.verifyXViewer=async(account,jar,signal)=>{
 require('../src/main/sns/tiktokWeb').creatorPosts=async account=>({
   posts:[{account:account.handle,platform:'TikTok',accountId:'77',id:'11'}],errors:[]
 });
+// Inject only at the isolated settings writer, before main captures its reference.
+const credentials=require('../src/main/sns/credentials');
+const writeOperationState=credentials.writeOperationState;
+let rejectTerminal=false,saveFailures=0;
+restore.push(()=>{credentials.writeOperationState=writeOperationState;});
+credentials.writeOperationState=(store,fields)=>{
+  if(rejectTerminal && fields.accounts?.some(a=>['partial','complete','failed'].includes(a.result?.phase) && a.result.counts?.versions===1)){
+    saveFailures++;
+    throw Error('storage');
+  }
+  return writeOperationState(store,fields);
+};
 require('../'+require('../package.json').main);
+
+async function checkHiddenCDP(){
+  const prefs=remote.windowSecurityPreferences({packaged:true,purpose:'list'});
+  assert.equal(prefs.devTools,false);
+  const hidden=new BrowserWindow({show:false,webPreferences:{
+    ...prefs,
+    partition:'sns-smoke-cdp-'+require('node:crypto').randomUUID()
+  }});
+  const wc=hidden.webContents,dbg=wc.debugger;
+  const file=path.join(fixture,'cdp-response.json');
+  const url=require('node:url').pathToFileURL(file).href;
+  const payload={statusCode:0,itemList:[],hasMore:false};
+  const finished=Promise.withResolvers();
+  let requestId,timer;
+  const onMessage=(_event,method,p)=>{
+    if(method==='Network.responseReceived' && p.response.url===url)requestId=p.requestId;
+    if(method==='Network.loadingFinished' && requestId && p.requestId===requestId)finished.resolve(requestId);
+  };
+  try{
+    fs.writeFileSync(file,JSON.stringify(payload),{mode:0o600,flag:'wx'});
+    await hidden.loadURL('about:blank');
+    assert.equal(hidden.isVisible(),false);
+    dbg.attach('1.3');
+    assert.ok(dbg.isAttached());
+    dbg.on('message',onMessage);
+    await dbg.sendCommand('Network.enable',tiktok.networkBuffers);
+    timer=setTimeout(()=>finished.resolve(null),10000);
+    await hidden.loadFile(file);
+    assert.ok(await finished.promise);
+    const body=await dbg.sendCommand('Network.getResponseBody',{requestId});
+    const {createWorkBudget}=require('../src/main/sns/workBudget');
+    assert.deepEqual(JSON.parse(tiktok.decodedBody(body,createWorkBudget())),payload);
+    // This reserved host must be stopped by the session policy, before DNS.
+    await assert.rejects(wc.session.fetch('https://offline.invalid/probe'),/ERR_BLOCKED_BY_CLIENT/);
+    assert.equal(wc.isDevToolsOpened(),false);
+  }finally{
+    clearTimeout(timer);
+    dbg.removeListener('message',onMessage);
+    if(dbg.isAttached())dbg.detach();
+    assert.equal(dbg.isAttached(),false);
+    hidden.destroy();
+  }
+}
+
+function assertContrast({color,background}){
+  function luminance(rgb){
+    assert.match(rgb,/^rgb\(\d+, \d+, \d+\)$/);
+    const channels=rgb.match(/\d+/g).map(n=>Number(n)/255)
+      .map(c=>c<=0.04045?c/12.92:((c+0.055)/1.055)**2.4);
+    return channels[0]*0.2126+channels[1]*0.7152+channels[2]*0.0722;
+  }
+  const [light,dark]=[luminance(color),luminance(background)].sort((a,b)=>b-a);
+  assert.ok((light+0.05)/(dark+0.05)>=4.5);
+}
 
 app.whenReady().then(async()=>{
   const win=BrowserWindow.getAllWindows()[0];
@@ -98,7 +180,102 @@ app.whenReady().then(async()=>{
     throw Error('timeout');
   }
   const exec=script=>win.webContents.executeJavaScript(script);
+  const key=(keyCode,modifiers=[])=>{
+    for(const type of ['keyDown','keyUp'])win.webContents.sendInputEvent({type,keyCode,modifiers});
+  };
+  async function checkDialog(selector){
+    const expected=await exec(`(() => {
+      const d=document.querySelector(${JSON.stringify(selector)});
+      return d.open && document.getElementById(d.getAttribute('aria-labelledby'))?.textContent.trim();
+    })()`);
+    assert.ok(expected);
+    const dbg=win.webContents.debugger;
+    dbg.attach('1.3');
+    try{
+      const {root}=await dbg.sendCommand('DOM.getDocument');
+      const {nodeId}=await dbg.sendCommand('DOM.querySelector',{nodeId:root.nodeId,selector});
+      const {nodes}=await dbg.sendCommand('Accessibility.getPartialAXTree',{nodeId,fetchRelatives:false});
+      assert.ok(nodes.some(node=>node.role?.value==='dialog' && node.name?.value===expected));
+    }finally{dbg.detach();}
+  }
+  async function checkPicker(id,hint){
+    assert.equal(await exec(`(() => {
+      const field=document.getElementById('${id}'),picker=document.getElementById('${id}-picker');
+      const value=field.value,help=document.getElementById('${hint}');
+      picker.showPicker=()=>{throw Error('unavailable');};
+      try{
+        picker.previousElementSibling.click();
+        return field===document.activeElement && field.value===value && !help.hidden &&
+          help.textContent.includes('DD/MM/YYYY') && field.getAttribute('aria-describedby').includes(help.id);
+      }finally{delete picker.showPicker;}
+    })()`),true);
+  }
+  async function language(code){
+    await exec(`(() => {
+      const select=document.getElementById('language');
+      select.value='${code}';
+      select.dispatchEvent(new Event('change'));
+    })()`);
+    await until('document.documentElement.lang==='+JSON.stringify(code));
+  }
+  async function point(selector){
+    const pos=await exec(`(() => {
+      const node=document.querySelector(${JSON.stringify(selector)});
+      node.scrollIntoView({block:'center'});
+      const {x,y,width,height}=node.getBoundingClientRect();
+      return {x:Math.round(x+width/2),y:Math.round(y+height/2)};
+    })()`);
+    win.webContents.sendInputEvent({type:'mouseMove',...pos});
+    await until('document.querySelector('+JSON.stringify(selector)+').matches(":hover")');
+    return pos;
+  }
+  async function styles(selector,text=selector){
+    return exec(`(async()=>{
+      const el=document.querySelector(${JSON.stringify(selector)});
+      await new Promise(resolve=>requestAnimationFrame(resolve));
+      await Promise.all(el.getAnimations().map(animation=>animation.finished));
+      const s=getComputedStyle(el);
+      return {background:s.backgroundColor,color:getComputedStyle(document.querySelector(${JSON.stringify(text)})).color,
+        shadow:s.boxShadow,border:s.borderTopColor,opacity:s.opacity,outline:s.outlineStyle};
+    })()`);
+  }
+  async function checkPrimary(){
+    win.focus();
+    await until('document.hasFocus()');
+    win.webContents.sendInputEvent({type:'mouseMove',x:10,y:110});
+    await until('!document.querySelector("#update-all").matches(":hover")');
+    const normal=await styles('#update-all');
+    assert.equal(normal.background,'rgb(255, 0, 127)');
+    assert.equal(normal.color,'rgb(17, 17, 27)');
+    assertContrast(normal);
+    assert.equal((await styles('#backup-post-submit')).opacity,'0.5');
+    await exec('document.querySelector("#add").focus()');
+    key('Tab');
+    await until('document.activeElement.matches("#update-all:focus-visible")');
+    assert.equal((await styles('#update-all')).outline,'solid');
+    const pos=await point('#update-all');
+    const hover=await styles('#update-all');
+    assert.equal(hover.background,'rgb(255, 51, 152)');
+    assertContrast(hover);
+    win.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,...pos});
+    try{
+      await until('document.querySelector("#update-all").matches(":active")');
+      const pressed=await styles('#update-all');
+      assertContrast(pressed);
+      assert.equal(pressed.background,normal.background);
+      assert.match(pressed.shadow,/inset/);
+    }finally{
+      // Release outside the button so this probe cannot dispatch a backup.
+      win.webContents.sendInputEvent({type:'mouseMove',x:10,y:110,modifiers:['leftButtonDown']});
+      win.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,x:10,y:110});
+    }
+    assert.equal(await exec('sns.invoke("state").then(s=>s.job)'),null);
+  }
   try{
+    stage='cdp';
+    await checkHiddenCDP();
+    console.log('SNS smoke cdp passed');
+    stage='startup';
     await until('!!window.sns && document.getElementById("root")?.textContent.includes("SNSDownloader")');
     assert.equal(await exec('typeof require'),'undefined');
     const titlebar=await exec(`(() => {
@@ -129,14 +306,32 @@ app.whenReady().then(async()=>{
     assert.equal(titlebar.tabRegion,'no-drag');
     assert.equal(titlebar.languageRegion,'no-drag');
     assert.equal(titlebar.tabVisible,true);
+    assert.equal(await exec('getComputedStyle(document.querySelector("header")).paddingLeft'),'104px');
+    assert.equal(await exec('getComputedStyle(document.documentElement).backgroundColor'),'rgb(30, 30, 46)');
     await exec(`document.querySelector('#add').click();
       document.querySelector('#handle').value='Boss';
       document.querySelector('#account-form').elements.range.value='since';
       document.querySelector('#account-form').dispatchEvent(new Event('change'));
-      document.querySelector('#since').value='27/08/2024';
-      document.querySelector('#account-form').requestSubmit();`);
+      document.querySelector('#since').value='27/08/2024';`);
+    await checkDialog('#account-dialog');
+    await checkPicker('since','account-date-hint');
+    await exec('document.querySelector("#account-form").requestSubmit()');
     await until('document.querySelector("#targets").textContent.includes("@Boss")');
     assert.equal((await exec("sns.invoke('state')")).accounts[0].result,undefined);
+    await checkPrimary();
+    await exec('document.querySelector("#targets [data-action=edit]").focus()');
+    await language('en');
+    assert.equal(await exec('document.activeElement===document.querySelector("#targets [data-action=edit]")'),true);
+    await exec('document.activeElement.click()');
+    await checkDialog('#account-dialog');
+    await exec('document.querySelector("#account-form").requestSubmit()');
+    await until('!document.querySelector("#account-dialog").open');
+    await exec('document.querySelector("#targets [data-action=remove]").focus();document.activeElement.click()');
+    await checkDialog('#remove-dialog');
+    await language('zh-Hant');
+    assert.equal(await exec('document.activeElement.closest("dialog")?.id'),'remove-dialog');
+    key('Escape');
+    await until('document.activeElement===document.querySelector("#targets [data-action=remove]")');
     stage='login';
     const cookieFile=path.join(fixture,'fake-cookies.txt');
     safeStorage.isEncryptionAvailable=()=>true;
@@ -147,9 +342,14 @@ app.whenReady().then(async()=>{
     dialog.showOpenDialog=async()=>({canceled:false,filePaths:[cookieFile]});
     await exec('document.querySelector("[data-tab=settings]").click()');
     await until('document.querySelector("#logins section button")?.textContent==="貼上 X 登入資料"');
+    await exec('document.querySelector("#logins [data-focus-row=X] [data-action=login]").focus()');
+    await language('ja');
+    assert.equal(await exec('document.activeElement===document.querySelector("#logins [data-focus-row=X] [data-action=login]")'),true);
+    await language('zh-Hant');
     assert.ok(!(await exec('document.querySelector("#logins section").textContent')).includes('匯入 X Cookie'));
     const showPaste='[...document.querySelectorAll("#logins section:first-child button")].find(b=>b.textContent==="貼上 X 登入資料").click()';
     await exec(showPaste);
+    await checkDialog('#x-paste-dialog');
     assert.equal(await exec('document.querySelectorAll("#x-paste-dialog input[type=password]").length'),2);
     const cleared='![...document.querySelectorAll("#x-paste-dialog input")].some(input=>input.value)';
     await exec('document.querySelector("#x-auth-token").value="fixture-cancel";document.querySelector("#x-csrf-token").value="fixture-cancel";document.querySelector("#x-paste-cancel").click();');
@@ -190,8 +390,20 @@ app.whenReady().then(async()=>{
     assert.match(fs.readFileSync(archiveFile,'utf8'),/初次備份/);
     await until('!document.querySelector("#update-all").disabled');
     fs.writeFileSync(sample,row('修訂後嘅文字'));
+    rejectTerminal=true;
     await exec('document.querySelector("#update-all").click()');
+    await until('!document.getElementById("save-warning").hidden && !document.getElementById("retry-save").hidden');
+    assert.ok(saveFailures>0);
+    assert.equal(await exec('sns.invoke("state").then(s=>s.operation.kind)'),'storage-error');
+    assert.equal(await exec('document.getElementById("update-all").disabled'),true);
+    assert.match(await exec('document.getElementById("save-message").textContent'),/尚未儲存/);
+    const beforeRetry=enumerations;
+    rejectTerminal=false;
+    await exec('document.getElementById("retry-save").click()');
+    await until('document.getElementById("save-warning").hidden && !document.getElementById("update-all").disabled');
     await until('sns.invoke("state").then(s=>!s.job && s.accounts[0]?.result?.counts.versions===1)');
+    assert.equal(enumerations,beforeRetry);
+    assert.equal(JSON.parse(fs.readFileSync(stateFile)).operationV1,null);
     const {archive}=require('../src/main/sns/archive');
     const png=require('../tests/sns-fixtures').png();
     await archive({platform:'X',account:'Boss',accountId:'99',id:'123',date:'2024-08-26T00:00:00Z',text:'圖片樣本\n'+'長貼文內容\n'.repeat(120),kind:'post',
@@ -224,11 +436,29 @@ app.whenReady().then(async()=>{
     const openCard=()=>exec('document.querySelector("#library-grid .post-card").click()');
     const closeCard=()=>exec('document.querySelector("#close-post").click()');
 
+    const damaged=path.join(fixture,'SNSDownloader','X','SyntheticCorrupt','2024','01','broken');
+    fs.mkdirSync(damaged,{recursive:true});
+    fs.writeFileSync(path.join(damaged,'metadata.json'),'{',{flag:'wx'});
     await exec('document.querySelector("[data-tab=library]").click()');
     await until('document.querySelector("#library-result").textContent.includes("6 篇貼文")');
+    await until('!document.querySelector("#library-issues").hidden');
+    const warning=await exec('document.querySelector("#library-issues").textContent');
+    assert.match(warning,/記錄損壞 1/);
+    assert.doesNotMatch(warning,/SyntheticCorrupt|metadata\.json|archive-inconsistent/);
+    fs.rmSync(damaged,{recursive:true});
+    await exec('document.querySelector("#reload-library").click()');
+    await settled();
+    await until('document.querySelector("#library-issues").textContent.includes("記錄損壞 0")');
+    assert.match(await exec('document.querySelector("#library-issues").textContent'),/缺少檔案 2/);
     assert.deepEqual(await exec(`['from','to','since','until'].map(id=>document.getElementById(id).placeholder)`),
       Array(4).fill('DD/MM/YYYY'));
     await order('跨午夜混合媒體','最後一秒影片','修訂後嘅文字','圖片樣本','無日期純文字','媒體資料未取得');
+    await point('#library-grid .post-card');
+    const hovered=await styles('#library-grid .post-card','#library-grid .post-card-meta');
+    assert.equal(hovered.color,'rgb(205, 214, 244)');
+    assertContrast(hovered);
+    assert.match((await cards())[3],/ALT 未核實/);
+    assert.match((await cards())[5],/媒體缺失/);
     await until('Array.from(document.querySelectorAll("#library-grid img")).some(img=>img.naturalWidth===1)');
     await filter('library-sort','oldest');
     await order('圖片樣本','修訂後嘅文字','最後一秒影片','跨午夜混合媒體','無日期純文字','媒體資料未取得');
@@ -252,6 +482,7 @@ app.whenReady().then(async()=>{
     await filter('from','27/08/2024');
     await filter('to','27/08/2024');
     await order('最後一秒影片','修訂後嘅文字');
+    await checkPicker('to','library-date-hint');
     assert.equal(await exec(`(() => {
       const picker=document.querySelector('#to-picker');
       let selected;
@@ -289,6 +520,28 @@ app.whenReady().then(async()=>{
     await order('圖片樣本');
     await openCard();
     await until('document.querySelector("#post img")?.naturalWidth===1 && document.querySelector("#post .alt")?.textContent==="原始圖片 ALT"');
+    await checkDialog('#post-dialog');
+    const href=await exec('document.querySelector("#post img").src');
+    assert.match(href,/^sns-media:\/\/archive\/[a-f0-9]+$/);
+    const partial=await win.webContents.session.fetch(href,{headers:{Range:'bytes=0-7'}});
+    assert.equal(partial.status,206);
+    assert.equal(partial.headers.get('content-range'),'bytes 0-7/'+png.length);
+    assert.deepEqual(Buffer.from(await partial.arrayBuffer()),png.subarray(0,8));
+    const exportDir=path.join(fixture,'export');
+    fs.mkdirSync(exportDir);
+    const previousDialog=dialog.showOpenDialog;
+    dialog.showOpenDialog=async()=>({canceled:false,filePaths:[exportDir]});
+    try{
+      await exec('sns.invoke("copy",document.querySelector("#library-grid .post-card").dataset.postId,true)');
+      const names=fs.readdirSync(exportDir);
+      assert.equal(names.length,1);
+      const exported=path.join(exportDir,names[0]);
+      const data=JSON.parse(fs.readFileSync(path.join(exported,'metadata.json')));
+      assert.equal(data.id,'123');
+      assert.equal(data.markdownVersion,2);
+      assert.ok(fs.readFileSync(path.join(exported,'index.md'),'utf8').includes('圖片樣本'));
+      for(const item of data.media)assert.deepEqual(fs.readFileSync(path.join(exported,item.file)),png);
+    }finally{dialog.showOpenDialog=previousDialog;}
     assert.equal(await exec('document.querySelectorAll("#post img").length'),2);
     assert.doesNotMatch(await exec('document.querySelector("#post").textContent'),/ALT 未能確認/);
     const bottomButton=await exec(`(() => {
@@ -392,6 +645,20 @@ app.whenReady().then(async()=>{
       await exec('document.querySelector("#toggle-select-posts").click()');
       await until('!document.querySelector("#library-selection-bar").hidden');
       assert.equal(await exec('document.querySelectorAll("#library-grid .post-card-check").length'),3);
+      await exec('document.querySelector("#select-all-posts").click()');
+      assert.equal(await exec('document.querySelectorAll(".post-card.is-selected").length'),3);
+      const selectedCard=await styles('.post-card.is-selected');
+      assert.equal(selectedCard.border,'rgb(255, 0, 127)');
+      assertContrast(await styles('.post-card.is-selected .post-card-check'));
+      await exec(`(() => {
+        document.getElementById('clear-selected-posts').click();
+        const cards=document.querySelectorAll('#library-grid .post-card');
+        cards[0].click();
+        cards[2].dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}));
+      })()`);
+      assert.equal(await exec('document.querySelectorAll(".post-card.is-selected").length'),3);
+      await exec('document.getElementById("clear-selected-posts").click()');
+      assert.equal(await exec('document.querySelectorAll(".post-card.is-selected").length'),0);
       await exec(`Array.from(document.querySelectorAll('#library-grid .post-card')).filter(c=>c.textContent.includes('刪除樣本一')||c.textContent.includes('刪除樣本二')).forEach(c=>c.click())`);
       await until('document.querySelector("#library-selected-count").textContent.includes("2")');
       // Filtering out one selected post must automatically prune it from selection.
@@ -402,12 +669,26 @@ app.whenReady().then(async()=>{
       await count(3);
       await exec(`Array.from(document.querySelectorAll('#library-grid .post-card')).find(c=>c.textContent.includes('刪除樣本二')).click()`);
       await until('document.querySelector("#library-selected-count").textContent.includes("2")');
-      // Cancel confirmation must leave files untouched.
-      await exec('document.querySelector("#delete-selected-posts").click()');
-      await until('document.querySelector("#delete-posts-dialog").open && document.querySelector("#delete-posts-title").textContent.includes("2")');
-      await exec('document.querySelector("#delete-posts-cancel").click()');
-      await until('!document.querySelector("#delete-posts-dialog").open');
-      assert.equal(trashedFolders.length,0);
+      await assert.rejects(exec('sns.invoke("delete-posts",[document.querySelector("#library-grid .post-card").dataset.postId])'),/selection-expired/);
+      // Replay each canceled receipt before another selection can invalidate it.
+      for(const method of ['Enter','Escape','click']){
+        await exec('document.querySelector("#delete-selected-posts").focus();document.activeElement.click()');
+        await until('document.querySelector("#delete-posts-dialog").open && document.querySelector("#delete-posts-title").textContent.includes("2")');
+        assert.equal(await exec('document.activeElement.id'),'delete-posts-cancel');
+        const receipt=await exec('pendingDelete.receipt');
+        if(method==='Escape'){
+          await checkDialog('#delete-posts-dialog');
+          key('Tab');
+          await until('document.activeElement.id==="delete-posts-confirm"');
+          key('Tab',['shift']);
+          await until('document.activeElement.id==="delete-posts-cancel"');
+        }
+        if(method==='click')await exec('document.querySelector("#delete-posts-cancel").click()');
+        else key(method);
+        await until('!document.querySelector("#delete-posts-dialog").open && document.activeElement.id==="delete-selected-posts"');
+        await assert.rejects(exec('sns.invoke("delete-posts",'+JSON.stringify(receipt)+')'),/selection-expired/);
+        assert.equal(trashedFolders.length,0);
+      }
       // Confirm batch delete of 2 posts.
       await exec('document.querySelector("#delete-selected-posts").click()');
       await until('document.querySelector("#delete-posts-dialog").open');
@@ -444,8 +725,8 @@ app.whenReady().then(async()=>{
       await exec('document.querySelector("#post [data-post-delete]").click()');
       await until('document.querySelector("#delete-posts-dialog").open');
       await exec('document.querySelector("#delete-posts-confirm").click()');
-      await until('!document.querySelector("#delete-posts-dialog").open && document.querySelector("#notice").className==="warning"');
-      assert.match(await exec('document.querySelector("#notice").textContent'),/未能將貼文移至垃圾桶/);
+      await until('!document.querySelector("#delete-posts-dialog").open && document.querySelector("#post-notice.warning")?.getClientRects().length');
+      assert.match(await exec('document.querySelector("#post-notice").textContent'),/未能將貼文移至垃圾桶/);
       await closeCard();
       await count(8);
     }finally{
@@ -576,9 +857,9 @@ app.whenReady().then(async()=>{
       tweet_id:'1828419307900149793',author:{name:'Boss',id:'99'},content:'貼上連結備份',
       description:'相片 ALT',extension:'png',width:1,height:1,date:'2024-08-27 13:08:00'
     }]]));
-    const fixtureFetch=global.fetch;
+    const fixtureFetch=transport.safeRequest;
     let transfers=0;
-    global.fetch=async url=>{
+    transport.safeRequest=async url=>{
       assert.equal(String(url),'https://pbs.twimg.com/media/snsfixture.png?name=orig');
       transfers++;
 
@@ -598,7 +879,7 @@ app.whenReady().then(async()=>{
         await until('!document.querySelector("#backup-post-submit").disabled && sns.invoke("state").then(s=>!s.job)');
       }
       assert.equal(transfers,1,'The second manual backup must skip the saved image');
-    }finally{global.fetch=fixtureFetch;}
+    }finally{transport.safeRequest=fixtureFetch;}
     assert.match(fs.readFileSync(archiveFile,'utf8'),/貼上連結備份/);
     const linkedRecord=JSON.parse(fs.readFileSync(path.join(path.dirname(archiveFile),'metadata.json'),'utf8'));
     assert.ok(await require('../src/main/sns/archive').verified(path.dirname(archiveFile),linkedRecord.media[0]));
@@ -628,14 +909,11 @@ app.whenReady().then(async()=>{
       '.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture-session\n'+
       '.instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tfixture-csrf\n';
     fs.writeFileSync(cookieFile,igJar,{mode:0o600});
-    const xJar='# Netscape HTTP Cookie File\n'+
-      '.x.com\tTRUE\t/\tTRUE\t0\tauth_token\tfixture-paste\n'+
-      '.x.com\tTRUE\t/\tTRUE\t0\tct0\tfixture-csrf\n';
     const igBlob=Buffer.from('opaque-ig-fixture');
     safeStorage.encryptString=()=>igBlob;
     safeStorage.decryptString=blob=>blob.equals(igBlob)?igJar:xJar;
     let igScans=0;
-    global.fetch=async (url,options)=>{
+    transport.safeRequest=async (url,options)=>{
       const address=String(url);
       if(address==='https://www.instagram.com/'){
         return new Response('["DTSGInitialData",[],{"token":"fixture-page"}] ["LSD",[],{"token":"fixture-lsd"}] {"IG_USER_EIMU":"987"}');
@@ -733,9 +1011,9 @@ app.whenReady().then(async()=>{
     const outsideBefore=fs.readFileSync(outsideFile);
     const ids=async()=> (await scan(root)).filter(p=>p.accountId==='77').map(p=>p.id).sort();
     const beforeIds=await ids();
-    const oldFetch=global.fetch,originalRows=fs.readFileSync(sample);
+    const oldFetch=transport.safeRequest,originalRows=fs.readFileSync(sample);
     let retryTransfers=0,release;
-    global.fetch=async url=>{
+    transport.safeRequest=async url=>{
       retryTransfers++;
       assert.equal(String(url),'https://pbs.twimg.com/media/retry.png?name=orig');
       await new Promise(resolve=>{release=resolve;});
@@ -785,7 +1063,7 @@ app.whenReady().then(async()=>{
       assert.deepEqual(fs.readFileSync(outsideFile),outsideBefore);
     }finally{
       release?.();
-      global.fetch=oldFetch;
+      transport.safeRequest=oldFetch;
       fs.writeFileSync(sample,originalRows);
     }
     await exec("sns.invoke('save-account','X','range_example','2018-09-01','X:range_example','2018-09-30')");

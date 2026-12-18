@@ -107,7 +107,8 @@ test('a saved X image without ALT is skipped without counting an access limitati
   const kept=await archive(post,options);
   assert.equal(added.record.media[0].alt,'原始 ALT');
   assert.equal(kept.record.media[0].alt,'原始 ALT');
-  assert.match(await fs.readFile(index,'utf8'),/原始 ALT/);
+  assert.ok((await fs.readFile(index,'utf8')).includes('**ALT**\n\n```\n原始 ALT\n```'));
+  assert.equal(kept.record.markdownVersion,2);
   assert.equal((await archive({...post,expected:2},options)).counts.limited,1);
 });
 
@@ -189,7 +190,7 @@ test('gallery-dl version check enforces >= 1.32.22 for X routes', async () => {
 
   const ok = await ensureXGalleryDlVersion(undefined, async (name, args) => {
     assert.equal(name,'gallery-dl');
-    assert.deepEqual(args,['--version']);
+    assert.deepEqual(args,['--config-ignore','--version']);
     return { stdout: '1.32.22\n', stderr: '' };
   });
   assert.equal(ok,'1.32.22');
@@ -240,7 +241,7 @@ test('gallery-dl version cache caches valid builds and invalidates on in-place e
 test('enumerate preserves normalized posts and structured errors on non-zero exit', async () => {
   const rows=[[2,{tweet_id:'501',author:{name:'Example',id:'77'},user:{id:'77'},content:'Saved before 429',
     date:'2026-11-01 00:00:00'}],[-1,{error:'AbortExtraction',message:'Rate limit exceeded'}]];
-  const runner=(_name,args,signal,timeout,env,stream)=>args[0]==='--version'?{stdout:'1.32.22'}:
+  const runner=(_name,args,signal,timeout,env,stream)=>args.includes('--version')?{stdout:'1.32.22'}:
     require('../src/main/sns/sources').runFileStream(process.execPath,
       ['-e','process.stdout.write(process.argv[1]);process.exitCode=1',JSON.stringify(rows)],{signal,timeout,...stream});
   const result=await enumerate({platform:'X',handle:'Example'},'posts','https://x.com/Example/tweets',null,undefined,false,runner);

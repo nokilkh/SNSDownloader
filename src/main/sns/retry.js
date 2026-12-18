@@ -92,6 +92,11 @@ function retrySnapshot(post,prior,entry){
     contentMissing:entry.refreshContent && post.contentMissing},allowed};
 }
 
+function invalidateRetryCache(cache,accounts,changes){
+  const affected=new Set(changes.filter(c=>c.activeRoot).map(c=>c.accountId));
+  for(const row of accounts)if(row.platform==='X' && affected.has(row.accountId))cache.delete(row.key);
+}
+
 function retryState(account,summary){
   const result=account.result;
   if(!summary && !result?.rangeChanged){
@@ -111,4 +116,4 @@ function retryState(account,summary){
   return {...account,retrySummary,canRetry:Object.values(retrySummary).some(v=>v>0)};
 }
 
-module.exports={buildRetryPlan,retrySnapshot,retryState};
+module.exports={invalidateRetryCache,buildRetryPlan,retrySnapshot,retryState};

@@ -20,6 +20,10 @@
   <select id="language"><option value="zh-Hant">繁體中文</option><option value="en">English</option><option value="ja">日本語</option></select>
 </header>
 <main>
+  <div id="save-warning" class="warning" role="alert" hidden>
+    <span id="save-message"></span>
+    <button type="button" id="retry-save" data-t>重試儲存</button>
+  </div>
   <p id="notice" role="status" hidden></p>
   <section id="accounts" class="page">
     <div class="heading">
@@ -55,13 +59,14 @@
         <label class="library-search"><span data-t>搜尋貼文文字或 ALT</span><input id="search" type="search"></label>
         <div class="date-field">
           <label for="from" data-t>開始日期</label>
-          <div class="date-control"><input id="from" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="library-empty"></div>
+          <div class="date-control"><input id="from" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="library-empty library-date-hint"></div>
         </div>
         <div class="date-field">
           <label for="to" data-t>結束日期</label>
-          <div class="date-control"><input id="to" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="library-empty"></div>
+          <div class="date-control"><input id="to" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="library-empty library-date-hint"></div>
         </div>
       </div>
+      <p id="library-date-hint" class="hint" role="status" hidden data-t>未能開啟日曆。請手動輸入日期，格式為 DD/MM/YYYY。</p>
       <div class="library-options">
         <div class="library-types" role="group" aria-labelledby="library-types-label">
           <span id="library-types-label" data-t>分類</span>
@@ -92,6 +97,7 @@
       <p id="library-result" role="status"></p>
       <span class="hint" data-t>香港時間 UTC+08:00</span>
     </div>
+    <p id="library-issues" class="warning" role="alert" hidden></p>
     <p id="library-empty" class="panel hint" hidden></p>
     <div id="library-grid" class="library-grid"></div>
     <div class="library-more"><button id="library-more" type="button" data-t hidden>顯示更多貼文</button></div>
@@ -102,7 +108,7 @@
     <div class="panel inline"><div><h2 data-t>備份儲存位置</h2><div id="settings-root" class="path"></div><p data-t>更換位置只影響新下載，舊檔案保留在原位。</p></div><button id="settings-folder" data-t>更改位置</button></div>
   </section>
 </main>
-<dialog id="account-dialog">
+<dialog id="account-dialog" aria-labelledby="form-title">
   <form id="account-form">
     <h2 id="form-title" data-t>新增備份帳戶</h2>
     <fieldset><legend data-t>平台</legend><div id="form-platform" class="segments">
@@ -116,13 +122,14 @@
       <div id="backup-dates" class="actions" hidden>
         <div class="date-field" id="since-field" hidden>
           <label for="since" class="hint" data-t>開始日期</label>
-          <div class="date-control"><input id="since" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="form-error" disabled></div>
+          <div class="date-control"><input id="since" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="form-error account-date-hint" disabled></div>
         </div>
         <div class="date-field" id="until-field" hidden>
           <label for="until" class="hint" data-t>結束日期</label>
-          <div class="date-control"><input id="until" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="form-error" disabled></div>
+          <div class="date-control"><input id="until" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="form-error account-date-hint" disabled></div>
         </div>
       </div>
+      <p id="account-date-hint" class="hint" role="status" hidden data-t>未能開啟日曆。請手動輸入日期，格式為 DD/MM/YYYY。</p>
       <p id="since-hint" class="hint" data-t hidden>包含所選當日，香港時間 00:00 起。</p>
       <p id="between-hint" class="hint" data-t hidden>按香港時間計算，開始與結束日期皆包含當日。</p>
     </fieldset>
@@ -147,21 +154,24 @@
   </form>
 </dialog>
 <dialog id="post-dialog" aria-labelledby="post-title">
-  <div class="post-dialog-bar"><button id="close-post" type="button" autofocus data-t>返回貼文列表</button></div>
+  <div class="post-dialog-bar">
+    <button id="close-post" type="button" autofocus data-t>返回貼文列表</button>
+    <span id="post-notice" role="status" hidden></span>
+  </div>
   <article id="post" tabindex="0"></article>
 </dialog>
-<dialog id="remove-dialog">
-  <h2 data-t>移出備份清單？</h2><p id="remove-name"></p><p data-t>已下載內容、舊版本與登入資料將會保留。</p>
+<dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-name">
+  <h2 id="remove-title" data-t>移出備份清單？</h2><p id="remove-name"></p><p data-t>已下載內容、舊版本與登入資料將會保留。</p>
   <div class="actions"><button id="remove-confirm" data-t>移出清單，保留檔案</button><button id="remove-cancel" data-t>取消</button></div>
 </dialog>
-<dialog id="delete-posts-dialog" aria-labelledby="delete-posts-title">
+<dialog id="delete-posts-dialog" aria-labelledby="delete-posts-title" aria-describedby="delete-posts-target">
   <h2 id="delete-posts-title"></h2>
   <p id="delete-posts-target"></p>
   <p data-t>貼文資料夾與其中的媒體檔案將會移至系統垃圾桶，可於系統垃圾桶還原。</p>
   <p class="hint" data-t>若貼文仍在帳戶備份範圍內，下次更新可能會重新下載。</p>
   <div class="actions">
     <button id="delete-posts-confirm" type="button" class="danger-solid" data-t>移至垃圾桶</button>
-    <button id="delete-posts-cancel" type="button" data-t>取消</button>
+    <button id="delete-posts-cancel" type="button" autofocus data-t>取消</button>
   </div>
 </dialog>
 <template id="date-picker-template">

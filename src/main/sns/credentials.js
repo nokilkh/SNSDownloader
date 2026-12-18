@@ -5,34 +5,49 @@ const {sites}=require('./sources');
 const {createAuthTemp}=require('./authTemp');
 const {sessionSnapshot,hasVerifiedAccess,accessStatus}=require('./login');
 
-async function withCredentialFile(content,fn,{signal,writable=false,registry}={}) {
+async function withCredentialFile(content,fn,{signal,writable=false,registry,validate=()=>{}}={}) {
   signal?.throwIfAborted();
   if(!content)return fn(null);
   if(!registry){
     // Standalone use. The app always supplies its shutdown registry.
-    const root=await fs.promises.mkdtemp(path.join(require('node:os').tmpdir(),'sns-credentials-'));
+    const root=path.join(require('node:os').tmpdir(),'sns-credentials-'+randomUUID());
     const local=createAuthTemp(root);
-    try{return await withCredentialFile(content,fn,{signal,writable,registry:local});}
+    try{return await withCredentialFile(content,fn,{signal,writable,registry:local,validate});}
     finally{
       await local.drain();
-      await fs.promises.rmdir(root).catch(()=>{throw Error('storage');});
+      await fs.promises.rmdir(root).catch(error=>{if(error.code!=='ENOENT')throw Error('storage');});
     }
   }
   // Never share a file, even for a reader. A writer may replace its inode.
   return registry.withJar(content,file=>{
     signal?.throwIfAborted();
+    validate();
     return fn(file);
-  },{writable});
+  },{writable,validate});
 }
 
-function createCredentialProvider(getContent,{signal,registry}={}) {
+function createCredentialProvider(getContent,{signal,registry,platform,isCurrent=()=>true,
+  validateSession=sessionSnapshot,now=()=>Date.now()/1000}={}) {
   let snapshot;
-  function use(fn,writable) {
+  function validate(){
     signal?.throwIfAborted();
+    if(!isCurrent())throw Object.assign(Error('aborted'),{code:'aborted',name:'AbortError'});
     snapshot ??= getContent() || '';
-    return withCredentialFile(snapshot,fn,{signal,writable,registry});
+    if(!snapshot || !platform)return snapshot;
+    const session=validateSession(platform,snapshot,now());
+    if(!session?.content){
+      const code=session?.status==='expired'?'expired':'unverified';
+      throw Object.assign(Error(code),{code});
+    }
+    return session.content;
   }
-  return {withReadOnlyFile:fn=>use(fn,false),withWritableFile:fn=>use(fn,true)};
+  async function use(fn,writable) {
+    const content=validate();
+    return withCredentialFile(content,fn,{signal,writable,registry,validate:()=>{
+      if(validate()!==content)throw Object.assign(Error('expired'),{code:'expired'});
+    }});
+  }
+  return {platform,validate,withReadOnlyFile:fn=>use(fn,false),withWritableFile:fn=>use(fn,true)};
 }
 
 // Electron Store here uses default UTF-8 JSON and reads the file on every get.
@@ -40,6 +55,19 @@ function createCredentialProvider(getContent,{signal,registry}={}) {
 // settings writes. Never fall back to a truncating write, even for EXDEV.
 function commitCredential(store,platform,blob,expected,io=fs) {
   if(!Object.hasOwn(sites,platform))throw Error('invalid-account');
+  commitSettings(store,latest=>{
+    if(latest.credentials?.[platform]!==expected)throw Error('stale');
+    latest.credentials={...latest.credentials};
+    if(blob===undefined)delete latest.credentials[platform];
+    else latest.credentials[platform]=blob;
+  },'credential-save-failed',io);
+}
+
+function writeOperationState(store,fields){
+  commitSettings(store,latest=>Object.assign(latest,fields),'storage',fs);
+}
+
+function commitSettings(store,update,errorCode,io){
   const file=store.path;
   const temp=path.join(path.dirname(file),'.sns-settings-'+randomUUID()+'.tmp');
   const read=()=>{
@@ -50,10 +78,8 @@ function commitCredential(store,platform,blob,expected,io=fs) {
   try {
     const original=read();
     const latest=original===null?{}:JSON.parse(original);
-    if(latest.credentials?.[platform]!==expected)throw Error('stale');
-    latest.credentials={...latest.credentials};
-    if(blob===undefined)delete latest.credentials[platform];
-    else latest.credentials[platform]=blob;
+    if(!latest || typeof latest!=='object' || Array.isArray(latest))throw Error('storage');
+    update(latest);
     fd=io.openSync(temp,'wx',0o600);
     created=true;
     io.writeFileSync(fd,JSON.stringify(latest,null,'\t'));
@@ -71,7 +97,7 @@ function commitCredential(store,platform,blob,expected,io=fs) {
         try{io.fsyncSync(dir);}finally{io.closeSync(dir);}
       } catch {}
     }
-  } catch {throw Error('credential-save-failed');}
+  } catch {throw Error(errorCode);}
   finally {
     if(fd!==undefined)try{io.closeSync(fd);}catch{}
     if(created)try{io.unlinkSync(temp);}catch{}
@@ -111,4 +137,4 @@ async function validateAndReplaceLogin(platform,candidate,{
   }
 }
 
-module.exports={withCredentialFile,createCredentialProvider,validateAndReplaceLogin,commitCredential};
+module.exports={withCredentialFile,createCredentialProvider,validateAndReplaceLogin,commitCredential,writeOperationState};

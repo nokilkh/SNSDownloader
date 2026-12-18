@@ -8,5 +8,29 @@
     "sha256": "93b935caee40296ce1d0a0498bd8cd711d9da77502e7c213bef2db6e1a9655b7",
     "licenseSha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
     "verification": "candidate"
+  },
+  "ytDlp": {
+    "version": "2026.08.19",
+    "architecture": "x64",
+    "file": "yt-dlp.exe",
+    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp.exe",
+    "bytes": 17840399,
+    "sha256": "66674953fe251b89f4d08c5f0e35e0728679bd67ab3d7d05c0562af101dd3e7a"
+  },
+  "deno": {
+    "version": "v2.9.7",
+    "architecture": "x64",
+    "file": "deno-x86_64-pc-windows-msvc.zip",
+    "url": "https://github.com/denoland/deno/releases/download/v2.9.7/deno-x86_64-pc-windows-msvc.zip",
+    "bytes": 42630221,
+    "sha256": "a0c3101b4158d1dfb7d6a78a7bf0f3de80c96bb423c152beec8beb22786f2238"
+  },
+  "ffmpeg": {
+    "tag": "autobuild-2026-11-30-12-45",
+    "architecture": "x64",
+    "file": "ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1.zip",
+    "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1.zip",
+    "bytes": 204967991,
+    "sha256": "9eed0a1d7afe36f2ecb44c03104a545c62ef87cc017f7d862ea18bffe0204a14"
   }
 }

@@ -59,3 +59,36 @@ test('legacy issues with no metadata cannot silently certify a month or leak the
   assert.deepEqual(state.value.xHistory.complete,[]);
   assert.doesNotMatch(JSON.stringify(state.value),/https/);
 });
+
+test('pending invalidations mask legacy proof even when the affected day still has a second verified post',()=>{
+  const {planCoverageInvalidation,recoverCoverageInvalidations}=require('../src/main/sns/coverage');
+  const key=coverageIdentity(root,account,id);
+  const store=new Map([['xHistoryHK.'+key,[[10,15]]]]);
+  const snap={platform:'X',account:'example',accountFolder:'old__'+id,accountId:id,calendarDay:11,
+    rootIdentity:root,postId:'33',exportId:'test'};
+  const changes=planCoverageInvalidation([snap],{root,accounts:[{...account,accountId:id}]});
+  store.set('coverageInvalidationV1',{version:1,changes});
+  const read=()=>readCoverage(store,root,account,id,{verifiedDays:[10,11,12]}).value;
+  assert.deepEqual(read().xHistory,{searched:[[10,15]],complete:[[10,11],[12,13]]});
+  recoverCoverageInvalidations(store);
+  assert.deepEqual(read().xHistory.searched,[[10,15]]);
+  assert.deepEqual(read().xHistory.complete,[[10,11],[12,13]]);
+  assert.equal(read().xHistory.complete.some(([a,b])=>a<=11 && 11<b),false);
+  assert.deepEqual(store.get('xHistoryHK.'+key),[[10,15]]);
+  assert.equal(store.get('coverageInvalidationV1'),null);
+});
+
+test('unknown dates reopen the bound history, mismatched root and non-X snapshots are ignored',()=>{
+  const {invalidateDeletedCoverage,planCoverageInvalidation}=require('../src/main/sns/coverage');
+  const previous={accountId:id,verifiedRange:{},scopes:{posts:{state:'verified'}},
+    pending:[{key:'X:'+id+':1'},{key:'X:'+id+':2'}],xHistory:{complete:[[10,20]],searched:[[1,20]]}};
+  const change={accountId:id,day:null,postKey:'X:'+id+':1'};
+  const after=invalidateDeletedCoverage(previous,[change]);
+  assert.deepEqual(after.xHistory,{complete:[],searched:[[1,20]]});
+  assert.deepEqual(after.pending,[{key:'X:'+id+':2'}]);
+  assert.deepEqual(previous.xHistory.complete,[[10,20]]);
+  const snap={platform:'X',accountId:id,account:'example',postId:'1',rootIdentity:root};
+  for(const patch of [{platform:'IG'},{rootIdentity:{...root,ino:9}},{accountId:null}]){
+    assert.deepEqual(planCoverageInvalidation([{...snap,...patch}],{root,accounts:[]}),[]);
+  }
+});

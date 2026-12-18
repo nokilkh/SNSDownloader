@@ -137,6 +137,7 @@ test('creatorPosts rejects legacy cutoff and does not pass a date stop to the pl
   assert.equal(res.cutoff,true);
 });
 
+const {actor,emitPage,mockDebugger,listing:cdpListing}=require('./fixtures/tiktok-cdp');
 const {classifyListingResponse,webPosts}=require('../src/main/sns/tiktokWeb');
 test('TikTok listing HTTP responses and empty bodies have distinct reasons',()=>{
   for(const [status,reason] of [[200,null],[401,'access'],[403,'forbidden'],[429,'rate-limit'],[408,'network'],
@@ -153,31 +154,25 @@ test('an isolated TikTok probe verifies the viewer before the target, rejecting 
   for(const [status,body,expected] of [[200,'<html/>','unverified'],[429,'','rate-limit'],[200,html,null]]){
     const calls=[];
     const session=Object.assign(new EventEmitter(),{
-      setPermissionRequestHandler(){},setPermissionCheckHandler(){},
+      webRequest:{onBeforeRequest(){}},setPermissionRequestHandler(){},setPermissionCheckHandler(){},
       cookies:{set:async cookie=>calls.push(cookie.name)},
       fetch:async(url,options)=>{
         calls.push(url);
         assert.equal(options.redirect,'manual');
         assert.equal(options.credentials,'include');
-        return {status,url,text:async()=>body};
+        return {status,url,body:new Response(body).body};
       },
       clearStorageData:()=>calls.push('clear')
     });
     const target={...item,imagePost:{images:[item.imagePost.images[0]]}};
-    const dbg=Object.assign(new EventEmitter(),{
-      attach(){},detach(){},isAttached:()=>true,sendCommand:async()=>({
-        body:JSON.stringify({itemList:[target],statusCode:0,hasMore:false})
-      })
-    });
+    const dbg=mockDebugger(()=>({body:JSON.stringify({itemList:[target],statusCode:0,hasMore:false})}));
     class Window extends EventEmitter{
       isDestroyed(){return this.closed;}
       destroy(){this.closed=true;this.emit('closed');}
-      webContents=Object.assign(new EventEmitter(),{session,debugger:dbg,setWindowOpenHandler(){},async loadURL(url){
+      webContents=Object.assign(new EventEmitter(),{session,debugger:dbg,setWindowOpenHandler(){},async executeJavaScriptInIsolatedWorld(){return actor;},async loadURL(url){
         if(url==='about:blank')return;
         calls.push(url);
-        dbg.emit('message',null,'Network.responseReceived',{requestId:'a',
-          response:{status:200,url:'https://www.tiktok.com/api/post/item_list/'}});
-        dbg.emit('message',null,'Network.loadingFinished',{requestId:'a'});
+        emitPage(dbg);
       }});
     }
     const result=await webPosts(account,tikJar(),new AbortController().signal,{BrowserWindow:Window,probe:true});
@@ -191,22 +186,19 @@ test('an isolated TikTok probe verifies the viewer before the target, rejecting 
 
 test('Web listing ignores unrelated responses, preserves content before 429 and releases debugger',async()=>{
   const {EventEmitter}=require('node:events');
-  const dbg=new EventEmitter(),session=new EventEmitter();
+  const dbg=mockDebugger(()=>({body:JSON.stringify({...page,cursor:'20'})})),session=new EventEmitter();
   let detached=false,destroyed=false;
+  session.webRequest={onBeforeRequest(){}};
   session.setPermissionRequestHandler=session.setPermissionCheckHandler=()=>{};
-  Object.assign(dbg,{attach(){},isAttached:()=>true,detach(){detached=true;},
-    sendCommand:async()=>({body:JSON.stringify({...page,cursor:'next'})})});
-  const response=(status,url)=>dbg.emit('message',null,'Network.responseReceived',{requestId:'a',response:{url,status}});
-  const url='https://www.tiktok.com/api/post/item_list/';
+  dbg.detach=()=>{detached=true;};
   class Window extends EventEmitter{
     isDestroyed(){return destroyed;}
     destroy(){destroyed=true;}
-    webContents=Object.assign(new EventEmitter(),{session,debugger:dbg,setWindowOpenHandler(){},async loadURL(address){
+    webContents=Object.assign(new EventEmitter(),{session,debugger:dbg,setWindowOpenHandler(){},async executeJavaScriptInIsolatedWorld(){return actor;},async loadURL(address){
       if(address==='about:blank')return;
-      response(403,'https://www.tiktok.com/ad/');
-      response(200,url);
-      dbg.emit('message',null,'Network.loadingFinished',{requestId:'a'});
-      response(429,url+'?cursor=next');
+      dbg.emit('message',null,'Network.responseReceived',{requestId:'ad',response:{url:'https://www.tiktok.com/ad/',status:403}});
+      emitPage(dbg);
+      emitPage(dbg,{requestId:'b',cursor:'20',status:429});
     }});
   }
   const result=await webPosts(account,null,new AbortController().signal,{BrowserWindow:Window});
@@ -222,13 +214,14 @@ test('TikTok Web abort detaches and removes listeners before destroying the isol
   const {EventEmitter}=require('node:events');
   const controller=new AbortController();
   const session=new EventEmitter(),dbg=new EventEmitter();
+  session.webRequest={onBeforeRequest(){}};
   session.setPermissionRequestHandler=session.setPermissionCheckHandler=()=>{};
   const events=[];
   Object.assign(dbg,{attach(){},isAttached:()=>true,detach(){events.push('detach');},sendCommand:async()=>{}});
   class Window extends EventEmitter{
     isDestroyed(){return events.includes('destroy');}
     destroy(){events.push('destroy');}
-    webContents=Object.assign(new EventEmitter(),{session,debugger:dbg,setWindowOpenHandler(){},async loadURL(url){
+    webContents=Object.assign(new EventEmitter(),{session,debugger:dbg,setWindowOpenHandler(){},async executeJavaScriptInIsolatedWorld(){return actor;},async loadURL(url){
       if(url!=='about:blank')controller.abort();
     }});
   }
@@ -236,4 +229,68 @@ test('TikTok Web abort detaches and removes listeners before destroying the isol
   assert.deepEqual(events,['detach','destroy']);
   assert.equal(dbg.listenerCount('message'),0);
   assert.equal(session.listenerCount('will-download'),0);
+});
+
+test('Creator empty requires an actual API call and rechecks the handle once after a cached result',async()=>{
+  const marker={requested:true,operation:'creator',emptyPage:true,last:true,handle:'sample',
+    secUid:actor.secUid,accountId:'100',pages:1,cursor:123};
+  for(const change of [{},{requested:false},{operation:'other'},{cursor:null},{handle:'other'},{accountId:'50'},null]){
+    let calls=0;
+    const result=await creatorPosts({...account,accountId:'100',secUid:'MS4wLjABAAAAstale'},
+      new AbortController().signal,{runner:async(_,args,_signal,_timeout,_env,{onRecord})=>{
+        if(++calls===1)onRecord({...marker,accountId:null,secUid:'MS4wLjABAAAAstale'});
+        else if(change)onRecord({...marker,...change});
+      }});
+    assert.equal(calls,2);
+    assert.equal(result.coverage.state,change && !Object.keys(change).length?'empty':'unverified');
+  }
+  let requests=0;
+  const limited=await creatorPosts({...account,secUid:actor.secUid},new AbortController().signal,{
+    runner:async()=>{requests++;return {rateLimited:true};}});
+  assert.equal(requests,1);
+  assert.ok(limited.errors.includes('rate-limit'));
+});
+
+test('empty CDP response needs target profile, frame, loader, request ID, cursor and strict status',async()=>{
+  assert.equal((await cdpListing()).coverage.state,'empty');
+  for(const options of [
+    {target:{...actor,id:'101'}},{target:{...actor,handle:'viewer'}},{target:{...actor,secUid:'MS4wLjABAAAAother'}},
+    ...[{skipRequest:true},{cursor:'20'},{responseId:'other'},{request:{documentURL:'https://www.tiktok.com/@other'}},
+      {response:{loaderId:'other'}},{request:{frameId:'child'}},{size:null}].map(p=>({pages:[p]})),
+    ...[{},{statusCode:false},{statusCode:0,hasMore:0}].map(fields=>({results:{a:{itemList:[],hasMore:false,...fields}}}))
+  ])assert.equal((await cdpListing(options)).coverage.state,'unverified');
+});
+
+test('CDP cursor chain is committed in request order, with at most two body reads',async()=>{
+  let active=0,peak=0;
+  const result=await cdpListing({
+    pages:['0','10','20'].map(cursor=>({cursor,requestId:cursor})),
+    read:async cursor=>{
+      peak=Math.max(peak,++active);
+      await new Promise(resolve=>setTimeout(resolve,cursor==='0'?15:1));
+      active--;
+      return {body:JSON.stringify({itemList:[],statusCode:0,hasMore:cursor!=='20',cursor:String(Number(cursor)+10)})};
+    }
+  });
+  assert.equal(peak,2);
+  assert.equal(result.coverage.state,'empty');
+  assert.equal(result.coverage.pages,3);
+});
+
+test('a faster second CDP response cannot spend the first page’s remaining byte budget',async()=>{
+  const first=JSON.stringify({...page,cursor:'20',itemList:[{...item,imagePost:{images:item.imagePost.images.slice(0,1)}}]});
+  const budget=require('../src/main/sns/workBudget').createWorkBudget({decoded:Buffer.byteLength(first)});
+  const calls=[];
+  const result=await cdpListing({
+    pages:['0','20','40'].map(cursor=>({cursor,requestId:cursor})),
+    options:{budget},read:async cursor=>{
+      calls.push(cursor);
+      if(cursor==='0')await new Promise(resolve=>setTimeout(resolve,15));
+      return {body:cursor==='0'?first:JSON.stringify({itemList:[],statusCode:0,hasMore:false})};
+    }
+  });
+  assert.equal(result.posts.length,1);
+  assert.equal(result.coverage.state,'partial');
+  assert.ok(budget.limited);
+  assert.deepEqual(calls,['0','20']);
 });

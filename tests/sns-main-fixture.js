@@ -16,28 +16,48 @@ const from='2026-06-01',through='2026-06-30';
 async function fixture(t,options={}){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'sns-main-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const db=new Map([['root',root],['credentials.X','AA=='],['credentials.IG','AA==']]);
+  const db=new Map([['root',root],['credentials.X','AA=='],['credentials.IG','AQ==']]);
   const handlers=new Map(),dialogs=[],waits=[],protocols=new Map();
   const wc={on(){},send(){},setWindowOpenHandler(){},mainFrame:{}};
   const events=new Map();
-  let menu,quits=0;
+  let menu,preferences,quits=0,stores=0;
+  const windowActions=[];
   const electron={
     shell:{trashItem:folder=>options.trashItem(folder),...options.shell},
     clipboard:{readText:()=>post.url},
-    app:{getPath:()=>root,on:(name,handler)=>events.set(name,handler),quit:()=>quits++,whenReady:()=>Promise.resolve(),isPackaged:true},
+    app:{requestSingleInstanceLock:()=>options.lock??true,getPath:()=>root,on:(name,handler)=>events.set(name,handler),quit:()=>quits++,whenReady:()=>Promise.resolve(),isPackaged:true},
     ipcMain:{handle:(name,cb)=>handlers.set(name,cb)},
     protocol:{registerSchemesAsPrivileged(){},handle:(scheme,cb)=>protocols.set(scheme,cb)},net:options.net,
     Menu:{buildFromTemplate:items=>menu=items,setApplicationMenu(){}},
     safeStorage:{isEncryptionAvailable:()=>true,
-      decryptString:()=>require('../src/main/sns/login').pastedXSnapshot('synthetic','fixture'),
-      encryptString:()=>Buffer.from('opaque-fixture'),...options.safeStorage},
-    dialog:{showOpenDialog:()=>options.choose(),showMessageBox:async(_win,options)=>{dialogs.push(options);}},
-    BrowserWindow:class {webContents=wc;isDestroyed(){return false;}loadFile(){}}
+      decryptString:blob=>{
+        const platform=['X','IG','TikTok'][blob[0]];
+        const {host,loginCookies}=require('../src/main/sns/sources').sites[platform];
+        return require('../src/main/sns/login').loginSnapshot(loginCookies.map(name=>({
+          domain:'.'+host,path:'/',secure:true,name,value:'synthetic'
+        })),platform);
+      },
+      encryptString:content=>{
+        const {sessionSnapshot}=require('../src/main/sns/login');
+        const id=['X','IG','TikTok'].findIndex(platform=>sessionSnapshot(platform,content).content);
+        assert.notEqual(id,-1);
+        return Buffer.from([id,1]);
+      },...options.safeStorage},
+    dialog:{showSaveDialog:()=>options.save(),showOpenDialog:()=>options.choose(),showMessageBox:async(...args)=>{dialogs.push(args.at(-1));}},
+    BrowserWindow:class {webContents=wc;
+      constructor(options){preferences=options.webPreferences;}
+      isMinimized(){return Boolean(options.minimized);}
+      restore(){windowActions.push('restore');}
+      show(){windowActions.push('show');}
+      focus(){windowActions.push('focus');}
+      isDestroyed(){return false;}loadFile(){}}
   };
   class Store {
+    constructor(){stores++;}
     has(key){return db.has(key);}
-    get(key,fallback){return structuredClone(db.has(key)?db.get(key):fallback);}
+    get(key,fallback){options.beforeGet?.(key);return structuredClone(db.has(key)?db.get(key):fallback);}
     set(key,value){
+      options.beforeSet?.(key,value);
       if(options.failCoverage && key.startsWith('backupCoverageV1.'))throw Error('fixture error');
       db.set(key,structuredClone(value));
     }
@@ -48,8 +68,11 @@ async function fixture(t,options={}){
   function boot(){
     const modules={
       electron,'electron-store':Store,
+      './authTemp':options.authTemp,
       './remoteWindow':{...local('./remoteWindow'),verifyXViewer:async()=>false,...options.remote},
-      './credentials':{...local('./credentials'),commitCredential:(_store,platform,blob,previous)=>{
+      './credentials':{...local('./credentials'),writeOperationState:(store,fields)=>{
+        for(const [key,value] of Object.entries(fields))store.set(key,value);
+      },commitCredential:(_store,platform,blob,previous)=>{
         const key='credentials.'+platform;
         assert.equal(db.get(key),previous);
         if(blob===undefined)db.delete(key);
@@ -74,8 +97,10 @@ async function fixture(t,options={}){
   await delay(0);
   const call=(name,...args)=>handlers.get('sns:'+name)({sender:wc,senderFrame:wc.mainFrame},...args);
   const state=()=>call('state');
+  const selection=({generation,queryId,records},ids=records.map(r=>r.exportId))=>
+    call('library-selection',{generation,queryId,mode:'explicit',ids,count:ids.length});
   async function until(done){
-    for(let i=0;i<500;i++){
+    for(let i=0;i<(process.platform==='win32'?6000:500);i++){
       if(done(state()))return;
       await delay(5);
     }
@@ -86,8 +111,9 @@ async function fixture(t,options={}){
     await until(s=>!s.job);
     return state().accounts[0].result;
   };
-  return {root,db,call,state,until,update,dialogs,waits,boot,
-    media:href=>protocols.get('sns-media')(new Request(href)),
+  return {root,db,call,state,selection,until,update,dialogs,waits,boot,menu,preferences,
+    stores:()=>stores,windowActions,secondInstance:()=>events.get('second-instance')?.(),
+    media:(href,init)=>protocols.get('sns-media')(new Request(href,init)),
     importIG:()=>menu.find(item=>item.submenu).submenu[0].submenu[0].click(),
     copied:()=>menu.find(item=>item.submenu).submenu[1].click(),
     beforeQuit:event=>events.get('before-quit')(event),quits:()=>quits,

@@ -65,8 +65,12 @@ async function sha256(file){
 }
 async function inspectGalleryDlCapabilities(executable,{signal,runner,version}={}){
   runner ||= require('./sources').command;
-  const invoke=async args=>(await runner(executable,args,signal,20000,{PYTHONDONTWRITEBYTECODE:'1'})).stdout;
-  version ||= (await invoke(['--version'])).trim();
+  async function invoke(args){
+    const result=await runner(executable,args,signal,20000);
+    if(result.rateLimited || result.stderrTruncated)throw Object.assign(Error('unverified'),{rateLimited:result.rateLimited});
+    return result.stdout;
+  }
+  version ||= (await invoke(['--config-ignore','--version'])).trim();
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'sns-routes-'));
   try{
     await fs.writeFile(path.join(dir,'sns_route_check.py'),probe,{flag:'wx',mode:0o600});

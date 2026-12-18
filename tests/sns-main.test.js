@@ -1,3 +1,5 @@
+const verifiedListing={pages:1,requireEmptyEvidence:true,identityVerified:true,operationVerified:true,
+  paginationVerified:true,emptyVerified:true};
 const test=require('node:test');
 const {png}=require('./sns-fixtures');
 const assert=require('node:assert/strict');
@@ -78,7 +80,7 @@ test('IG remaining detects a shorter caption after paging without re-transferrin
     const scope=options.scope||'posts';
     const posts=scope==='posts'?[entry]:[];
     await options.onPage(posts);
-    return {posts:posts.map(p=>({...p,text:'短'})),errors:[],coverage:listingCoverage(scope,{resolved:posts.length})};
+    return {posts:posts.map(p=>({...p,text:'短'})),errors:[],coverage:listingCoverage(scope,{...verifiedListing,resolved:posts.length})};
   },transfer:async(_m,file)=>{
     calls++;
     await fs.writeFile(file,png());
@@ -151,7 +153,7 @@ test('IG scope errors at end survive, do not advance verifiedRange and never sta
     const posts=scope==='posts'?[{...post,platform:'IG',url:'https://www.instagram.com/p/Example/'}]:[];
     options.onScan({stop:'end',pages:1,posts:posts.length});
     if(posts.length)await options.onPage(posts);
-    return {posts,errors,coverage:listingCoverage(scope,{resolved:posts.length,errors})};
+    return {posts,errors,coverage:listingCoverage(scope,{...verifiedListing,resolved:posts.length,errors})};
   }});
   f.call('save-account','IG','example',from,null,through);
   const first=await f.update();
@@ -221,7 +223,7 @@ test('signed IG post, Story and highlight merge into two records with shared mem
       url:story?'https://www.instagram.com/stories/example/42/':'https://www.instagram.com/p/Test/',
       memberships:scope==='highlight'?[{id:'8',title:'Saved'}]:[]}];
     await options.onPage(posts);
-    return {posts,errors:[],coverage:listingCoverage(scope,{resolved:posts.length})};
+    return {posts,errors:[],coverage:listingCoverage(scope,{...verifiedListing,resolved:posts.length})};
   }});
   f.call('save-account','IG','example',from,null,through);
   const result=await f.update();
@@ -253,4 +255,118 @@ test('a media 429 stops more IG scopes and accounts but allows X work to finish'
   assert.ok(results[0].reasons.includes('media-rate-limit'));
   assert.equal(results[1].phase,'failed');
   assert.equal(results[2].phase,'complete');
+});
+
+for(const flag of ['rateLimited','stderrTruncated']){
+  test('IG keeps verified media, withholds success and reports '+flag+' after a successful transfer',async t=>{
+    const scopes=[];
+    const f=await fixture(t,{ig:async(_account,_jar,_signal,options)=>{
+      const scope=options.scope||'posts';
+      scopes.push(scope);
+      const posts=scope==='posts'?[{...post,platform:'IG',url:'https://www.instagram.com/p/Test/',
+        expected:1,media:[{id:'1',type:'image'}]}]:[];
+      await options.onPage(posts);
+      return {posts,errors:[],coverage:listingCoverage(scope,{...verifiedListing,resolved:posts.length})};
+    },transfer:async(_media,file)=>{
+      await fs.writeFile(file,png());
+      return {ext:'png',quality:'best',[flag]:true};
+    }});
+    f.call('save-account','IG','example',from,null,through);
+    const result=await f.update();
+    assert.equal(result.phase,'partial');
+    assert.ok(!result.success);
+    assert.equal(result.counts.failed,0);
+    assert.equal(result.reasons.includes('media-rate-limit'),flag==='rateLimited');
+    assert.equal(result.reasons.includes('extractor'),flag==='stderrTruncated');
+    assert.equal(scopes.length,flag==='rateLimited'?1:4);
+    const [record]=await scan(f.root);
+    assert.equal(record.media[0].integrity,'verified');
+    assert.deepEqual(await fs.readFile(path.join(record.folder,record.media[0].file)),png());
+  });
+}
+
+test('IG rejects an unproven empty scope even when other scopes carry evidence',async t=>{
+  const f=await fixture(t,{ig:async(_account,_jar,_signal,options)=>{
+    const scope=options.scope||'posts';
+    const posts=scope==='posts'?[{...post,platform:'IG',url:'https://www.instagram.com/p/Test/'}]:[];
+    return {posts,errors:[],coverage:listingCoverage(scope,scope==='story'?{}:{...verifiedListing,resolved:posts.length})};
+  }});
+  f.call('save-account','IG','example',from,null,through);
+  const result=await f.update();
+  assert.equal(result.phase,'partial');
+  assert.ok(result.reasons.includes('stories-unverified'));
+  assert.ok(!result.success);
+});
+
+test('an expired saved login never reaches an authenticated tool or a probe',async t=>{
+  const expired=require('../src/main/sns/login').pastedXSnapshot('synthetic','fixture').replaceAll('\t0\t','\t1\t');
+  const files=[];
+  const f=await fixture(t,{safeStorage:{decryptString:()=>expired},enumerate:async(_a,_s,_url,file)=>{
+    files.push(file);
+    return {posts:[],errors:['access']};
+  }});
+  f.call('save-account','X','example',from,null,through);
+  await f.call('check-login','X');
+  assert.equal(f.state().login.X,'expired');
+  assert.equal(files.length,0);
+  const result=await f.update();
+  assert.ok(result.reasons.includes('expired'));
+  assert.ok(files.every(file=>!file));
+});
+
+test('a saved session expiring during X cooldown cannot be used by the retry',async t=>{
+  const realNow=Date.now;
+  let clock=realNow(),signed=0;
+  const expiry=Math.floor(clock/1000)+600;
+  const jar=require('../src/main/sns/login').pastedXSnapshot('fixture','synthetic').replaceAll('\t0\t','\t'+expiry+'\t');
+  t.mock.method(Date,'now',()=>clock);
+  const f=await fixture(t,{safeStorage:{decryptString:()=>jar},enumerate:async(_a,_s,_url,file)=>{
+    if(file)signed++;
+    return {posts:[],errors:[signed===1 && file?'rate-limit':'access']};
+  },wait:async()=>{clock+=900000;}});
+  f.call('save-account','X','example',from,null,through);
+  const result=await f.update();
+  assert.equal(signed,1);
+  assert.ok(result.reasons.includes('expired'));
+  assert.equal(result.success,undefined);
+});
+
+test('clearing a login revokes a completed IG probe even when its abort controller is gone',async t=>{
+  let validate;
+  const f=await fixture(t,{ig:async(_account,_content,_signal,options)=>{
+    validate=options.validate;
+    return {posts:[{...post,platform:'IG'}],errors:[],authenticatedEvidence:true};
+  }});
+  f.call('save-account','IG','example');
+  await f.call('check-login','IG');
+  assert.equal(f.state().login.IG,'authenticated-access');
+  assert.ok(validate());
+  f.call('clear-login','IG');
+  assert.throws(validate,{name:'AbortError'});
+  assert.equal(f.state().login.IG,'anonymous');
+  assert.equal(f.state().loginAccess.IG,undefined);
+});
+
+test('only the lock holder creates Store and restores and focuses the first window',async t=>{
+  const other=await fixture(t,{lock:false});
+  assert.equal(other.stores(),0);
+  assert.equal(other.quits(),1);
+  const first=await fixture(t,{minimized:true});
+  assert.equal(first.stores(),1);
+  first.secondInstance();
+  assert.deepEqual(first.windowActions,['restore','show','focus']);
+  assert.equal(first.quits(),0);
+});
+
+test('interrupted operation marker survives restart without dispatching another backup',async t=>{
+  let calls=0;
+  const f=await fixture(t,{enumerate:async()=>{calls++;return {posts:[],errors:[]};}});
+  f.db.set('accounts',[{key:'X:example',handle:'example',platform:'X',result:{phase:'running'}}]);
+  f.db.set('operationV1',{version:1,kind:'backing-up'});
+  f.boot();
+  await delay(0);
+  assert.equal(f.state().interrupted,true);
+  assert.equal(f.state().accounts[0].result.phase,'stopped');
+  assert.equal(f.state().job,null);
+  assert.equal(calls,0);
 });

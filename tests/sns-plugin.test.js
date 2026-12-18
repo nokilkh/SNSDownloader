@@ -18,7 +18,7 @@ function setup(t,platform='linux'){
       return versions.has(exe)?{status:0,stdout:versions.get(exe)+'\n'}:{status:1};
     }
     fixtures.push(exe);
-    return {status:0,stdout:'OK\r\nOK\r\n'};
+    return {status:0,stdout:'OK\r\nOK\r\nOK\r\nTOTAL 3\r\n'};
   };
   return {dir,env,versions,probes,fixtures,run,check:()=>testPlugin({env,platform,run})};
 }
@@ -79,4 +79,23 @@ test('a real fixture failure after a successful import cannot fall through to an
   const run=(exe,args,opts)=>args.includes('-c')?f.run(exe,args,opts):{status:1,stdout:'OK\n'};
   assert.throws(()=>testPlugin({env:f.env,run}),/fixture failed/i);
   assert.deepEqual(f.probes,['python3']);
+});
+
+test('probes and fixtures bound stdin, time and output, and reject unexpected fixture text',()=>{
+  const env={SNS_TEST_PYTHON:'synthetic'};
+  const options=[];
+  const run=(_exe,args,opts)=>{
+    options.push(opts);
+    return {status:0,stdout:args.includes('-c')?'2026.08.19':'OK\nOK\nunexpected'};
+  };
+  assert.throws(()=>testPlugin({env,run}),{code:'invalid-output'});
+  assert.equal(options.length,2);
+  for(const item of options){
+    assert.equal(item.stdio[0],'ignore');
+    assert.ok(item.timeout>0 && item.timeout<=30000);
+    assert.ok(item.maxBuffer<=1024*1024);
+    assert.equal(item.shell,false);
+  }
+  for(const [result,code] of [[{error:{code:'ETIMEDOUT'}},'timeout'],[{signal:'SIGKILL'},'signal'],[{status:2},'nonzero-exit']])
+    assert.throws(()=>testPlugin({env,run:()=>result}),{code});
 });

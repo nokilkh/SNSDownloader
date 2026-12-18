@@ -3,6 +3,7 @@ const fs=require('node:fs/promises');
 const path=require('node:path');
 const {scan,fileName,validateArchiveTarget,trashPostFolders}=require('./archive');
 const {mapLimit}=require('./concurrency');
+const {sourceURL}=require('./recordSchema');
 
 const pageSize=60;
 const normalize=text=>String(text||'').normalize('NFKC').toLowerCase();
@@ -11,6 +12,33 @@ const identity=post=>JSON.stringify([post.platform,post.accountId || post.accoun
 const dated=time=>Number.isFinite(time)?new Date(time+28800000).toISOString().slice(0,10):'';
 const categories=['image','video','text','story'];
 
+// Only return known categories. A stored tool error can contain arbitrary text.
+function cardIssues(record){
+  const issues=new Set();
+  const {media,missing=0,expected}=record;
+  if(missing || expected>media.length)issues.add('media-missing');
+  if(expected!=null && expected!==media.length+missing)issues.add('metadata-corrupt');
+  if(record.contentMissing || record.textState==='unknown')issues.add('content-unverified');
+  for(const item of media){
+    if(!item.file)issues.add('media-missing');
+    if(record.platform==='X' && item.type==='image' && item.altState==='unknown')issues.add('alt-unverified');
+    if(item.integrity==='invalid')issues.add('media-invalid');
+    if(item.integrity==='unverified')issues.add('media-unverified');
+    if(item.upgradeError)issues.add('quality-upgrade-failed');
+    for(const reason of [item.error,item.qualityIssue]){
+      if(!reason)continue;
+      if(['media-invalid','media-unverified','audio-unverified','video-quality-unverified',
+        'quality-upgrade-failed','storage','media-missing'].includes(reason))issues.add(reason);
+      else if(reason==='archive-inconsistent')issues.add('metadata-corrupt');
+      else if(reason==='unavailable' && !item.file)issues.add('media-missing');
+      else issues.add('unknown');
+    }
+    if(item.quality==='limited' && !item.qualityIssue && !item.upgradeError && !item.error &&
+      item.file && item.integrity!=='invalid')issues.add(item.type==='video'?'video-quality-unverified':'quality-unverified');
+  }
+  return [...issues];
+}
+
 function summarize(record){
   const {platform,account,accountId,id,date,kind,media,contentMissing,missing}=record;
   const timestamp=Date.parse(date),archiveDay=dated(timestamp);
@@ -18,14 +46,15 @@ function summarize(record){
   const mediaTypes=[...new Set(media.map(m=>m.type).filter(t=>t==='image'||t==='video'))];
   const textOnly=!media.length && !contentMissing && !missing && Boolean(record.text?.trim());
   const types=story?['story']:textOnly?['text']:mediaTypes;
+  const issues=cardIssues(record);
   const card={exportId:record.snapshot.exportId,platform,account,accountId,id,date,kind,timestamp,archiveDay,
     story,textOnly,textPreview:(record.text||'').trim().slice(0,500),mediaTypes,missing,
-    hasAlt:media.some(m=>m.altState==='present'),hasError:Boolean(contentMissing || media.some(m=>m.error || m.upgradeError)),
+    hasAlt:media.some(m=>m.altState==='present'),hasError:issues.length>0,issues,
     highlightTitles:[...new Set((record.memberships||[]).map(m=>m?.title).filter(Boolean))],
     versionCount:record.versionCount??record.versions.length};
   const search=normalize([record.text,...media.map(m=>m.alt)].filter(Boolean).join('\n'));
   return {card,types,search,key:identity(record),snapshot:record.snapshot,
-    files:media.map(({file,type})=>({file,type}))};
+    files:media.map(({file,type,id,bytes,sha256,integrity})=>({file,type,id,bytes,sha256,integrity}))};
 }
 
 function matches({card,types,search,key},filters,term){
@@ -45,10 +74,14 @@ function compare(oldest){
   };
 }
 
-async function createLibraryIndex(root,{rootGen,signal,read=scan,onScan,validate=validateArchiveTarget}={}){
+async function createLibraryIndex(root,{rootGen=0,signal,read=scan,onScan,validate=validateArchiveTarget}={}){
   const generation=randomUUID(),paths=new Map(),exports=new Map(),byId=new Map();
   let query,selection;
-  const raw=await read(root,{signal,rootGen,omitVersions:true});
+  const issues={corrupt:0,unsupported:0,missing:0,unavailable:0};
+  const raw=await read(root,{signal,rootGen,omitVersions:true,onIssue:issue=>{
+    const kind=Object.hasOwn(issues,issue.kind)?issue.kind:'unavailable';
+    issues[kind]++;
+  }});
   onScan?.(raw);
   for(const record of raw){
     const row=summarize(record),id=row.card.exportId;
@@ -60,23 +93,46 @@ async function createLibraryIndex(root,{rootGen,signal,read=scan,onScan,validate
     for(const {card:{platform,account,accountId},key} of byId.values()){
       if(!accounts.has(key))accounts.set(key,{platform,account,accountId});
     }
-    return {generation,accounts:[...accounts.values()],size:byId.size};
+    return {generation,issues:{...issues},accounts:[...accounts.values()],size:byId.size};
   }
-  async function present(folder,item){
-    const file=fileName(item.file) && path.join(folder,item.file);
-    if(!file || !await fs.lstat(file).then(s=>s.isFile(),()=>false))return {...item,available:false};
-    const key=createHash('sha256').update('media:'+file).digest('hex').slice(0,32);
-    paths.set(key,file);
-    return {...item,available:true,href:'sns-media://archive/'+key};
+  async function present(snapshot,item,version=-1){
+    const file=fileName(item.file) && path.join(snapshot.folder,item.file);
+    const unavailable=issue=>({available:false,issue});
+    if(!file)return unavailable(item.file?'metadata-corrupt':'media-missing');
+    let identity;
+    try{identity=await fs.lstat(file);}
+    catch(error){return unavailable(error.code==='ENOENT'?'media-missing':'storage');}
+    if(!identity.isFile() || identity.nlink!==1 || exports.get(snapshot.exportId)!==snapshot)
+      return unavailable('storage');
+    if(item.integrity==='invalid' || !identity.size || (item.bytes!=null && item.bytes!==identity.size)){
+      return unavailable('media-invalid');
+    }
+    const key=createHash('sha256').update(JSON.stringify([snapshot.exportId,version,item.id,file])).digest('hex').slice(0,32);
+    if(!paths.has(key))paths.set(key,{snapshot,file,identity,mediaId:item.id,version,type:item.type,
+      bytes:item.bytes,sha256:item.sha256});
+    return {available:true,href:'sns-media://archive/'+key};
   }
   async function cardView({snapshot,card,files}){
-    let preview,hasError=card.hasError;
-    for(const file of files){
-      const item=await present(snapshot.folder,file);
-      if(!item.available)hasError=true;
-      else preview ||= {type:item.type,href:item.href};
+    const issues=new Set(card.issues);
+    let preview;
+    // Corrupt records are normally skipped by scan. A record can also change
+    // between pages, in which case retain only its last validated summary.
+    const saved=snapshot.metadataIdentity;
+    if(saved){
+      try{
+        const current=await fs.lstat(path.join(snapshot.folder,'metadata.json'));
+        if(!current.isFile() || current.nlink!==1 || ['dev','ino','size','mtimeMs'].some(k=>saved[k]!==current[k]))
+          issues.add('metadata-changed');
+      }catch(error){issues.add(error.code==='ENOENT'?'metadata-missing':'storage');}
+      if(issues.has('metadata-changed') || issues.has('metadata-missing') || issues.has('storage'))
+        return {...card,issues:[...issues],hasError:true};
     }
-    return {...card,hasError,preview};
+    for(const file of files){
+      const item=await present(snapshot,file);
+      if(!item.available)issues.add(item.issue);
+      else preview ||= {type:file.type,href:item.href};
+    }
+    return {...card,issues:[...issues],hasError:issues.size>0,preview};
   }
   async function queryLibrary({generation:gen,filters={},offset=0,limit=pageSize,queryId,retain=[],includeAccounts=false}){
     if(gen!==generation || !Number.isSafeInteger(offset) || offset<0 || !Number.isInteger(limit) || limit<1 || limit>pageSize ||
@@ -103,11 +159,16 @@ async function createLibraryIndex(root,{rootGen,signal,read=scan,onScan,validate
     if(gen!==generation || !snapshot || !Number.isSafeInteger(version) || version< -1)throw expired();
     const {record}=await validate(root,snapshot,{expectedRootGen:rootGen,includeRecord:true});
     if(exports.get(exportId)!==snapshot || version>=record.versions.length)throw expired();
-    const {platform,account,accountId,id,kind,date,observed,url,contentMissing,missing,memberships,versions}=record;
-    const current={platform,account,accountId,id,kind,date,observed,url,contentMissing,missing,memberships,exportId,
+    const {platform,account,accountId,id,kind,date,observed,contentMissing,missing,memberships,versions}=record;
+    const current={platform,account,accountId,id,kind,date,observed,url:sourceURL(record),contentMissing,missing,
+      memberships:memberships?.map(({id,title})=>({id,title})),exportId,
       archiveDay:dated(Date.parse(date))};
     const value=version===-1?record:versions[version];
-    const media=await mapLimit(value.media,8,m=>present(snapshot.folder,m),{signal});
+    const media=await mapLimit(value.media,8,async m=>{
+      const {id,file,type,alt,altState,width,height,quality,qualityIssue,integrity,error,upgradeError}=m;
+      const {available,href}=await present(snapshot,m,version);
+      return {id,file,type,alt,altState,width,height,quality,qualityIssue,integrity,error,upgradeError,available,href};
+    },{signal});
     return {current,versionSummaries:versions.map(({observed},index)=>({index,observed})),
       selectedVersion:{text:value.text,media,observed:value.observed}};
   }
@@ -123,6 +184,11 @@ async function createLibraryIndex(root,{rootGen,signal,read=scan,onScan,validate
     selection={receipt,ids};
     return {...receipt,single:ids.length===1?byId.get(ids[0]).card:undefined};
   }
+  function cancelSelection(receipt){
+    if(!selection || Object.keys(selection.receipt).some(k=>receipt?.[k]!==selection.receipt[k]))return false;
+    selection=null;
+    return true;
+  }
   function consumeSelection(receipt){
     if(!selection || !query || receipt.queryId!==query.id ||
       Object.keys(selection.receipt).some(k=>receipt[k]!==selection.receipt[k]))throw expired();
@@ -137,21 +203,23 @@ async function createLibraryIndex(root,{rootGen,signal,read=scan,onScan,validate
       folders.add(exports.get(id)?.folder);
       byId.delete(id);exports.delete(id);
     }
-    for(const [key,file] of paths)if(folders.has(path.dirname(file)))paths.delete(key);
+    for(const [key,{snapshot}] of paths)if(folders.has(snapshot.folder))paths.delete(key);
     query?.controller.abort(expired());
     query=null;selection=null;
   }
-  return {generation,paths,exports,summary,queryLibrary,getPostDetail,prepareSelection,consumeSelection,remove};
+  return {generation,paths,exports,summary,queryLibrary,getPostDetail,prepareSelection,cancelSelection,consumeSelection,remove};
 }
 
-async function deleteBatches(root,targets,{trash=trashPostFolders,onProgress,...options}){
+async function deleteBatches(root,targets,{trash=trashPostFolders,onProgress,beforeBatch,afterBatch,...options}){
   const result={deleted:[],missing:[],failed:[],unprocessed:targets.length};
   for(let i=0;i<targets.length && !options.signal?.aborted;i+=250){
     const chunk=targets.slice(i,i+250);
     onProgress?.({current:i+1,total:targets.length});
+    const intent=beforeBatch?.(chunk);
     const batch=await trash(root,chunk,{...options,onItem:offset=>{
       if(offset && (offset%25===0 || offset===chunk.length-1))onProgress?.({current:i+offset+1,total:targets.length});
     }});
+    afterBatch?.(intent,batch);
     for(const field of ['deleted','missing','failed']){
       result[field].push(...batch[field]);
       result.unprocessed-=batch[field].length;

@@ -52,8 +52,8 @@ test('deleting locks all backup, folder and account entry points until the last 
   const f=await fixture(t,{trashItem:()=>new Promise(resolve=>{release=resolve;})});
   f.call('save-account','X','example');
   for(const id of ['1','2'])await archive({...post,id},{root:f.root});
-  const {records}=await f.call('library');
-  const task=f.call('delete-posts',records.map(r=>r.exportId));
+  const receipt=f.selection(await f.call('library'));
+  const task=f.call('delete-posts',receipt);
   for(let i=0;i<2;i++){
     await f.until(()=>Boolean(release));
     assert.deepEqual(f.state().operation,{kind:'deleting',busy:true});
@@ -63,7 +63,7 @@ test('deleting locks all backup, folder and account entry points until the last 
     }
     await assert.rejects(f.call('folder','root'),/busy-deleting/);
     await assert.rejects(f.call('backup-post',post.url),/busy-deleting/);
-    await assert.rejects(f.call('delete-posts',[records[0].exportId]),/busy-deleting/);
+    await assert.rejects(f.call('delete-posts',receipt),/busy-deleting/);
     await f.copied();
     assert.match(f.dialogs.at(-1).message,/刪除/);
     release();release=null;
@@ -138,4 +138,59 @@ test('a later account storage failure never rewrites an already completed accoun
   assert.equal(first.result.phase,'complete');
   assert.equal(last.result.phase,'failed');
   assert.equal(last.result.postIssues[0].failed,1);
+});
+
+test('terminal pending outlives finish, blocks the next run and merges with latest accounts',()=>{
+  const ops=createOperationCoordinator(),a={key:'X:a'};
+  const runId=ops.beginOperation('backing-up',{accountKeys:[a.key]}).id;
+  let rows=[a],fail=true;
+  const writer=createResultWriter(ops,{accounts:()=>rows,write:next=>{
+    if(fail)throw Error('storage');
+    rows=next;
+  },emit(){}});
+  writer.setResult(a,{phase:'failed',accountId:'12'},{terminal:true,immediate:false,runId});
+  assert.throws(writer.flushResults,/storage/);
+  ops.finishOperation(runId);
+  assert.throws(()=>ops.beginOperation('deleting'),/storage/);
+  assert.equal(writer.setResult(a,{phase:'running'},{runId}),false);
+  rows=[{key:'IG:b'},{...a,since:'2024-01-01',result:{success:'old'}}];
+  fail=false;
+  writer.flushResults();
+  assert.deepEqual(rows,[{key:'IG:b'},{...a,since:'2024-01-01',accountId:'12',
+    result:{success:'old',phase:'failed',accountId:'12'}}]);
+  assert.equal(ops.getOperationState().busy,false);
+});
+
+test('retry-save persists the accepted terminal result without dispatching more work',async t=>{
+  let fail=true,calls=0;
+  const f=await fixture(t,{enumerate:async()=>{calls++;return {posts:[post],errors:[]};},
+    beforeSet(key,value){if(fail && key==='accounts' && value[0]?.result?.phase==='complete')throw Error('storage');}});
+  f.call('save-account','X','example',from,null,through);
+  f.call('start',null,false);
+  assert.deepEqual(f.db.get('operationV1'),{version:1,kind:'backing-up'});
+  await f.until(s=>!s.job);
+  assert.equal(f.state().operation.kind,'storage-error');
+  assert.throws(()=>f.call('start',null,false),/storage/);
+  assert.throws(()=>f.call('retry-save'),/storage/);
+  fail=false;
+  f.call('retry-save');
+  assert.equal(f.state().accounts[0].result.phase,'complete');
+  assert.equal(f.state().operation.busy,false);
+  assert.equal(f.db.get('operationV1'),null);
+  assert.equal(calls,1);
+});
+
+test('on-disk operation writes preserve unrelated settings and reject malformed settings without truncation',async t=>{
+  const {writeOperationState}=require('../src/main/sns/credentials');
+  const f=await fixture(t);
+  const store={path:require('node:path').join(f.root,'settings.json')};
+  const prior={lang:'ja',root:'fixture',accounts:[{key:'X:example'}]};
+  await fs.writeFile(store.path,JSON.stringify(prior));
+  const marker={version:1,kind:'deleting'};
+  writeOperationState(store,{operationV1:marker});
+  assert.deepEqual(JSON.parse(await fs.readFile(store.path)),{...prior,operationV1:marker});
+  await fs.writeFile(store.path,'{');
+  assert.throws(()=>writeOperationState(store,{operationV1:null}),/storage/);
+  assert.equal(await fs.readFile(store.path,'utf8'),'{');
+  assert.deepEqual(await fs.readdir(f.root),['settings.json']);
 });

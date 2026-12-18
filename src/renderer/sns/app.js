@@ -3,9 +3,9 @@ const call=(name,...args)=>window.sns.invoke(name,...args);
 let state={accounts:[],lang:'zh-Hant'};
 let tab='accounts',platformFilter='',reportKey=null,editing=null,formPlatform='X',removeKey=null;
 let libraryAccounts=[],selected=null,version=-1,loadSequence=0,refreshTimer=null,cooldownTimer=null,libraryDirty=true;
-let libraryStatus='idle',matchingPosts=[],visiblePosts=0,postTrigger=null;
+let libraryIssues={},libraryStatus='idle',matchingPosts=[],visiblePosts=0,postTrigger=null;
 let selectingPosts=false,selectedPostIds=new Set(),lastSelectedPostId=null;
-let pendingDelete=null,deletingPosts=false;
+let pendingDelete=null,deletingPosts=false,confirmationSequence=0;
 let generation,queryId,totalMatches=0,selectMatching=false,loadingPage=false;
 let renderedLibraryLanguage=null,invalidDate=false,invalidOrder=false;
 const selectedCount=()=>selectMatching?totalMatches-selectedPostIds.size:selectedPostIds.size;
@@ -37,11 +37,38 @@ function element(tag,text,cls) {
   if(cls)node.className=cls;
   return node;
 }
-const btn=(label,callback,{className='',disabled=false}={})=>{
+const btn=(label,callback,{className='',disabled=false,actionId}={})=>{
   const node=element('button',tr(label),className);
+  if(actionId)node.dataset.action=actionId;
   node.type='button';node.disabled=disabled;node.addEventListener('click',callback);
   return node;
 };
+function captureActionFocus(container){
+  const active=document.activeElement;
+  if(!active?.dataset?.action || !container.contains(active) || document.querySelector('dialog[open]'))return;
+  const row=active.closest('[data-focus-row]');
+  if(row)return {key:row.dataset.focusRow,action:active.dataset.action,index:[...container.children].indexOf(row)};
+}
+function restoreActionFocus(container,focus,closedDialog){
+  const active=document.activeElement;
+  if(!focus || document.querySelector('dialog[open]') || container.closest('[hidden]') ||
+    (active && active!==document.body && active!==document.documentElement && !closedDialog?.contains(active)))return;
+  const rows=[...container.children].filter(row=>row.dataset.focusRow);
+  const same=rows.find(row=>row.dataset.focusRow===focus.key);
+  const row=same || rows[Math.min(focus.index,rows.length-1)];
+  const actions=[...row?.querySelectorAll('[data-action]')||[]];
+  const target=actions.find(node=>node.dataset.action===focus.action) ||
+    actions.find(node=>!node.disabled) || $(container.id==='targets'?'add':'settings-folder');
+  if(!target.disabled)target.focus({preventScroll:true});
+}
+function openActionDialog(id,container){
+  const dialog=$(id);
+  const focus=captureActionFocus(container);
+  dialog.showModal();
+  // Native restoration handles an unchanged trigger. A refresh can replace it while the modal is open.
+  if(focus)dialog.addEventListener('close',()=>restoreActionFocus(container,focus,dialog),{once:true});
+}
+const reasonText=code=>tr(Object.hasOwn(labels,code)?labels[code]:labels.unverified);
 function date(value,full=false){
   const timestamp=Date.parse(value);
   const locale=pick({'zh-Hant':'zh-HK',en:'en-GB',ja:'ja-JP'});
@@ -63,15 +90,19 @@ function readDate(input){
   return Number.isFinite(timestamp)&&new Date(timestamp).toISOString().slice(0,10)===iso?iso:null;
 }
 function notice(value,warning=false){
-  $('notice').hidden=!value;
-  $('notice').className=warning?'warning':'';
-  $('notice').textContent=tr(value||'');
+  // The page behind an open modal is inert, including its status region.
+  const status=$($('post-dialog').open?'post-notice':'notice');
+  status.hidden=!value;
+  status.className=warning?'warning':'';
+  status.textContent=tr(value||'');
 }
 async function action(name,...args){
+  if($('post-dialog').open)notice('');
   try{await call(name,...args);await refresh();}
   catch(error){
     const detail=error.message||'';
-    const message=detail.includes('invalid-account')?'請輸入有效的帳號或個人頁連結。'
+    const message=name==='copy' && detail.includes('archive-changed')?labels['export-incomplete']
+      :detail.includes('invalid-account')?'請輸入有效的帳號或個人頁連結。'
       :detail.includes('invalid-path')?'請選擇備份資料夾以外的位置。'
       :detail.includes('storage')?'儲存位置不可用，請重新連接或更改位置。'
       :detail.includes('busy-deleting')?labels['busy-deleting']
@@ -83,6 +114,7 @@ async function action(name,...args){
 const loginLabel=platform=>platform==='X'?'貼上 X 登入資料':'開啟登入視窗';
 function show(next){
   if(!Object.hasOwn(pageTitles,next))return;
+  if(next!=='library')cancelConfirmation();
   if(next!=='library'&&selectingPosts){
     exitSelectionMode();
     syncAllVisibleCards();
@@ -99,6 +131,10 @@ function renderStatic(){
   $('language').value=state.lang;
   $('language').setAttribute('aria-label',tr('語言'));
   for(const [e,text] of original)e.textContent=tr(text);
+  if($('account-dialog').open){
+    $('form-title').textContent=tr(editing?'範圍設定':'新增備份帳戶');
+    renderForm();
+  }
   document.querySelector('nav')?.setAttribute('aria-label',tr('主選單'));
   $('platform-filter')?.setAttribute('aria-label',tr('平台'));
   for(const field of document.querySelectorAll('.date-field')){
@@ -128,8 +164,8 @@ function renderPostIssues(result){
       const status=element('span',undefined,'hint');
       status.setAttribute('role','status');
       const showError=()=>{status.textContent=tr('操作未能完成，請檢查設定後再試。');};
-      ops.append(btn('開啟原文',()=>call('source',url).catch(showError)),
-        btn('複製連結',()=>call('copy-text',url).then(()=>{status.textContent=tr('已複製連結');}).catch(showError)));
+      ops.append(btn('開啟原文',()=>call('source',url).catch(showError),{actionId:'open-'+url}),
+        btn('複製連結',()=>call('copy-text',url).then(()=>{status.textContent=tr('已複製連結');}).catch(showError),{actionId:'copy-'+url}));
       row.append(ops,status);
     }
     list.append(row);
@@ -140,6 +176,7 @@ function renderAccountReport(account){
   const report=account.result;
   const panel=element('div',undefined,'account-report');
   panel.id='report';
+  panel.dataset.action='report';
   panel.tabIndex=-1;
   const m=element('div',undefined,'metrics');
   for(const [id,label] of metrics){
@@ -148,7 +185,7 @@ function renderAccountReport(account){
   }
   const reasons=visibleReasons(report);
   panel.replaceChildren(element('h3',tr('查看結果')),m,
-    ...reasons.map(reason=>element('p',tr(labels[reason]||reason),'warning')));
+    ...reasons.map(reason=>element('p',reasonText(reason),'warning')));
   if(report.xHistory){
     const {state:phase,from,through,until}=report.xHistory;
     const span=from && through?' ('+from+' – '+through+' HKT)':'';
@@ -169,7 +206,7 @@ function renderAccountReport(account){
           searching:'検索中',pending:'未完了。次回の更新で再開します',login:'ログインが必要なため未検索です'}
       });
       const prefix=pick({'zh-Hant':'X 歷史搜尋 · ',en:'X History Search · ',ja:'X 履歴検索 · '});
-      panel.append(element('p',prefix+(messages[phase]||phase)+span,'hint'));
+      panel.append(element('p',prefix+(messages[phase]||reasonText(phase))+span,'hint'));
     }
   }
   if(report.igScan){
@@ -179,7 +216,7 @@ function renderAccountReport(account){
       en:{end:'Reached end','caught-up':'Caught up to previous backup','date-cutoff':'Reached start date','no-progress':'No new posts','invalid-cursor':'Next page cursor invalid or repeated',stopped:'Stopped'},
       ja:{end:'最終ページ','caught-up':'前回のバックアップまで確認済み','date-cutoff':'開始日に到達','no-progress':'新しい投稿がない','invalid-cursor':'次のページを特定できません',stopped:'停止しました'}
     });
-    const detail=stops[stop] || tr(labels[stop]||stop);
+    const detail=stops[stop] || reasonText(stop);
     panel.append(element('p',pick({
       'zh-Hant':`IG 貼文清單 · 已讀 ${pages} 頁 · ${posts} 篇獨立貼文 · ${detail}`,
       en:`IG Post Listing · ${pages} ${pages===1?'page':'pages'} · ${posts} unique ${posts===1?'post':'posts'} · ${detail}`,
@@ -200,7 +237,7 @@ function renderAccountReport(account){
     const parts=Object.entries(report.igScopes).map(([scope,scan])=>{
       const label=names[scope]?pick(names[scope]):scope;
       const count=scan.posts||0;
-      const detail=stops[scan.stop]||tr(labels[scan.stop]||scan.stop);
+      const detail=stops[scan.stop]||reasonText(scan.stop);
       return pick({
         'zh-Hant':`${label} ${count} 項 · ${detail}`,
         en:`${label} ${count} ${count===1?'item':'items'} · ${detail}`,
@@ -301,10 +338,12 @@ function renderTargets(){
   const signature=JSON.stringify({lang:state.lang,busy,platformFilter,reportKey,login:state.login,accounts:list});
   if(signature===lastTargetsSignature)return;
   lastTargetsSignature=signature;
+  const focus=captureActionFocus($('targets'));
   const rows=list.map((a,index)=>{
     const r=a.result;
     const isExpanded=a.key===reportKey&&Boolean(r);
     const row=element('div',undefined,'panel account-row'+(isExpanded?' is-selected':''));
+    row.dataset.focusRow=a.key;
     const name=element('div');
     const title=element('strong');
     title.append(element('span',a.platform,'badge'),document.createTextNode('@'+a.handle));
@@ -314,12 +353,12 @@ function renderTargets(){
       renderTargets();
       if(opening)$('report')?.focus();
       else $('targets').children[index]?.querySelector('[aria-expanded]')?.focus();
-    },{className:'quiet',disabled:!r});
+    },{className:'quiet',disabled:!r,actionId:'view'});
     viewButton.setAttribute('aria-expanded',String(isExpanded));
     const links=element('div',undefined,'actions');
-    links.append(btn('範圍設定',()=>edit(a),{className:'quiet',disabled:busy}),
+    links.append(btn('範圍設定',()=>edit(a),{className:'quiet',disabled:busy,actionId:'edit'}),
       viewButton,
-      btn('移出清單',()=>remove(a),{className:'quiet',disabled:busy}));
+      btn('移出清單',()=>remove(a),{className:'quiet',disabled:busy,actionId:'remove'}));
     const startDate=displayDate(a.since);
     const range=a.until ? startDate+' – '+displayDate(a.until)
       : startDate ? pick({'zh-Hant':startDate+' 起',en:'From '+startDate,ja:startDate+' 以降'})
@@ -330,15 +369,15 @@ function renderTargets(){
     const result=element('div');
     const phase=r?.rangeChanged?undefined:r?.phase;
     result.append(element('strong',tr(phases[phase]||'未開始'),['partial','failed'].includes(phase)?'warning':phase==='complete'?'success':''));
-    for(const issue of visibleReasons(r).slice(0,2))result.append(element('div',tr(labels[issue]||issue),'hint'));
+    for(const issue of visibleReasons(r).slice(0,2))result.append(element('div',reasonText(issue),'hint'));
     if(r?.reasons?.includes('access')){
       const loginState=state.login?.[a.platform];
       const loginDisabled=a.platform==='X' ? (busy||loginState==='checking') : (loginState==='waiting'||loginState==='checking');
-      result.append(btn(loginLabel(a.platform),()=>a.platform==='X'?$('x-paste-dialog').showModal():action('login',a.platform),{className:'quiet',disabled:loginDisabled}));
+      result.append(btn(loginLabel(a.platform),()=>a.platform==='X'?openActionDialog('x-paste-dialog',$('targets')):action('login',a.platform),{className:'quiet',disabled:loginDisabled,actionId:'login'}));
     }
     const ops=element('div',undefined,'actions');
-    const updateButton=btn('更新',()=>action('start',a.key,false),{disabled:busy});
-    const retryButton=btn('只補缺漏',()=>action('start',a.key,true),{disabled:busy||!a.canRetry});
+    const updateButton=btn('更新',()=>action('start',a.key,false),{disabled:busy,actionId:'update'});
+    const retryButton=btn('只補缺漏',()=>action('start',a.key,true),{disabled:busy||!a.canRetry,actionId:'retry'});
     updateButton.dataset.accountUpdate=a.key;
     retryButton.dataset.accountRetry=a.key;
     retryButton.title=tr(a.canRetry?labels.retryMissingHint:labels['no-retry-items']);
@@ -348,27 +387,31 @@ function renderTargets(){
     return row;
   });
   $('targets').replaceChildren(...(rows.length?rows:[element('p',tr('尚未有備份帳戶。請按「新增備份帳戶」開始。'),'panel')]));
+  restoreActionFocus($('targets'),focus);
 }
 function renderSettings(){
   const busy=isBusy();
   const signature=JSON.stringify({lang:state.lang,busy,login:state.login});
   if(signature===lastLoginsSignature)return;
   lastLoginsSignature=signature;
+  const focus=captureActionFocus($('logins'));
   const rows=Object.entries(state.login||{}).map(([platform,status])=>{
     const section=element('section');
+    section.dataset.focusRow=platform;
     const ops=element('div',undefined,'actions');
     if(platform==='X'){
-      ops.append(btn('貼上 X 登入資料',()=>$('x-paste-dialog').showModal(),{disabled:busy||status==='checking'}));
+      ops.append(btn('貼上 X 登入資料',()=>openActionDialog('x-paste-dialog',$('logins')),{disabled:busy||status==='checking',actionId:'login'}));
     }else{
-      ops.append(btn(loginLabel(platform),()=>action('login',platform),{disabled:status==='waiting'||status==='checking'}));
+      ops.append(btn(loginLabel(platform),()=>action('login',platform),{disabled:status==='waiting'||status==='checking',actionId:'login'}));
     }
-    ops.append(btn('重新檢查',()=>action('check-login',platform),{disabled:(status==='anonymous' && platform!=='TikTok') || ['waiting','checking'].includes(status)}),
-      btn('清除登入資料',()=>action('clear-login',platform),{disabled:busy||status==='anonymous'}));
-    section.append(element('h3',platform),element('p',tr(loginCopy[status]),loginClass(status)));
+    ops.append(btn('重新檢查',()=>action('check-login',platform),{actionId:'check',disabled:(status==='anonymous' && platform!=='TikTok') || ['waiting','checking'].includes(status)}),
+      btn('清除登入資料',()=>action('clear-login',platform),{actionId:'clear',disabled:busy||status==='anonymous'}));
+    section.append(element('h3',platform),element('p',tr(loginCopy[status]||loginCopy.unverified),loginClass(status)));
     section.append(ops);
     return section;
   });
   $('logins').replaceChildren(...rows);
+  restoreActionFocus($('logins'),focus);
 }
 async function refresh(){
   const seq=++stateSequence;
@@ -378,10 +421,16 @@ async function refresh(){
   state=next;
   ({tr,pick,format,jobStatusLabel,jobCooldownUntil,secondaryCooldownText,cooldownReportMessage,
     cooldownCountdownSuffix,isAccountCooldownPaused}=createTranslator(state.lang,state));
+  const unsaved=state.operation?.kind==='storage-error';
+  $('save-warning').hidden=!unsaved && !state.interrupted;
+  $('save-message').textContent=tr(labels[unsaved?'save-failed':'interrupted']);
+  $('retry-save').hidden=!unsaved;
   const previousRoot=before.library;
   if(before.job?.retry && !state.job && state.accounts.some(a=>
     a.result?.reason==='no-retry-items' && before.job.activeKeys.includes(a.key)))notice(labels['no-retry-items']);
-  if(previousRoot!==state.library||Boolean(before.job)&&!state.job)libraryDirty=true;
+  if(previousRoot!==state.library || Boolean(before.job)&&!state.job ||
+    before.operation?.kind==='storage-error' && !unsaved)libraryDirty=true;
+  if(state.job || previousRoot!==state.library)cancelConfirmation();
   if(state.job&&selectingPosts){
     exitSelectionMode();
     syncAllVisibleCards();
@@ -446,11 +495,12 @@ function edit(a){
   $('since').value=displayDate(a?.since);$('until').value=displayDate(a?.until);
   $('since').removeAttribute('aria-invalid');$('until').removeAttribute('aria-invalid');
   $('form-error').hidden=true;
-  renderForm();$('account-dialog').showModal();
+  $('account-date-hint').hidden=true;
+  renderForm();openActionDialog('account-dialog',$('targets'));
 }
 function remove(a){
   removeKey=a.key;$('remove-name').textContent=a.platform+' · @'+a.handle;
-  $('remove-dialog').showModal();
+  openActionDialog('remove-dialog',$('targets'));
 }
 const accountKey=post=>JSON.stringify([post.platform,post.accountId||post.account.toLowerCase()]);
 const isIgStory=post=>post.platform==='IG'&&(post.kind==='story'||/^https:\/\/(?:www\.)?instagram\.com\/stories\//i.test(post.url||''));
@@ -559,20 +609,42 @@ function togglePostSelection(post,range=false){
   renderLibrarySelectionControls();
 }
 
+function revokeReceipt(receipt){
+  if(receipt)void call('library-cancel-selection',receipt).catch(()=>notice(labels['selection-expired'],true));
+}
+function cancelConfirmation(){
+  if(deletingPosts)return;
+  confirmationSequence++;
+  const {receipt,trigger}=pendingDelete||{};
+  pendingDelete=null;
+  revokeReceipt(receipt);
+  if($('delete-posts-dialog').open)$('delete-posts-dialog').close();
+  if(trigger?.isConnected && !trigger.disabled && document.activeElement===document.body)
+    trigger.focus({preventScroll:true});
+}
+
 async function confirmDeletePosts(posts,fromDetail=false){
-  if(isBusy() || !queryId)return;
+  if(isBusy() || !queryId || pendingDelete)return;
+  const seq=++confirmationSequence;
   const count=fromDetail?1:selectedCount();
   if(!count)return;
   const selection=selectMatching && !fromDetail
     ? {mode:'matching',excludedIds:[...selectedPostIds]}
     : {mode:'explicit',ids:fromDetail?[posts[0].exportId]:[...selectedPostIds]};
+  let receipt;
   try{
-    const receipt=await call('library-selection',{...selection,generation,queryId,count});
+    receipt=await call('library-selection',{...selection,generation,queryId,count});
+    if(seq!==confirmationSequence)return revokeReceipt(receipt);
     if(receipt.generation!==generation || receipt.queryId!==queryId || isBusy())throw Error('selection-expired');
-    pendingDelete={receipt,fromDetail};
+    pendingDelete={receipt,fromDetail,trigger:fromDetail?$('post').querySelector('[data-post-delete]'):$('delete-selected-posts')};
     renderConfirmation();
     $('delete-posts-dialog').showModal();
-  }catch{notice(labels['selection-expired'],true);}
+    $('delete-posts-cancel').focus();
+  }catch{
+    if(pendingDelete?.receipt===receipt)pendingDelete=null;
+    revokeReceipt(receipt);
+    notice(labels['selection-expired'],true);
+  }
 }
 function renderConfirmation(){
   const {count,single}=pendingDelete.receipt;
@@ -649,6 +721,8 @@ async function executeDeletePosts(){
       notice(tr('貼文資料夾已不存在，已從列表移除。'));
     }
   }catch(error){
+    revokeReceipt(receipt);
+    if(error.message?.includes('storage'))libraryDirty=true;
     $('delete-posts-dialog').close();
     const detail=error.message||'';
     notice(detail.includes('selection-expired')?labels['selection-expired']:detail.includes('busy-deleting')?labels['busy-deleting']:detail.includes('busy')?'請等待目前的備份完成後，再試一次。'
@@ -681,12 +755,12 @@ function libraryCard(post){
   };
 
   const {story,mediaTypes:types,preview}=post;
-  const missing=post.missing||post.hasError;
   const badges=element('span',undefined,'post-card-badges');
   if(story)badges.append(element('span',tr('Story'),'post-card-badge post-card-story'));
   for(const type of types)badges.append(element('span',tr(libraryTypes[type]),'post-card-badge'));
   if(post.hasAlt)badges.append(element('span','ALT','post-card-badge post-card-alt'));
-  if(missing)badges.append(element('span',tr('媒體缺失或未下載'),'post-card-badge post-card-warning'));
+  for(const message of window.snsText.cardIssueLabels(post))
+    badges.append(element('span',tr(message),'post-card-badge post-card-warning'));
 
   if(types.length){
     const cover=element('span',undefined,'post-card-cover');
@@ -773,6 +847,7 @@ async function appendLibraryCards(){
   }
 }
 async function renderLibrary(){
+  cancelConfirmation();
   const current=queries.start();
   queryId=null;loadingPage=false;
   details.cancel();
@@ -797,6 +872,9 @@ function paintLibrary(){
   grid.setAttribute('aria-busy',String(libraryStatus==='loading'||loadingPage));
   $('library-more').hidden=true;
   $('library-empty').hidden=true;
+  const warning=$('library-issues');
+  warning.hidden=libraryStatus==='loading' || !Object.values(libraryIssues).some(Boolean);
+  warning.textContent=warning.hidden?'':format('library-issues',libraryIssues);
   if(libraryStatus!=='ready'){
     const message=libraryStatus==='error'?'儲存位置不可用，請重新連接或更改位置。':'正在掃描備份資料夾…';
     $('library-result').textContent=tr(message);
@@ -807,7 +885,7 @@ function paintLibrary(){
   $('library-result').textContent=pick({
     'zh-Hant':'共 '+total+' 篇貼文',en:total+(totalMatches===1?' post':' posts'),ja:'全 '+total+' 件'
   });
-  if(!totalMatches){
+  if(!totalMatches && (libraryAccounts.length || warning.hidden || invalidDate || invalidOrder)){
     const message=invalidDate?invalidDateText:invalidOrder?'結束日期須等於或晚於開始日期。':
       libraryAccounts.length?'找不到符合條件的貼文。請嘗試更改篩選條件。':'尚無已下載貼文。';
     $('library-empty').textContent=tr(message);
@@ -818,7 +896,7 @@ function paintLibrary(){
   visiblePosts=matchingPosts.length;
   $('library-more').hidden=visiblePosts>=totalMatches;
   if(trigger)postTrigger=cards.find(card=>card.dataset.postId===trigger);
-  if(focus)cards.find(card=>card.dataset.postId===focus)?.focus({preventScroll:true});
+  if(focus && !document.querySelector('dialog[open]'))cards.find(card=>card.dataset.postId===focus)?.focus({preventScroll:true});
   renderLibrarySelectionControls();
 }
 async function openDetail(post,card,index=-1){
@@ -907,6 +985,7 @@ function renderPost(){
   }
 }
 async function loadLibrary(){
+  cancelConfirmation();
   const seq=++loadSequence;
   libraryDirty=false;
   libraryStatus='loading';
@@ -918,6 +997,7 @@ async function loadLibrary(){
     $('library-path').textContent=data.root;
     if(data.stale){libraryDirty=true;return;}
     generation=data.generation;
+    libraryIssues=data.issues||{};
     libraryAccounts=data.accounts||[];
     libraryStatus=data.unavailable?'error':'ready';
     renderLibraryAccounts();
@@ -927,7 +1007,7 @@ async function loadLibrary(){
     else await renderLibrary();
   }catch{
     if(seq!==loadSequence)return;
-    libraryAccounts=[];libraryStatus='error';
+    libraryIssues={};libraryAccounts=[];libraryStatus='error';
     paintLibrary();
   }
   if(selected && $('post-dialog').open)$('post-dialog').close();
@@ -938,10 +1018,17 @@ for(const control of document.querySelectorAll('.date-control')){
   const template=document.importNode($('date-picker-template').content,true);
   const button=template.querySelector('button');
   const picker=template.querySelector('input');
+  const hint=$(control.closest('#account-form')?'account-date-hint':'library-date-hint');
+  input.addEventListener('input',()=>{hint.hidden=true;});
   picker.id=input.id+'-picker';
   button.onclick=()=>{
     picker.value=readDate(input)||'';
-    try{picker.showPicker();}catch{}
+    hint.hidden=true;
+    try{picker.showPicker();}
+    catch{
+      hint.hidden=false;
+      input.focus();
+    }
   };
   picker.oninput=event=>{
     event.stopPropagation();
@@ -960,6 +1047,7 @@ $('account-form').addEventListener('input',event=>{
   }
 });
 $('account-form').addEventListener('change',()=>{
+  $('account-date-hint').hidden=true;
   $('form-error').hidden=true;
   renderForm();
 });
@@ -1063,6 +1151,7 @@ $('backup-post-form').onsubmit=async event=>{
 };
 $('update-all').onclick=()=>action('start',null,false);
 $('change-root').onclick=$('settings-folder').onclick=()=>action('folder','root');
+$('retry-save').onclick=()=>action('retry-save');
 $('choose-library').onclick=()=>action('folder','library');
 $('reload-library').onclick=loadLibrary;
 $('toggle-select-posts').onclick=()=>{
@@ -1097,13 +1186,26 @@ $('delete-selected-posts').onclick=()=>{
   if(!selectingPosts||deletingPosts)return;
   confirmDeletePosts(null,false);
 };
-$('delete-posts-cancel').onclick=()=>{if(!deletingPosts)$('delete-posts-dialog').close();};
+$('delete-posts-cancel').onclick=cancelConfirmation;
 $('delete-posts-confirm').onclick=executeDeletePosts;
+$('delete-posts-dialog').addEventListener('keydown',event=>{
+  if(event.key==='Enter' && (event.repeat || document.activeElement!==$('delete-posts-confirm'))){
+    event.preventDefault();
+    if(!event.repeat && !deletingPosts)cancelConfirmation();
+    return;
+  }
+  if(event.key!=='Tab')return;
+  event.preventDefault();
+  if(deletingPosts)return;
+  const cancel=$('delete-posts-cancel'),confirm=$('delete-posts-confirm');
+  (document.activeElement===cancel?confirm:cancel).focus();
+});
 $('delete-posts-dialog').addEventListener('cancel',event=>{
   if(deletingPosts)event.preventDefault();
+  else cancelConfirmation();
 });
 $('delete-posts-dialog').addEventListener('close',()=>{
-  if(!deletingPosts)pendingDelete=null;
+  if(!$('delete-posts-dialog').open && pendingDelete)cancelConfirmation();
 });
 window.addEventListener('keydown',event=>{
   if(event.key==='Escape'&&tab==='library'&&selectingPosts&&!deletingPosts
@@ -1125,6 +1227,7 @@ libraryFilters.oninput=event=>{
 libraryFilters.onsubmit=event=>event.preventDefault();
 libraryFilters.onreset=event=>{
   event.preventDefault();
+  $('library-date-hint').hidden=true;
   $('library-platform').value='';
   $('library-account').value='';
   $('library-sort').value='newest';
@@ -1152,6 +1255,8 @@ window.addEventListener('scroll',()=>{
 $('close-post').onclick=()=>$('post-dialog').close();
 $('post-dialog').onclose=()=>{
   if($('post-dialog').open)return;
+  $('post-notice').hidden=true;
+  $('post-notice').textContent='';
   details.cancel();
   selected=null;
   version=-1;

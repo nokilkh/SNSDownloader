@@ -18,7 +18,7 @@ async function receive(url, file, signal, request, written, {
   headerTimeoutMs = DEFAULT_HEADER_TIMEOUT_MS,
   stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
   maxBytes = DEFAULT_MAX_BYTES,
-  gate
+  gate, platform
 } = {}) {
   const controller = new AbortController();
   let timedOut = false;
@@ -38,7 +38,7 @@ async function receive(url, file, signal, request, written, {
   try {
     try {
       response = await request(url, {
-        redirect: 'manual',
+        purpose: 'media', platform, maxBytes, redirect: 'manual',
         signal: controller.signal,
         headers: { 'Accept-Encoding': 'identity' }
       });
@@ -56,7 +56,7 @@ async function receive(url, file, signal, request, written, {
     if (status === 401 || status === 403) error = failure('access', 'Media access denied');
     else if (status === 429) error = failure('rate-limit', 'Media request rate limited');
     else if (status === 408 || status >= 500) error = failure('network', 'Media server error', true);
-    else if (status !== 200 || response.headers.has('content-range') || !response.body || /^(?:text\/|application\/(?:json|xml|xhtml\+xml))/i.test(type)) {
+    else if ((encoding && encoding !== 'identity') || status !== 200 || response.headers.has('content-range') || !response.body || /^(?:text\/|application\/(?:json|xml|xhtml\+xml))/i.test(type)) {
       error = failure('invalid-media', 'Response is not a complete media file');
     } else if (expected !== null && expected > maxBytes) {
       error = failure('invalid-media', 'Media exceeds maximum allowed size');
@@ -109,7 +109,8 @@ async function receive(url, file, signal, request, written, {
 }
 
 async function downloadMedia(url, file, signal, {
-  request = fetch,
+  platform,
+  request = require('./safeRequest').safeRequest,
   gate,
   wait = (delay, abortSignal) => sleep(delay, undefined, { signal: abortSignal }),
   headerTimeoutMs = DEFAULT_HEADER_TIMEOUT_MS,
@@ -117,7 +118,7 @@ async function downloadMedia(url, file, signal, {
   totalTimeoutMs = DEFAULT_TOTAL_TIMEOUT_MS,
   maxBytes = DEFAULT_MAX_BYTES
 } = {}) {
-  if (!mediaURL(url)) throw failure('invalid-media', 'Unsupported media host');
+  if (!mediaURL(url, platform)) throw failure('invalid-media', 'Unsupported media host');
   for (let attempt = 0; attempt < 3; attempt++) {
     signal.throwIfAborted();
     if (gate?.limited) throw failure('rate-limit', 'Media request rate limited');
@@ -125,7 +126,7 @@ async function downloadMedia(url, file, signal, {
     const deadline = AbortSignal.timeout(totalTimeoutMs);
     try {
       return await receive(url, file, AbortSignal.any([signal, deadline]), request, () => { created = true; }, {
-        headerTimeoutMs, stallTimeoutMs, maxBytes, gate
+        headerTimeoutMs, stallTimeoutMs, maxBytes, gate, platform
       });
     } catch (error) {
       if (gate && error.code === 'rate-limit') gate.limited = true;

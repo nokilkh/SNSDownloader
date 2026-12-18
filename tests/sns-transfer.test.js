@@ -107,7 +107,7 @@ for(const directBest of [true,false]){
     const file=await destination(t);
     const calls=[],gate={};
     const media={type:'video',videoUseTool:true,postUrl:'https://x.com/example/status/1',urls:[url,url],directBest};
-    const opts={gate,
+    const opts={gate,post:{platform:'X',account:'example',id:'1'},
       download:async()=>{calls.push('direct');throw Object.assign(Error('HTTP 429'),{code:'rate-limit'});},
       runTool:async()=>{calls.push('tool');throw Error('HTTP Error 429');}};
     await assert.rejects(transfer(media,file,signal(),null,opts),/429/);
@@ -128,4 +128,84 @@ test('unsafe paths and storage errors are terminal, archive retains rate-limit i
   assert.equal(result.counts.failed,2);
   assert.deepEqual(result.errors,['rate-limit']);
   assert.deepEqual(result.pending.mediaIds,['1','2']);
+});
+
+const {sample}=require('./sns-fixtures');
+const {createSemaphore}=require('../src/main/sns/concurrency');
+const post={platform:'X',id:'1',account:'example',accountId:'23',date:'2026-01-01',text:'fixture',
+  url:'https://x.com/example/status/1'};
+const clip={id:'movie',type:'video',videoUseTool:true,postUrl:post.url+'?source=discard',urls:[url],width:32,height:24};
+
+test('exit 0 with 429 closes the gate before cleanup and release, retaining the verified file',async t=>{
+  const file=await destination(t),bytes=sample(),gate={},toolLimiter=createSemaphore(1);
+  let tools=0,direct=0,cleaned=false;
+  const credentials={platform:'X',async withWritableFile(run){
+    const result=await run(null);
+    assert.equal(gate.limited,true);
+    cleaned=true;
+    return result;
+  }};
+  const options={post,gate,toolLimiter,download:async()=>{direct++;throw Error('unexpected');},runTool:async(_,args)=>{
+    tools++;
+    for(const flag of ['--ignore-config','--no-plugin-dirs','--no-remote-components','--no-cache-dir'])assert.ok(args.includes(flag));
+    assert.equal(args[args.indexOf('--max-filesize')+1],'4G');
+    assert.equal(args.at(-1),post.url);
+    const filepath=args[args.indexOf('-o')+1].replace('%(ext)s','mp4');
+    await fs.writeFile(filepath,bytes);
+    return {stdout:JSON.stringify({filepath,width:32,height:24}),rateLimited:true,stderrTruncated:false};
+  }};
+  const results=await Promise.allSettled(['','2','3'].map(suffix=>transfer(clip,file+suffix,signal(),credentials,options)));
+  assert.equal(results[0].value?.rateLimited,true);
+  assert.ok(results.slice(1).every(r=>r.reason.code==='rate-limit'));
+  assert.equal(cleaned,true);
+  assert.deepEqual([tools,direct],[1,0]);
+  assert.deepEqual(await fs.readFile(file),bytes);
+  assert.deepEqual(await fs.readdir(path.dirname(file)),[path.basename(file)]);
+});
+
+test('archive commits a valid tool result while preserving 429 or truncated diagnostics',async t=>{
+  const bytes=sample();
+  for(const rateLimited of [true,false]){
+    const root=path.dirname(await destination(t)),gate={};
+    const runTool=async(_,args)=>{
+      const filepath=args[args.indexOf('-o')+1].replace('%(ext)s','mp4');
+      await fs.writeFile(filepath,bytes);
+      return {stdout:JSON.stringify({filepath,width:32,height:24}),rateLimited,stderrTruncated:!rateLimited};
+    };
+    const result=await archive({...post,media:[clip]},{root,signal:signal(),
+      transfer:(m,file,stop)=>transfer(m,file,stop,null,{post,gate,runTool,download:assert.fail})});
+    assert.deepEqual(result.errors,[rateLimited?'rate-limit':'extractor']);
+    assert.equal(Boolean(gate.limited),rateLimited);
+    assert.equal(result.record.media[0].integrity,'verified');
+    assert.deepEqual(await fs.readFile(path.join(result.record.folder,result.record.media[0].file)),bytes);
+  }
+});
+
+test('exit 0 plus 429 without a usable file never falls back',async t=>{
+  const file=await destination(t),gate={};
+  let direct=0;
+  for(const stdout of ['', '{}']){
+    gate.limited=false;
+    await assert.rejects(transfer(clip,file,signal(),null,{post,gate,download:()=>{direct++;},
+      runTool:async()=>({stdout,rateLimited:true})}),{code:'rate-limit'});
+    assert.equal(gate.limited,true);
+  }
+  assert.equal(direct,0);
+  assert.deepEqual(await fs.readdir(path.dirname(file)),[]);
+});
+
+test('a staging limit preserves an earlier verified candidate with an explicit warning',async t=>{
+  const file=await destination(t),bytes=sample();
+  const result=await transfer({...clip,directBest:true,ext:'mp4'},file,signal(),null,{
+    post,staging:{maxFile:10},download:async(_url,target)=>fs.writeFile(target,bytes),
+    runTool:async(_,args)=>{
+      const filepath=args[args.indexOf('-o')+1].replace('%(ext)s','mp4');
+      await fs.writeFile(filepath,Buffer.alloc(11));
+      return {stdout:JSON.stringify({filepath})};
+    }
+  });
+  assert.equal(result.workLimited,true);
+  assert.equal(result.source,'direct');
+  assert.deepEqual(await fs.readFile(file),bytes);
+  assert.deepEqual(await fs.readdir(path.dirname(file)),[path.basename(file)]);
 });

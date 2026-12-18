@@ -2,35 +2,49 @@ const {createRemoteWindow,installSnapshot}=require('./remoteWindow');
 const {setTimeout:delay}=require('node:timers/promises');
 const {normalize,mediaURL,decode,command,toolIssue}=require('./sources');
 const {listingCoverage}=require('./coverage');
-const path=require('node:path');
-const {existsSync}=require('node:fs');
+const {limits,boundedText,createWorkBudget,exceeded}=require('./workBudget');
+const {ytFlags,pluginDirectory}=require('./toolPolicy');
 
 const secUidPattern=/^MS4wLjABAAAA[\w-]+$/;
 
-async function runCreatorQuery(account,pluginDir,signal,{probe=false,id,secUid,runner=command}={}){
-  const args=['--ignore-config','--no-plugin-dirs','--plugin-dirs',pluginDir,'--use-extractors','sns:tiktok',
-    '--no-cache-dir','--flat-playlist','--lazy-playlist','--no-progress','--no-warnings','--socket-timeout','12',
+async function runCreatorQuery(account,pluginDir,signal,{probe=false,id,secUid,runner=command,budget}={}){
+  const args=[...ytFlags,'--plugin-dirs',pluginDir,'--use-extractors','sns:tiktok',
+    '--flat-playlist','--lazy-playlist','--no-progress','--no-warnings','--socket-timeout','12',
     '--extractor-retries',probe?'3':'5','--retries','0','--print','%(sns_item)j'];
   if(probe)args.push('--playlist-items','1:3');
   const extra=[];
   if(id && /^\d+$/.test(id))extra.push('post_id='+id);
   if(secUid && secUidPattern.test(secUid))extra.push('sec_uid='+secUid);
   if(extra.length)args.push('--extractor-args','snsaccount:'+extra.join(';'));
-  let issue;
+  let issue,truncated=false,empty=false,pages=0;
   const posts=[];
   let end=false,cutoff=false,incomplete=false,observedSecUid;
   const onRecord=item=>{
     try{
+      if(end || cutoff){incomplete=true;return;}
       if(item?.cutoff===true){
         cutoff=true;
         incomplete=true;
         return;
       }
       if(item?.emptyPage===true && item.last===true){
-        end=true;
+        const bound=item.requested===true && item.operation==='creator' &&
+          typeof item.handle==='string' && item.handle.toLowerCase()===account.handle.toLowerCase() &&
+          secUidPattern.test(item.secUid || '') && (!secUid || item.secUid===secUid) &&
+          (!observedSecUid || item.secUid===observedSecUid) &&
+          Number.isSafeInteger(item.cursor) && item.cursor>=0 &&
+          Number.isSafeInteger(item.pages) && item.pages>0 && item.pages<=limits.pages;
+        const identity=/^\d+$/.test(item.accountId || '') && (!account.accountId || item.accountId===account.accountId);
+        end=bound && (posts.length>0 || (!secUid && identity));
+        empty=end && !posts.length;
+        incomplete ||= !end;
+        if(end){pages=item.pages;observedSecUid=item.secUid;}
         return;
       }
       const batch=accountPage(account,{itemList:[item],statusCode:0,hasMore:!item.last});
+      if(batch.secUid && (secUid && batch.secUid!==secUid || observedSecUid && batch.secUid!==observedSecUid)){
+        incomplete=true;return;
+      }
       posts.push(...batch.posts);
       if(!observedSecUid && batch.secUid)observedSecUid=batch.secUid;
       incomplete ||= batch.incomplete;
@@ -39,31 +53,37 @@ async function runCreatorQuery(account,pluginDir,signal,{probe=false,id,secUid,r
   }
   try{
     const result=await runner('yt-dlp',[...args,'--','https://www.tiktok.com/@'+account.handle],signal,
-      probe?45000:480000,{PYTHONDONTWRITEBYTECODE:'1'},{format:'jsonl',onRecord});
+      probe?45000:480000,{},{format:'jsonl',onRecord,budget});
     if(result?.rateLimited)issue='rate-limit';
-    else if(result?.stderrTruncated)issue='extractor';
+    truncated=Boolean(result?.stderrTruncated);
   }catch(error){
     signal.throwIfAborted();
     issue=toolIssue(error);
+    truncated=Boolean(error.stderrTruncated);
   }
   const errors=issue?[issue]:[];
+  if(truncated && issue!=='extractor')errors.push('extractor');
   if(incomplete || (!end && !probe && !id))errors.push('photos-unverified');
   if(id && !posts.some(p=>p.id===id) && !errors.length)errors.push('unverified');
-  const stop=cutoff?'cutoff':id && posts.some(p=>p.id===id)?'target':end?'end':probe?'probe':'unverified';
-  return {posts,errors,secUid:observedSecUid,cutoff,coverage:listingCoverage('posts',{
-    resolved:posts.length,failed:Number(incomplete),errors,stop,reachedEnd:end && !cutoff})};
+  const stop=cutoff?'cutoff':id?'target':probe?'probe':end?'end':'unverified';
+  return {posts,errors,secUid:observedSecUid,cutoff,stderrTruncated:truncated,coverage:listingCoverage('posts',{
+    pages,requireEmptyEvidence:true,identityVerified:empty,operationVerified:empty,paginationVerified:empty,
+    emptyVerified:empty && !probe && !id,resolved:posts.length,failed:Number(incomplete),errors,stop,reachedEnd:stop==='end'})};
 }
 
-async function creatorPosts(account,signal,{probe=false,id,runner}={}){
-  const pluginDir=[process.resourcesPath,path.resolve(__dirname,'../../../resources')].filter(Boolean)
-    .map(root=>path.join(root,'tiktok-plugins')).find(dir=>existsSync(path.join(dir,'sns','yt_dlp_plugins','extractor','sns_tiktok.py')));
+async function creatorPosts(account,signal,{probe=false,id,runner,budget=createWorkBudget()}={}){
+  if(require('./sources').target('TikTok',account.handle).handle!==account.handle)throw Error('invalid-account');
+  const pluginDir=pluginDirectory();
   if(!pluginDir)return {posts:[],errors:['missing-tool']};
   const cached=secUidPattern.test(account.secUid || '') ? account.secUid : null;
   if(cached){
-    const fast=await runCreatorQuery(account,pluginDir,signal,{probe,id,runner,secUid:cached});
-    if(fast.posts.length || fast.errors.includes('rate-limit') || fast.cutoff || fast.coverage.state==='empty')return fast;
+    const fast=await runCreatorQuery(account,pluginDir,signal,{probe,id,runner,budget,secUid:cached});
+    signal.throwIfAborted();
+    if(fast.posts.length || fast.stderrTruncated || budget.limited || fast.errors.includes('rate-limit') || fast.cutoff || !budget.remaining('records') ||
+       !budget.remaining('output'))return fast;
   }
-  return runCreatorQuery(account,pluginDir,signal,{probe,id,runner});
+  signal.throwIfAborted();
+  return runCreatorQuery(account,pluginDir,signal,{probe,id,runner,budget});
 }
 
 function accountPage(account,page) {
@@ -144,33 +164,169 @@ async function checkTikTokViewer(session,signal){
     const issue=classifyListingResponse(response.status);
     return {issue:issue && issue!=='photos-unverified'?issue:'unverified'};
   }
-  return {authenticatedEvidence:tikTokViewerEvidence(await response.text())};
+  try{return {authenticatedEvidence:tikTokViewerEvidence(await boundedText(response,limits.viewer,signal))};}
+  catch(error){
+    signal.throwIfAborted();
+    if(error.code==='unverified')return {issue:'unverified'};
+    throw error;
+  }
 }
 
-async function webPosts(account,jar,signal,{probe=false,id,BrowserWindow}={}) {
+// Read only the target's identity from the loaded profile. The signed-in
+// viewer and a cached secUid are not proof of the current target.
+function targetProfile(){
+  const text=document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent;
+  if(!text || text.length>8*1024*1024)return null;
+  const user=JSON.parse(text)?.__DEFAULT_SCOPE__?.['webapp.user-detail']?.userInfo?.user;
+  if(!user)return null;
+  return {handle:user.uniqueId,secUid:user.secUid,id:user.id,url:location.href};
+}
+
+const networkBuffers={maxTotalBufferSize:limits.body*limits.concurrent,maxResourceBufferSize:limits.body};
+function decodedBody(response,budget) {
+  const {body,base64Encoded}=response;
+  if(typeof body!=='string')throw exceeded();
+  let bytes;
+  if(base64Encoded){
+    if(body.length>4*Math.ceil(limits.body/3) || body.length%4 || /[^A-Za-z0-9+/=]/.test(body))throw exceeded();
+    bytes=body.length/4*3-(body.endsWith('==')?2:body.endsWith('=')?1:0);
+  }else bytes=Buffer.byteLength(body);
+  if(bytes>limits.body)throw exceeded();
+  budget.consume('decoded',bytes);
+  if(!base64Encoded)return body;
+  const buffer=Buffer.from(body,'base64');
+  if(buffer.length!==bytes)throw exceeded();
+  return buffer.toString('utf8');
+}
+
+function listingRequest(value) {
+  try{
+    const url=new URL(value);
+    if(url.origin==='https://www.tiktok.com' && !url.username && !url.password &&
+       url.pathname==='/api/post/item_list/')return url;
+  }catch{}
+}
+
+async function webPosts(account,jar,signal,{probe=false,id,BrowserWindow,validate,budget=createWorkBudget()}={}) {
+  if(require('./sources').target('TikTok',account.handle).handle!==account.handle)throw Error('invalid-account');
+  const profile='https://www.tiktok.com/@'+account.handle;
   const {win,load,dispose}=createRemoteWindow('TikTok',{purpose:'list',BrowserWindow});
   const wc=win.webContents, dbg=wc.debugger;
-  const posts=new Map(), pending=new Map();
-  const visited=new Set();
-  const issues=new Set();
-  let cursor='0',end=false,partial=false,pages=0,last=Date.now(),onMessage,reading=Promise.resolve();
-  let authenticatedEvidence=false;
+  const posts=new Map(),pending=new Map(),visited=new Set(),requests=new Set(),issues=new Set();
+  let cursor='0',end=false,partial=false,pages=0,last=Date.now(),target,frame,bytes=0;
+  let authenticatedEvidence=false,disposed=false,active=0;
   const timers=new AbortController();
   const timed=async(task,ms)=>{
     const timer=new AbortController();
     try{return await Promise.race([task,delay(ms,false,{signal:AbortSignal.any([signal,timer.signal,timers.signal]),ref:false})]);}
     finally{timer.abort();}
   };
+  function fail(issue='photos-unverified'){issues.add(issue);}
+  function accept(body,entry){
+    if(end || entry.cursor!==cursor || visited.has(cursor))throw Error('cursor');
+    const issue=classifyListingResponse(200,body);
+    if(issue){fail(issue);return;}
+    const page=decode(body);
+    const batch=accountPage({...account,accountId:String(target.id)},page);
+    if(page.itemList.some(item=>item?.author?.secUid && item.author.secUid!==target.secUid))throw Error('identity');
+    budget.consume('items',page.itemList.length);
+    for(const post of batch.posts)posts.set(post.id,post);
+    pages++;partial ||= batch.incomplete;last=Date.now();
+    end=page.hasMore===false;
+    visited.add(cursor);
+    if(!end){
+      const next=String(page.cursor);
+      if(!/^\d+$/.test(next) || visited.has(next))throw Error('cursor');
+      cursor=next;
+    }
+  }
+  // Read at most two bodies concurrently. Commit in request order so that a
+  // fast second response cannot establish its own cursor or skip a failure.
+  function pump(){
+    if(disposed || !target || signal.aborted)return;
+    while(pending.size){
+      const [key,first]=pending.entries().next().value;
+      if(!first.done)break;
+      pending.delete(key);
+      if(first.failed){fail();pending.clear();return;}
+      try{validate?.();accept(decodedBody(first.response,budget),first);}
+      catch{fail();pending.clear();return;}
+    }
+    // A ready body still occupies a slot until its earlier sibling commits.
+    // Charge decoded bytes in cursor order, including for base64 responses.
+    let slots=limits.concurrent;
+    for(const [requestId,entry] of pending){
+      if(slots--===0 || active>=limits.concurrent || budget.limited)break;
+      if(!entry.ready || entry.started)continue;
+      if(entry.frameId!==frame.id || entry.loaderId!==frame.loaderId || entry.secUid!==target.secUid){
+        fail();pending.delete(requestId);continue;
+      }
+      entry.started=true;
+      active++;
+      timed(dbg.sendCommand('Network.getResponseBody',{requestId}),10000).then(response=>{
+        if(disposed || signal.aborted)return;
+        if(!response)throw exceeded();
+        entry.response=response;
+      }).catch(()=>{entry.failed=true;}).finally(()=>{
+        entry.done=true;
+        active--;
+        pump();
+      });
+    }
+  }
+  function onMessage(_event,method,p){
+    if(disposed || !method.startsWith('Network.'))return;
+    const key=p.requestId;
+    const entry=pending.get(key);
+    try{
+      if(method==='Network.requestWillBeSent'){
+        const url=listingRequest(p.request?.url);
+        if(!url && !entry)return;
+        if(end || issues.size)return;
+        if(!url || typeof key!=='string' || !key || requests.has(key) || p.redirectResponse ||
+           p.request.method!=='GET' || p.documentURL!==profile ||
+           !p.frameId || !p.loaderId || url.searchParams.getAll('secUid').length!==1 ||
+           url.searchParams.getAll('cursor').length!==1 || pending.size>=limits.pending)throw exceeded();
+        const start=url.searchParams.get('cursor'),secUid=url.searchParams.get('secUid');
+        if(!/^\d+$/.test(start) || !secUidPattern.test(secUid))throw Error('invalid-listing');
+        budget.consume('pages');
+        requests.add(key);
+        pending.set(key,{frameId:p.frameId,loaderId:p.loaderId,url:url.href,secUid,cursor:start,bytes:0,at:Date.now()});
+      }else if(method==='Network.responseReceived'){
+        const url=listingRequest(p.response?.url);
+        if(!url && !entry)return;
+        const issue=classifyListingResponse(p.response.status);
+        if(issue){fail(issue);pending.delete(key);return;}
+        if(!entry || entry.received || entry.url!==url?.href || entry.frameId!==p.frameId ||
+           entry.loaderId!==p.loaderId)throw Error('invalid-response');
+        entry.received=true;
+      }else if(entry){
+        if(method==='Network.loadingFailed'){fail('network');pending.delete(key);return;}
+        if(method==='Network.dataReceived'){
+          if(!entry.received || entry.ready || !Number.isSafeInteger(p.dataLength) || p.dataLength<0 ||
+             (entry.bytes+=p.dataLength)>limits.body || (bytes+=p.dataLength)>limits.decoded)throw exceeded();
+        }
+        if(method==='Network.loadingFinished'){
+          if(!entry.received || entry.ready || !entry.bytes)throw exceeded();
+          entry.ready=true;
+          pump();
+        }
+      }
+    }catch{fail();pending.delete(key);}
+  }
   const destroy=()=>{
-    try{if(onMessage)dbg.removeListener('message',onMessage);}catch{}
+    if(disposed)return;
+    disposed=true;
+    dbg.removeListener('message',onMessage);
     timers.abort();
+    pending.clear();
     try{if(dbg.isAttached())dbg.detach();}catch{}
     if(!win.isDestroyed())win.destroy();
   };
   signal.addEventListener('abort',destroy,{once:true});
   try{
     signal.throwIfAborted();
-    await installSnapshot(wc.session,'TikTok',jar,signal);
+    await installSnapshot(wc.session,'TikTok',jar,signal,validate);
     if(probe && jar){
       const viewer=await checkTikTokViewer(wc.session,signal);
       if(!viewer.authenticatedEvidence){
@@ -178,66 +334,56 @@ async function webPosts(account,jar,signal,{probe=false,id,BrowserWindow}={}) {
         return {posts:[],errors:[issue],authenticatedEvidence:false,
           coverage:listingCoverage('posts',{stop:issue,errors:[issue],resolved:0})};
       }
-      authenticatedEvidence=viewer.authenticatedEvidence;
+      authenticatedEvidence=true;
     }
+    validate?.();
     await load('about:blank');
-    dbg.attach('1.3');
-    onMessage=(_event,method,p)=>{
-      if(method==='Network.responseReceived'){
-        let u;
-        try{u=new URL(p.response.url);}catch{return;}
-        if(u.origin!=='https://www.tiktok.com' || u.pathname!=='/api/post/item_list/')return;
-        const error=classifyListingResponse(p.response.status);
-        if(error)issues.add(error);
-        else pending.set(p.requestId,u.searchParams.get('cursor') || '0');
-        return;
-      }
-      if(!pending.has(p.requestId))return;
-      if(method==='Network.loadingFailed'){issues.add('network');pending.delete(p.requestId);return;}
-      if(method!=='Network.loadingFinished')return;
-      const start=pending.get(p.requestId);pending.delete(p.requestId);
-      reading=reading.then(async()=>{
-        if(end || signal.aborted)return;
-        if(start!==cursor){issues.add('photos-unverified');return;}
-        const r=await dbg.sendCommand('Network.getResponseBody',{requestId:p.requestId});
-        const body=r.base64Encoded?Buffer.from(r.body,'base64').toString():r.body;
-        const issue=classifyListingResponse(200,body);
-        if(issue){issues.add(issue);return;}
-        const page=decode(body);
-        const batch=accountPage(account,page);
-        for(const post of batch.posts)posts.set(post.id,post);
-        pages++;partial ||= batch.incomplete;last=Date.now();
-        end=page.hasMore===false;
-        visited.add(start);
-        if(!end && (!page.cursor || visited.has(String(page.cursor))))issues.add('photos-unverified');
-        cursor=String(page.cursor);
-      }).catch(()=>issues.add('photos-unverified'));
-    };
-    dbg.on('message',onMessage);
-    await dbg.sendCommand('Network.enable');
-    const loaded=await timed(load('https://www.tiktok.com/@'+account.handle).then(()=>true),15000);
-    if(!loaded && !issues.size && !end)issues.add('network');
+    try{
+      dbg.attach('1.3');
+      dbg.on('message',onMessage);
+      if(!await timed(dbg.sendCommand('Network.enable',networkBuffers).then(()=>true),5000))throw exceeded();
+    }catch{throw exceeded();}
+    validate?.();
+    const loaded=await timed(load(profile).then(()=>true),15000);
+    if(!loaded)throw Error('network');
+    signal.throwIfAborted();
+    const root=await timed(dbg.sendCommand('Page.getFrameTree'),5000);
+    frame=root?.frameTree?.frame;
+    const actor=await timed(wc.executeJavaScriptInIsolatedWorld(1001,[{code:'('+targetProfile.toString()+')()'}]),5000);
+    if(!frame?.id || !frame.loaderId || frame.url!==profile || actor?.url!==profile ||
+       actor.handle?.toLowerCase()!==account.handle.toLowerCase() || !secUidPattern.test(actor.secUid || '') ||
+       !/^\d+$/.test(actor.id) || account.accountId && String(actor.id)!==account.accountId)throw exceeded();
+    target=actor;
+    pump();
     const deadline=Date.now()+(probe?15000:180000);
     while(!end && !issues.size && !(id && posts.has(id)) && !(probe && pages) && Date.now()<deadline && Date.now()-last<20000){
       signal.throwIfAborted();
-      await timed(wc.executeJavaScript('window.scrollTo(0,document.documentElement.scrollHeight)').catch(()=>{}),1000);
-      await delay(500,undefined,{signal});
+      validate?.();
+      if(pending.size){
+        if([...pending.values()].some(item=>Date.now()-item.at>15000)){fail('network');break;}
+        await delay(20,undefined,{signal});
+      }else{
+        await timed(wc.executeJavaScript('window.scrollTo(0,document.documentElement.scrollHeight)').catch(()=>{}),1000);
+        await delay(500,undefined,{signal});
+      }
     }
-    await reading;
-    if(!end && !issues.size && !(id && posts.has(id)) && !(probe && pages))issues.add('network');
-  }catch{signal.throwIfAborted();issues.add('network');}
+    while(active && !signal.aborted)await delay(10,undefined,{signal});
+    validate?.();
+    if(pending.size && !probe && !id)fail();
+    if(!end && !issues.size && !(id && posts.has(id)) && !(probe && pages))fail('network');
+  }catch(error){signal.throwIfAborted();fail(['expired','aborted','unverified'].includes(error.code)?error.code:'network');}
   finally{
     signal.removeEventListener('abort',destroy);
-    if(!win.isDestroyed())destroy();
-    else if(onMessage)dbg.removeListener('message',onMessage);
+    destroy();
     await dispose();
-    await reading;
   }
   signal.throwIfAborted();
-  if(partial || (id && !posts.has(id) && !issues.size))issues.add('photos-unverified');
+  if(partial || (id && !posts.has(id) && !issues.size))fail();
   const errors=[...issues];
-  const stop=errors[0] || (end?'end':probe?'probe':'target');
+  const stop=errors[0] || (probe?'probe':id?'target':end?'end':'unverified');
   return {posts:[...posts.values()],errors,...(probe?{authenticatedEvidence}:{}),coverage:listingCoverage('posts',{
-    pages,stop,errors,resolved:posts.size,failed:Number(partial),reachedEnd:end})};
+    requireEmptyEvidence:true,identityVerified:Boolean(target),operationVerified:pages>0,paginationVerified:end,
+    emptyVerified:stop==='end' && !partial,pages,stop,errors,resolved:posts.size,failed:Number(partial),reachedEnd:end && !probe && !id})};
 }
-module.exports={tikTokViewerEvidence,accountPage,webPosts,creatorPosts,classifyListingResponse};
+module.exports={tikTokViewerEvidence,accountPage,webPosts,creatorPosts,classifyListingResponse,
+  checkTikTokViewer,decodedBody,networkBuffers};

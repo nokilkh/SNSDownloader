@@ -33,7 +33,7 @@
     },
     "publish": null,
     "extraResources": [
-      {"from":"resources/tiktok-plugins","to":"tiktok-plugins","filter":["**/*.py"]}
+      {"from":"resources/tiktok-plugins","to":"tiktok-plugins","filter":["sns/yt_dlp_plugins/extractor/sns_tiktok.py"]}
     ],
     "mac": {
       "category": "public.app-category.utilities",
@@ -49,6 +49,7 @@
       "artifactName": "SNS-Downloader-${version}-macOS-${arch}.${ext}"
     },
     "win": {
+      "files": ["src/main/sns/windows-tool-hashes.json"],
       "extraResources": [
         {
           "from": "resources/tools/windows",
@@ -58,9 +59,11 @@
             "ffmpeg.exe",
             "ffprobe.exe",
             "deno.exe",
-            "LICENSE*",
-            "NOTICE*",
-            "gallery-dl.exe"
+            "gallery-dl.exe",
+            "LICENSE-DENO.txt",
+            "LICENSE-YT-DLP.txt",
+            "LICENSE-FFMPEG.txt",
+            "LICENSE-GALLERY-DL.txt"
           ]
         }
       ],
@@ -84,13 +87,50 @@
       "allowToChangeInstallationDirectory": true,
       "artifactName": "SNS-Downloader-${version}-Windows-${arch}-Setup.${ext}"
     },
+    "asarUnpack": ["src/main/sns/windows-acl.ps1"],
     "files": [
-      "src/main/sns/**/*",
-      "src/renderer/sns/**/*",
+      "src/main/sns/archive.js",
+      "src/main/sns/archiveMarkdown.js",
+      "src/main/sns/authTemp.js",
+      "src/main/sns/backupResult.js",
+      "src/main/sns/concurrency.js",
+      "src/main/sns/contentMerge.js",
+      "src/main/sns/coverage.js",
+      "src/main/sns/credentials.js",
+      "src/main/sns/diagnostics.js",
+      "src/main/sns/exportArchive.js",
+      "src/main/sns/galleryRoutes.js",
+      "src/main/sns/instagramWeb.js",
+      "src/main/sns/library.js",
+      "src/main/sns/login.js",
+      "src/main/sns/main.js",
+      "src/main/sns/mediaDownload.js",
+      "src/main/sns/mediaProbe.js",
+      "src/main/sns/mediaQuality.js",
+      "src/main/sns/networkPolicy.js",
+      "src/main/sns/operations.js",
+      "src/main/sns/postLink.js",
+      "src/main/sns/preload.js",
+      "src/main/sns/recordSchema.js",
+      "src/main/sns/records.js",
+      "src/main/sns/remoteWindow.js",
+      "src/main/sns/retry.js",
+      "src/main/sns/safeFile.js",
+      "src/main/sns/safeRequest.js",
+      "src/main/sns/sources.js",
+      "src/main/sns/tiktokWeb.js",
+      "src/main/sns/toolPolicy.js",
+      "src/main/sns/windows-acl.ps1",
+      "src/main/sns/windowsAcl.js",
+      "src/main/sns/workBudget.js",
+      "src/main/sns/xHistory.js",
+      "src/renderer/sns/app.js",
+      "src/renderer/sns/index.html",
+      "src/renderer/sns/styles.css",
+      "src/renderer/sns/uiText.js",
       "package.json",
       "README.md",
-      "LICENSE",
-      "!**/*.test.js"
+      "LICENSE"
     ],
     "portable": {
       "artifactName": "SNS-Downloader-${version}-Windows-${arch}-Portable.${ext}"

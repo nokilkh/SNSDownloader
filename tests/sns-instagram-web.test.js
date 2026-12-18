@@ -127,7 +127,7 @@ test('reuses one Instagram session for reels, stories and highlights via GraphQL
         }
         assert.deepEqual(variables.reel_ids,['highlight:99']);
         return Response.json({data:{xdt_api__v1__feed__reels_media__connection:{edges:[{node:{
-          id:'highlight:99',
+          id:'highlight:99',user:node.user,
           items:[{pk:'77',media_type:2,taken_at:1795000000,
             video_versions:[
               {url:'https://scontent.cdninstagram.com/hl-small.mp4',width:10,height:10},
@@ -211,7 +211,7 @@ test('resolves rotated story GraphQL doc_id and relay providers from Instagram J
 test('an empty extra Instagram list is success and a rejected list stays in that scope',async()=>{
   const owned={...account,accountId:'123'};
   const empty=await instagramWebScope(owned,jar,signal,{scope:'reels',interval:0,fetcher:async url=>String(url).endsWith('/')?
-    new Response(home):Response.json({data:{fetch__XDTUserDict:{connection:{edges:[],page_info:{has_next_page:false}}}}})});
+    new Response(home):Response.json({data:{fetch__XDTUserDict:{clips_connection:{edges:[],page_info:{has_next_page:false}}}}})});
   assert.deepEqual(empty.posts,[]);
   assert.deepEqual(empty.errors,[]);
   assert.equal(empty.coverage.state,'empty');
@@ -426,7 +426,7 @@ test('instagramWebPosts scans past 12 known posts to a 2019 post after range exp
 test('instagramWebScope reuses opCache and refreshes automatically when cached docId fails',async()=>{
   const owned={...account,accountId:'123'};
   const homeWithBundle=home+' <link href="https://static.cdninstagram.com/rsrc.php/v4/fresh.js">';
-  const storeMap=new Map([['PolarisStoriesV3ReelPageGalleryQuery',{docId:'stale-doc-id',params:[]}]]);
+  const storeMap=new Map([['PolarisStoriesV3ReelPageGalleryQuery',{docId:'123000',params:[]}]]);
   const opCache={
     get:name=>storeMap.get(name)||null,
     set:(name,val)=>storeMap.set(name,val),
@@ -440,14 +440,14 @@ test('instagramWebScope reuses opCache and refreshes automatically when cached d
     if(address==='https://static.cdninstagram.com/rsrc.php/v4/fresh.js'){
       bundleFetches++;
       return new Response(
-        '__d("PolarisStoriesV3ReelPageGalleryQuery_instagramRelayOperation",[],(function(a,b,c,d,e,f){e.exports="fresh-doc-id"}));'+
+        '__d("PolarisStoriesV3ReelPageGalleryQuery_instagramRelayOperation",[],(function(a,b,c,d,e,f){e.exports="123001"}));'+
         '__d("PolarisStoriesV3ReelPageGalleryQuery$Parameters",[],(function(){}));'
       );
     }
     if(address.includes('/api/graphql')){
       const docId=options.body.get('doc_id');
       usedDocIds.push(docId);
-      if(docId==='stale-doc-id')return Response.json({errors:[{message:'invalid query'}]});
+      if(docId==='123000')return Response.json({errors:[{message:'invalid query'}]});
       return Response.json({data:{xdt_api__v1__feed__reels_media__connection:{edges:[],page_info:{has_next_page:false}}}});
     }
     throw new Error('unexpected '+address);
@@ -455,8 +455,8 @@ test('instagramWebScope reuses opCache and refreshes automatically when cached d
   const first=await instagramWebScope(owned,jar,signal,{scope:'story',fetcher,interval:0,sessionBox:{},opCache});
   assert.deepEqual(first.errors,[]);
   assert.equal(bundleFetches,1);
-  assert.deepEqual(usedDocIds,['stale-doc-id','fresh-doc-id']);
-  assert.equal(storeMap.get('PolarisStoriesV3ReelPageGalleryQuery').docId,'fresh-doc-id');
+  assert.deepEqual(usedDocIds,['123000','123001']);
+  assert.equal(storeMap.get('PolarisStoriesV3ReelPageGalleryQuery').docId,'123001');
 
   // Second call in a fresh session uses cached docId directly without fetching bundle.
   const second=await instagramWebScope(owned,jar,signal,{scope:'story',fetcher,interval:0,sessionBox:{},opCache});
@@ -466,14 +466,15 @@ test('instagramWebScope reuses opCache and refreshes automatically when cached d
 
 const owned={...account,accountId:'123'};
 const connection=(nodes,next)=>({edges:nodes.map(node=>({node})),page_info:{has_next_page:Boolean(next),end_cursor:next}});
-const listing=(nodes,next)=>Response.json({data:{connection:connection(nodes,next)}});
+const reelList=(nodes,next)=>Response.json({data:{fetch__XDTUserDict:{clips_connection:connection(nodes,next)}}});
+const listing=(nodes,next)=>Response.json({data:{xdt_api__v1__feed__reels_media__connection:connection(nodes,next)}});
 const story=id=>({...node.carousel_media[0],pk:String(id),taken_at:node.taken_at});
 
 test('Reels tracks eight resolved, one confirmed foreign and one invalid item at end',async()=>{
   const nodes=Array.from({length:8},(_,i)=>({...node,pk:String(i+1)}));
   nodes.push({...node,pk:'9',user:{pk:'456',username:'other'}},{pk:'10',user:node.user,code:'Test'});
   const result=await instagramWebScope(owned,jar,signal,{scope:'reels',interval:0,fetcher:async url=>
-    url.endsWith('/graphql')?listing(nodes):url.endsWith('/info/')?Response.json({items:[node]}):new Response(home)});
+    url.endsWith('/graphql')?reelList(nodes):url.endsWith('/info/')?Response.json({items:[node]}):new Response(home)});
   const {seen,resolved,failed,skippedForeign,failedIds,reachedEnd,state}=result.coverage;
   assert.deepEqual({seen,resolved,failed,skippedForeign,failedIds,reachedEnd,state},
     {seen:10,resolved:8,failed:1,skippedForeign:1,failedIds:['10'],reachedEnd:true,state:'partial'});
@@ -484,7 +485,7 @@ test('Reels clears only a matching failure after successful rehydration',async()
   let info=0;
   const result=await instagramWebScope(owned,jar,signal,{scope:'reels',interval:0,fetcher:async url=>{
     if(url.endsWith('/info/'))return Response.json({items:[++info===1?{...node,code:'Wrong'}:node]});
-    if(url.endsWith('/graphql'))return listing([{...node,carousel_media:undefined}],info===0?'second':null);
+    if(url.endsWith('/graphql'))return reelList([{...node,carousel_media:undefined}],info===0?'second':null);
     return new Response(home);
   }});
   assert.equal(info,2);
@@ -497,22 +498,19 @@ test('a failed posts bootstrap does not block independent Stories and invalid me
   const sessionBox={};
   const first=await instagramWebPosts(owned,jar,signal,{sessionBox,fetcher:async()=>new Response('bad')});
   assert.equal(first.coverage.state,'unverified');
-  const original=global.fetch;
-  try{
-    global.fetch=async url=>url.endsWith('/graphql')?listing([{id:'123',items:[story(1),{pk:'2'},story(3)]}]):
-      url.endsWith('/info/')?Response.json({items:[{...story(4),user:node.user}]}):new Response(home);
-    const result=await instagramWebScope(owned,jar,signal,{scope:'story',sessionBox,interval:0});
-    assert.deepEqual(result.posts.map(p=>p.id),['1','3']);
-    assert.deepEqual(result.errors,['stories-unverified']);
-    assert.equal(result.coverage.seen,3);
-    assert.deepEqual(result.coverage.failedIds,['2']);
-  }finally{global.fetch=original;}
+  const fetcher=async url=>url.endsWith('/graphql')?listing([{id:'123',user:node.user,items:[story(1),{pk:'2'},story(3)]}]):
+    url.endsWith('/info/')?Response.json({items:[{...story(4),user:node.user}]}):new Response(home);
+  const result=await instagramWebScope(owned,jar,signal,{scope:'story',fetcher,sessionBox,interval:0});
+  assert.deepEqual(result.posts.map(p=>p.id),['1','3']);
+  assert.deepEqual(result.errors,['stories-unverified']);
+  assert.equal(result.coverage.seen,3);
+  assert.deepEqual(result.coverage.failedIds,['2']);
 });
 
 test('Story info 429 keeps previous items and stops subsequent requests',async()=>{
   let calls=0;
   const result=await instagramWebScope(owned,jar,signal,{scope:'story',interval:0,fetcher:async url=>{
-    if(url.endsWith('/graphql'))return listing([{id:'123',items:[story(1),{pk:'2'},{pk:'3'}]}]);
+    if(url.endsWith('/graphql'))return listing([{id:'123',user:node.user,items:[story(1),{pk:'2'},{pk:'3'}]}]);
     if(url.endsWith('/info/')){calls++;return new Response(null,{status:429});}
     return new Response(home);
   }});
@@ -533,7 +531,7 @@ test('Highlights traverses two tray pages, requests 5 + 3 and checks returned ID
         return Response.json({data:{highlights:connection(tray,after?null:'more')}});
       }
       batches.push(ids.length);
-      return listing(ids.map(id=>({id:mismatch && id==='highlight:8'?'highlight:88':id,items:[story(id.split(':')[1])]})));
+      return listing(ids.map(id=>({id:mismatch && id==='highlight:8'?'highlight:88':id,user:node.user,items:[story(id.split(':')[1])]})));
     }});
     assert.deepEqual(batches,[5,3]);
     assert.equal(result.posts.length,mismatch?7:8);
@@ -546,12 +544,84 @@ test('Highlights requires page_info and unique cursors even for an empty tray',a
     let pages=0;
     const result=await instagramWebScope(owned,jar,signal,{scope:'highlight',interval:0,fetcher:async(url,options)=>{
       if(!url.endsWith('/graphql'))return new Response(home);
-      if(JSON.parse(options.body.get('variables')).reel_ids)return listing([{id:'highlight:1',items:[story(1)]}]);
+      if(JSON.parse(options.body.get('variables')).reel_ids)return listing([{id:'highlight:1',user:node.user,items:[story(1)]}]);
       pages++;
       return Response.json({data:{highlights:mode==='missing'?{edges:[]}:
         mode==='repeat'?connection([{id:'highlight:1'}],'repeat'):connection([])}});
     }});
     assert.equal(pages,mode==='repeat'?2:1);
     assert.deepEqual(result.errors,mode==='empty'?[]:['highlights-unverified']);
+  }
+});
+
+test('IG rejects stale rotation while a request is pending and checks the next page after expiry',async()=>{
+  for(const during of ['response','page']){
+    let calls=0,current=true;
+    const sessionBox={};
+    const validate=()=>{if(!current)throw Error('expired');};
+    const fetcher=async()=>{
+      if(++calls===1)return new Response(home);
+      if(during==='response')current=false;
+      const headers=new Headers();
+      headers.append('Set-Cookie','csrftoken=rotated; Path=/; Secure');
+      headers.append('Set-Cookie','tracking=unrelated; Path=/; Secure');
+      return Response.json(page([node],'next'),{headers});
+    };
+    const options={sessionBox,validate,interval:0,fetcher,onPage:()=>{current=false;}};
+    const result=await instagramWebPosts(account,jar,signal,options);
+    assert.ok(result.errors.includes('expired'));
+    assert.equal(calls,2);
+    assert.equal(sessionBox.current.cookies.has('tracking'),false);
+    assert.equal(sessionBox.current.cookies.get('csrftoken'),during==='response'?'fixture-csrf':'rotated');
+    const retry=await instagramWebPosts(account,jar,signal,options);
+    assert.ok(retry.errors.includes('expired'));
+    assert.equal(calls,2);
+  }
+});
+
+test('only the requested operation and account can prove empty IG scopes',async()=>{
+  const read=(scope,data,errors)=>instagramWebScope(owned,jar,signal,{scope,interval:0,
+    fetcher:async url=>url.endsWith('/graphql')?Response.json({data,errors}):new Response(home)});
+  const media=nodes=>({xdt_api__v1__feed__reels_media__connection:connection(nodes)});
+  for(const scope of ['story','reels','highlight']){
+    for(const data of [{connection:connection([])},{fetch__XDTUserDict:{connection:connection([])}}]){
+      assert.equal((await read(scope,data)).coverage.state,'unverified');
+    }
+  }
+  for(const [scope,data] of [['story',media([])],['story',media([{reel_id:'123',items:[]}])],
+    ['story',media([{id:'123',items:[]}])],['highlight',{highlights:connection([])}],
+    ['reels',{fetch__XDTUserDict:{id:'123',clips_connection:connection([])}}]]){
+    const result=await read(scope,data);
+    assert.equal(result.coverage.state,'empty');
+    assert.equal(result.coverage.emptyVerified,true);
+    assert.equal((await read(scope,data,[{message:'denied'}])).coverage.state,'unverified');
+  }
+  for(const entry of [{id:'456',items:[]},{id:'123',reel_id:'456',items:[]},
+    {id:'123',user:{pk:'456'},items:[]},{id:'123'}]){
+    assert.equal((await read('story',media([entry]))).coverage.state,'unverified');
+  }
+  assert.equal((await read('reels',{fetch__XDTUserDict:{id:'456',clips_connection:connection([])}})).coverage.state,'unverified');
+  for(const user of [null,{pk:'456'},node.user]){
+    const r=await instagramWebPosts(owned,jar,signal,{fetcher:async url=>{
+      if(!url.endsWith('/graphql'))return new Response(home);
+      const response=page([]);
+      response.data.user=user;
+      return Response.json(response);
+    }});
+    assert.equal(r.coverage.state,user===node.user?'empty':'unverified');
+  }
+});
+
+test('bundle and profile 429 stop operation discovery without another request',async()=>{
+  for(const limitAt of [1,2,3]){
+    const calls=[];
+    const result=await instagramWebScope(owned,jar,signal,{scope:'story',interval:0,fetcher:async url=>{
+      calls.push(url);
+      if(calls.length===1)return new Response(home+['a','b'].map(s=>
+        '<link href="https://static.cdninstagram.com/rsrc.php/v4/'+s+'.js">').join(''));
+      return new Response('',{status:calls.length===limitAt+1?429:200});
+    }});
+    assert.deepEqual(result.errors,['rate-limit']);
+    assert.equal(calls.length,limitAt+1);
   }
 });

@@ -267,3 +267,21 @@ test('a newly identified album slot survives an X media cooldown without admitti
   assert.equal(f.state().accounts[0].canRetry,false);
   assert.equal((await scan(f.root)).length,1);
 });
+
+test('manually deleted X gaps do not become retry items and normal update rechecks only that HK day',async t=>{
+  const reads=[];
+  const f=await fixture(t,{trashItem:async folder=>fs.rename(folder,path.join(f.root,'removed')),
+    enumerate:async(a,s,url)=>{reads.push(new URL(url).searchParams.get('q'));return {posts:[post],errors:[]};}});
+  f.call('save-account','X','example',from,null,through);
+  await f.update();
+  const value=f.coverage();
+  value.pending=[{key:'X:17:'+post.id,day:calendarDay(Date.parse(post.date)),issues:['unavailable'],mediaIds:[]}];
+  await f.call('delete-posts',f.selection(await f.call('library')));
+  assert.equal(f.state().accounts[0].canRetry,false);
+  assert.equal((await f.update(true)).reason,'no-retry-items');
+  assert.equal(reads.length,1);
+  await f.update();
+  assert.deepEqual(reads.slice(1),['from:example since:2026-06-14 until:2026-06-16']);
+  assert.equal((await scan(f.root)).length,1);
+  assert.deepEqual(f.coverage().xHistory,value.xHistory);
+});

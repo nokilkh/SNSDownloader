@@ -186,3 +186,15 @@ test('main process language changes accept exactly the supported UI locales',asy
     assert.equal(f.call('state').lang,value);
   }
 });
+
+test('platform snapshots strip unrelated first-party cookies, sibling subdomains and non-root paths',()=>{
+  for(const [platform,site] of Object.entries(require('../src/main/sns/sources').sites)){
+    const make=name=>({name,domain:'.'+site.host,path:'/',secure:true,value:'fixture'});
+    const required=site.loginCookies.map(make);
+    const extra={...required[0],value:'unrelated'};
+    const result=loginSnapshot([...required,make('tracking'),{...extra,path:'/other'},
+      {...extra,domain:'cdn.'+site.host}],platform);
+    assert.equal(result,loginSnapshot(required,platform));
+    assert.doesNotMatch(result,/tracking|unrelated/);
+  }
+});

@@ -52,3 +52,17 @@ test('only verified results advance success and account reasons do not inflate m
   assert.equal(finish({stopped:true,fatalError:true}).phase,'stopped');
   assert.equal(isCoverageComplete({scopes:{posts:coverage,reels:listingCoverage('reels',{failed:1})}}),false);
 });
+
+test('a strict empty listing requires all four proofs and a full operation',()=>{
+  const proof={requireEmptyEvidence:true,pages:1,identityVerified:true,operationVerified:true,
+    paginationVerified:true,emptyVerified:true};
+  const empty=listingCoverage('posts',proof);
+  assert.ok(isCoverageComplete(empty));
+  assert.equal(isCoverageComplete(listingCoverage('posts'),{requireEmptyEvidence:true}),false);
+  for(const change of [{identityVerified:false},{operationVerified:false},{paginationVerified:false},{emptyVerified:false},
+    {pages:0},{stop:'probe'},{stop:'cutoff'},{stop:'target'},{reachedEnd:false}]){
+    assert.equal(listingCoverage('posts',{...proof,...change}).state,'unverified');
+    assert.equal(isCoverageComplete({...empty,...change}),false);
+  }
+  for(const key of ['rateLimited','stderrTruncated'])assert.equal(isCoverageComplete({...empty,[key]:true}),false);
+});

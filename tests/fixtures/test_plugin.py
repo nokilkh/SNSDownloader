@@ -1,13 +1,33 @@
 import sys
-from yt_dlp.version import __version__
-assert __version__ == '2026.08.19', __version__
 def offline(event, args):
     if event in ('socket.connect','socket.getaddrinfo'):
         raise RuntimeError('offline fixture')
 sys.addaudithook(offline)
+from yt_dlp.version import __version__
+assert __version__ == '2026.08.19'
+count = 0
+def passed():
+    global count
+    count += 1
+    print('OK')
 
 import importlib.util, json
-from yt_dlp import YoutubeDL
+from pathlib import Path
+from yt_dlp import YoutubeDL, parse_options, globals as settings
+from yt_dlp.plugins import load_all_plugins
+base = ['--ignore-config', '--no-plugin-dirs', '--no-remote-components', '--no-cache-dir']
+ordinary = parse_options([*base, '--max-filesize', '4G'])
+assert ordinary.ydl_opts['max_filesize'] == 4 * 1024 ** 3
+assert not ordinary.options.plugin_dirs and not ordinary.options.remote_components
+passed()
+root = str(Path(sys.argv[1]).resolve().parents[3])
+creator = parse_options([*base, '--plugin-dirs', root, '--use-extractors', 'sns:tiktok'])
+assert creator.options.plugin_dirs == [root]
+settings.plugin_dirs.value = creator.options.plugin_dirs
+load_all_plugins()
+assert list(settings.plugin_ies.value) == ['SNSAccountIE']
+assert list(YoutubeDL({**creator.ydl_opts, 'quiet': True, 'no_warnings': True})._ies) == ['SNSAccount']
+passed()
 spec = importlib.util.spec_from_file_location('sns_tiktok', sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -24,7 +44,7 @@ ie._download_webpage = lambda *a, **kw: (_ for _ in ()).throw(AssertionError('sh
 playlist = ie._real_extract('https://www.tiktok.com/@sample')
 assert called == [('MS4wLjABAAAAtestSecUid123456', 'sample', False)], called
 assert playlist['id'] == 'MS4wLjABAAAAtestSecUid123456', playlist
-print('OK')
+passed()
 
 
 import importlib.util
@@ -50,22 +70,44 @@ try:
 finally:
   TikTokUserIE._entries = orig
 assert [x['id'] for x in out] == ['1','2','3','4','5','6'], out
+uid = 'MS4wLjABAAAAoffline'
+ie._sns_profile = {'uniqueId': 'sample', 'secUid': uid, 'id': '100'}
 def empty(self, *args):
-  self._download_json(self._API_BASE_URL)
-  return iter([])
+    self._download_json(self._API_BASE_URL, query={'secUid': uid, 'cursor': 123})
+    return iter([])
 original_download = TikTokUserIE._download_json
-TikTokUserIE._entries = empty
 try:
-  for more in (True, False, None):
-    TikTokUserIE._download_json = lambda *a, **kw: {'itemList': [], 'hasMorePrevious': more}
-    end = list(ie._entries('sec', 'sample', False))
-    if more is False:
-      assert end[0]['sns_item'] == {'emptyPage': True, 'last': True}
-    else:
-      assert not end
+    TikTokUserIE._entries = lambda *args: iter([])
+    assert not list(ie._entries(uid, 'sample'))
+    passed()
+    TikTokUserIE._entries = empty
+    for status in (0, False, True, 0.0, 1, '0', None):
+        for more in (True, False, 0, 0.0, '0', None):
+            page = {'itemList': [], 'hasMorePrevious': more}
+            if status is not None:
+                page['statusCode'] = status
+            TikTokUserIE._download_json = lambda *a, **kw: page
+            end = list(ie._entries(uid, 'sample', False))
+            if type(status) is int and status == 0 and (more is False or type(more) is int and more == 0):
+                assert end[0]['sns_item'] == {
+                    'emptyPage': True, 'last': True, 'operation': 'creator', 'requested': True,
+                    'accountId': '100', 'cursor': 123, 'pages': 1, 'handle': 'sample', 'secUid': uid}
+            else:
+                assert not end
+            passed()
+    for more in (True, False, 0, 1, '0', None):
+        page = {'itemList': [], 'hasMore': more, 'statusCode': 0}
+        assert ie._valid_page(page, False) == (type(more) is bool)
+        assert not ie._valid_page(page, True)
+        passed()
+    for bad in ({'itemList': {}}, {'itemList': None}, {'itemList': [{'id': '1', 'author': {'uniqueId': 'other'}}]}):
+        page = {'statusCode': 0, 'hasMorePrevious': False, **bad}
+        assert not list(ie._entries(uid, 'sample'))
+        assert not ie._sns_valid
+        passed()
 finally:
-  TikTokUserIE._entries = orig
-  TikTokUserIE._download_json = original_download
+    TikTokUserIE._entries = orig
+    TikTokUserIE._download_json = original_download
 
 printed = []
 class CaptureYDL(YoutubeDL):
@@ -98,4 +140,6 @@ import json
 parsed = [json.loads(line) for line in printed]
 assert parsed[-1]['id'] == '5' and 'cutoff' not in parsed[-1], parsed
 assert len(parsed) == 5, parsed
-print('OK')
+passed()
+
+print('TOTAL', count)

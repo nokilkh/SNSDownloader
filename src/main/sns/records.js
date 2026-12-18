@@ -1,17 +1,21 @@
 // Split the outer gallery-dl array only. Preserve -1 errors and complete
 // records before a failed exit, malformed record or truncated stream.
-function recordParser({format='array',maxRecordBytes=8*1024*1024,onRecord,decode=JSON.parse}) {
+const {createWorkBudget}=require('./workBudget');
+function recordParser({maxTotalBytes,maxRecords,budget=createWorkBudget({
+  ...(maxTotalBytes!=null?{output:maxTotalBytes}:{}),...(maxRecords!=null?{records:maxRecords}:{})
+}),format='array',maxRecordBytes=8*1024*1024,onRecord,decode=JSON.parse}) {
   const lines=format==='jsonl',decoder=new TextDecoder('utf-8',{fatal:true});
   let state='open',depth=0,quoted=false,escape=false,parts=[],bytes=0;
   function append(text){
     bytes+=Buffer.byteLength(text);
-    if(bytes>maxRecordBytes)throw Error('oversize-record');
+    if(bytes>maxRecordBytes)budget.stop();
     if(text)parts.push(text);
   }
   async function flush(){
     const text=parts.join('').trim();
     parts=[];bytes=0;
     if(!text && lines)return;
+    budget.consume('records');
     const item=decode(text);
     if(!lines && !Array.isArray(item))throw Error('invalid-record');
     await onRecord(item);
@@ -46,7 +50,12 @@ function recordParser({format='array',maxRecordBytes=8*1024*1024,onRecord,decode
     }
     if(lines || state==='record')append(text.slice(start));
   }
-  return {write:chunk=>parse(decoder.decode(chunk,{stream:true})),async end(){
+  return {async write(chunk){
+    const length=Math.min(chunk.byteLength,budget.remaining('output'));
+    budget.consume('output',length);
+    await parse(decoder.decode(chunk.subarray(0,length),{stream:true}));
+    if(length!==chunk.byteLength)budget.stop();
+  },async end(){
     await parse(decoder.decode());
     if(lines)await flush();
     else if(state!=='done')throw Error('truncated-array');

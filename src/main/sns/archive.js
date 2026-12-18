@@ -1,21 +1,27 @@
 const fs = require('node:fs/promises');
 const {createReadStream} = require('node:fs');
+const {isUtf8}=require('node:buffer');
+const {openVerifiedFile,readBoundedFile}=require('./safeFile');
 const path = require('node:path');
 const {randomUUID,createHash} = require('node:crypto');
 const {target, command, toolIssue} = require('./sources');
+const {ytFlags,canonicalPostURL}=require('./toolPolicy');
+const {limits,monitorStaging,exceeded}=require('./workBudget');
 const {downloadMedia}=require('./mediaDownload');
 const {mapLimit}=require('./concurrency');
+const {calendarDay}=require('./coverage');
 const {createCounts,hasRetryableGap:gap,summarizeRecord}=require('./backupResult');
 const {mergeTextField,mergeAltField,contentChanged}=require('./contentMerge');
 const {compareVideo,videoQuality,validateMediaFile,integrityVersion,compareResolution,meetsResolution,shouldAttemptUpgrade,isSafeReplacement}=require('./mediaQuality');
 
-const extensions = new Set(['jpg','jpeg','png','webp','gif','avif','heic','bmp','mp4','mkv','webm','mov','m4v']);
+const {CURRENT_MARKDOWN_VERSION,markdownProjection,markdownDigest,renderMarkdownV2:renderArchiveMarkdown,
+  classifyExistingMarkdown}=require('./archiveMarkdown');
+const {extensions,fileName,validateRecord,MAX_METADATA_BYTES}=require('./recordSchema');
 const {isDeepStrictEqual:same}=require('node:util');
 const inside = (root,file) => {
   const rel = path.relative(root,file);
   return Boolean(rel) && !rel.startsWith('..'+path.sep) && rel!=='..' && !path.isAbsolute(rel);
 };
-const fileName = (file) => typeof file==='string' && /^media-[a-f0-9]{16}\.[a-z0-9]+$/.test(file);
 
 function dateParts(value) {
   const day=typeof value==='string' && /^\d{4}-\d\d-\d\d/.exec(value)?.[0];
@@ -68,19 +74,23 @@ async function checkFolder(root,folder,post) {
 
 async function readRecord(folder,onRead) {
   const file=path.join(folder,'metadata.json');
-  const stat=await fs.lstat(file);
-  if(!stat.isFile() || stat.size>32*1024*1024)throw archiveError('archive-inconsistent');
-  let value;
+  // Directory scans use Node's link checks and canonical path validation.
+  // Avoid starting a separate Windows helper process for every JSON record.
+  const expected=await fs.lstat(file);
+  let opened,value;
   try{
-    const data=await fs.readFile(file);
-    onRead?.(stat,data);
+    opened=await openVerifiedFile(file,{expected,maxBytes:MAX_METADATA_BYTES,canonical:true,checkReparse:false});
+    const data=await readBoundedFile(opened.handle,{snapshot:opened.snapshot,maxBytes:MAX_METADATA_BYTES});
+    if(!isUtf8(data))throw archiveError('archive-inconsistent');
+    onRead?.(expected,data);
     value=JSON.parse(data.toString('utf8'));
-  }
-  catch(error){if(error instanceof SyntaxError)throw archiveError('archive-inconsistent');throw error;}
-  if(value?.schema!==1 || !Array.isArray(value.media) || !Array.isArray(value.versions) ||
-    value.media.some(m=>!m || typeof m!=='object'))throw archiveError('archive-inconsistent');
-  return {...value,folder,textState:value.textState || (value.text?'present':'unknown'),
-    expected:value.expected ?? value.media.length+(value.missing||0)};
+  }catch(error){
+    if(error.code && !['ELOOP','ENOENT'].includes(error.code))throw error;
+    throw archiveError('archive-inconsistent');
+  }finally{await opened?.handle.close();}
+  const {status,record}=validateRecord(value);
+  if(!record)throw Object.assign(archiveError('archive-inconsistent'),{kind:status});
+  return {...record,folder};
 }
 
 async function reconcileArchiveFolder(root,previous,post,{accountFolder,signal,fsAdapter=fs,guard}={}) {
@@ -123,13 +133,26 @@ async function scan(input, { platforms,onIssue,signal,rootGen,omitVersions } = {
   const root=await fs.realpath(input);
   const allowed=new Set(platforms && [...platforms].length ? platforms : ['X','IG','TikTok']);
   const postFolders=[];
+  function report(folder,kind){
+    const [platform,accountFolder='']=path.relative(root,folder).split(path.sep);
+    onIssue?.({platform,accountFolder,kind,code:kind==='unavailable'?'storage':'archive-inconsistent'});
+  }
   const rootIdentity=rootGen==null?null:dirIdentity(await fs.lstat(root));
   async function walk(folder,depth) {
     if (depth===5) {
       postFolders.push(folder);
       return;
     }
-    const entries=await fs.readdir(folder,{withFileTypes:true});
+    let entries;
+    try{entries=await fs.readdir(folder,{withFileTypes:true});}
+    catch(error){
+      if(!depth || !onIssue || rootGen==null)throw error;
+      report(folder,'unavailable');
+      return;
+    }
+    if(onIssue)for(const entry of entries){
+      if(entry.isSymbolicLink() && (depth!==0 || allowed.has(entry.name)))report(path.join(folder,entry.name),'unavailable');
+    }
     const dirs=entries.filter(entry=>entry.isDirectory() && (depth!==0 || allowed.has(entry.name)));
     await mapLimit(dirs,16,entry=>walk(path.join(folder,entry.name),depth+1),{signal});
   }
@@ -137,15 +160,26 @@ async function scan(input, { platforms,onIssue,signal,rootGen,omitVersions } = {
   const loaded=await mapLimit(postFolders,32,async folder=>{
     try{
       const record=rootGen==null ? await readRecord(folder) : await scanArchiveTarget(root,folder,rootGen,rootIdentity);
+      if(rootGen!=null && onIssue){
+        const names=new Set();
+        for(const version of [record,...record.versions])for(const item of version.media){
+          if(item.file)names.add(item.file);
+          else report(folder,'missing');
+        }
+        for(const name of names){
+          signal?.throwIfAborted();
+          try{if(!(await fs.lstat(path.join(folder,name))).isFile())report(folder,'unavailable');}
+          catch(error){report(folder,error.code==='ENOENT'?'missing':'unavailable');}
+        }
+      }
       if(omitVersions){record.versionCount=record.versions.length;delete record.versions;}
       return record;
     }
     catch(error){
-      if(['EACCES','ENOSPC','EIO','ESTALE'].includes(error.code))throw error;
-      if(error.code!=='ENOENT' && onIssue){
-        const [platform,accountFolder]=path.relative(root,folder).split(path.sep);
-        onIssue({platform,accountFolder,code:error.code==='archive-inconsistent'?error.code:'storage'});
-      }
+      signal?.throwIfAborted();
+      if(rootGen==null && ['EACCES','ENOSPC','EIO','ESTALE'].includes(error.code))throw error;
+      const kind=error.kind || (error.code==='ENOENT'?'missing':error.code==='archive-inconsistent'?'corrupt':'unavailable');
+      report(folder,kind);
       return null;
     }
   },{signal});
@@ -166,7 +200,7 @@ async function verified(folder,media,{fast=false}={}) {
     const stat=await fs.lstat(file);
     if (!stat.isFile() || stat.size!==media.bytes) return false;
     if (fast && typeof media.mtimeMs==='number' && Math.abs(stat.mtimeMs-media.mtimeMs)<1) return true;
-    const matched=await digest(file)===media.sha256;
+    const matched=await digest(file)===media.sha256.toLowerCase();
     if (matched && typeof media.mtimeMs!=='number') media.mtimeMs=stat.mtimeMs;
     return matched;
   } catch(error) {
@@ -175,39 +209,31 @@ async function verified(folder,media,{fast=false}={}) {
   }
 }
 
-function renderArchiveMarkdown(post) {
-  const lines=[`# ${post.account} · ${post.id}`,'',`**Sender**: @${post.account}`,
-    `**Date**: ${post.date || '未知'}`, `**Source**: ${post.url || '未取得'}`,'','---','',post.text || ''];
-  for(const item of post.media) {
-    if (fileName(item.file)) lines.push('',item.type==='image' ? `![圖片](${item.file})` : `[影片](${item.file})`);
-    else lines.push('', '媒體未完成');
-    if (post.platform==='X' && item.type==='image' && item.altState==='present') lines.push('', '**ALT**','',item.alt);
-  }
-  return lines.join('\n')+'\n';
-}
-
-const markdownDigest=text=>createHash('sha256').update(text,'utf8').digest('hex');
-
 async function markdownState(folder) {
   const file=path.join(folder,'index.md');
   const stat=await fs.lstat(file).catch(absent);
   if(!stat)return null;
   if(!stat.isFile())throw archiveError('archive-conflict');
-  return {size:stat.size,digest:await digest(file)};
+  return {dev:stat.dev,ino:stat.ino,size:stat.size,mtimeMs:stat.mtimeMs,digest:await digest(file)};
 }
 
 async function checkMarkdown(folder,record) {
   const expected=markdownDigest(renderArchiveMarkdown(record));
-  return (!record.markdownSha256 || record.markdownSha256===expected) && (await markdownState(folder))?.digest===expected;
+  return record.markdownVersion===CURRENT_MARKDOWN_VERSION && record.markdownSha256===expected &&
+    (await markdownState(folder))?.digest===expected;
 }
 
 async function preserveDifference(folder,old,expected,adapter) {
   const current=await markdownState(folder);
-  if(!current?.size || current.digest===expected || current.digest===old?.markdownSha256 ||
-     (old && current.digest===markdownDigest(renderArchiveMarkdown(old))))return;
-  const copy=path.join(folder,'index-difference-'+randomUUID()+'.md');
-  await (adapter.copyFile || fs.copyFile)(path.join(folder,'index.md'),copy,fs.constants.COPYFILE_EXCL);
-  if(await digest(copy)!==current.digest)throw archiveError('archive-inconsistent');
+  const kind=classifyExistingMarkdown(old,current);
+  if(kind==='unsupported')throw archiveError('archive-inconsistent');
+  if(kind==='different' && current.digest!==expected){
+    const copy=path.join(folder,'index-difference-'+randomUUID()+'.md');
+    await (adapter.copyFile || fs.copyFile)(path.join(folder,'index.md'),copy,fs.constants.COPYFILE_EXCL);
+    if(!(await fs.lstat(copy)).isFile() || await digest(copy)!==current.digest ||
+      !same(current,await markdownState(folder)))throw archiveError('archive-inconsistent');
+  }
+  return current;
 }
 
 async function writeSynced(file,text,temps,adapter) {
@@ -220,13 +246,12 @@ async function writeSynced(file,text,temps,adapter) {
 // JSON is authoritative. A failure after its rename leaves enough information
 // for the next manual run to regenerate Markdown without replaying a revision.
 async function commitArchiveRecord(folder,record,{signal,fsAdapter=fs,guard,markdownOnly=false,previous}={}) {
-  const md=renderArchiveMarkdown(record);
-  const expected=markdownDigest(md);
+  const {text:md,markdownSha256:expected}=markdownProjection(record);
   record.markdownSha256=expected;
-  record.markdownVersion=1;
+  record.markdownVersion=CURRENT_MARKDOWN_VERSION;
   const {folder:ignored,...data}=record;
   const metadata=JSON.stringify(data,null,2)+'\n';
-  if(Buffer.byteLength(metadata)>32*1024*1024)throw archiveError('archive-inconsistent');
+  if(Buffer.byteLength(metadata)>MAX_METADATA_BYTES || !validateRecord(data).record)throw archiveError('archive-inconsistent');
   const jsonFile=path.join(folder,'metadata.json'),mdFile=path.join(folder,'index.md');
   const jsonTmp=jsonFile+'.'+randomUUID()+'.part',mdTmp=mdFile+'.'+randomUUID()+'.part';
   const temps=[];
@@ -237,17 +262,20 @@ async function commitArchiveRecord(folder,record,{signal,fsAdapter=fs,guard,mark
     const old=await readRecord(folder).catch(absent);
     if(old && !samePost(old,record))throw archiveError('archive-conflict');
     if(previous!==undefined && !same(old,previous))throw archiveError('archive-inconsistent');
-    if(markdownOnly && (!old || !same(stableRecordSnapshot(old),stableRecordSnapshot(record))))throw archiveError('archive-inconsistent');
+    if(markdownOnly && (old?.markdownVersion!==CURRENT_MARKDOWN_VERSION || old.markdownSha256!==expected ||
+      !same(stableRecordSnapshot(old),stableRecordSnapshot(record))))throw archiveError('archive-inconsistent');
+    const priorMarkdown=await preserveDifference(folder,old,expected,fsAdapter);
     if(!markdownOnly)await writeSynced(jsonTmp,metadata,temps,fsAdapter);
     await writeSynced(mdTmp,md,temps,fsAdapter);
     await guard?.();
     signal?.throwIfAborted();
     if(!same(old,await readRecord(folder).catch(absent)))throw archiveError('archive-inconsistent');
-    await preserveDifference(folder,old,expected,fsAdapter);
+    if(!same(priorMarkdown,await markdownState(folder)))throw archiveError('archive-inconsistent');
     signal?.throwIfAborted();
     if(!markdownOnly)await rename(jsonTmp,jsonFile);
     await guard?.();
     signal?.throwIfAborted();
+    if(!same(priorMarkdown,await markdownState(folder)))throw archiveError('archive-inconsistent');
     await rename(mdTmp,mdFile);
     if((!markdownOnly && await digest(jsonFile)!==markdownDigest(metadata)) || !await checkMarkdown(folder,record)){
       throw archiveError('archive-inconsistent');
@@ -262,15 +290,16 @@ async function commitArchiveRecord(folder,record,{signal,fsAdapter=fs,guard,mark
 }
 
 async function repairMarkdown(folder,record,options={}) {
-  const known=record.markdownVersion===1 && record.markdownSha256===markdownDigest(renderArchiveMarkdown(record));
-  if(known && await checkMarkdown(folder,record))return false;
-  await commitArchiveRecord(folder,record,{...options,markdownOnly:known});
+  const old=options.previous || await readRecord(folder);
+  const known=old.markdownVersion===CURRENT_MARKDOWN_VERSION && old.markdownSha256===markdownDigest(renderArchiveMarkdown(record));
+  if(known && await checkMarkdown(folder,old))return false;
+  await commitArchiveRecord(folder,record,{...options,previous:old,markdownOnly:known});
   return true;
 }
 
 function stableRecordSnapshot(record) {
   if(!record)return null;
-  const {folder,observed,...rest}=record;
+  const {folder,observed,markdownVersion,markdownSha256,...rest}=record;
   return JSON.parse(JSON.stringify(rest));
 }
 
@@ -289,11 +318,11 @@ async function inspectMedia(folder,media,{signal,toolLimiter,verifiedSet,command
   const stat=await fs.lstat(file).catch(absent);
   if(!stat?.isFile() || !stat.size)return false;
   const current=(media.type!=='video' || Number.isFinite(media.fps)) && media.integrity==='verified' && media.integrityVersion===integrityVersion;
-  const cached=current && stat.size===media.bytes && Math.abs(stat.mtimeMs-media.mtimeMs)<1;
+  const cached=current && media.sha256 && stat.size===media.bytes && Math.abs(stat.mtimeMs-media.mtimeMs)<1;
   if(cached && (!retry || verifiedSet?.has(file)))return true;
-  if(media.bytes && media.bytes!==stat.size)return false;
+  if(media.bytes!=null && media.bytes!==stat.size)return false;
   const sha256=await digest(file);
-  if(media.sha256 && media.sha256!==sha256)return false;
+  if(media.sha256 && media.sha256.toLowerCase()!==sha256)return false;
   if(!current || !media.sha256){
     const actual=await validateMediaFile(file,{type:media.type,signal,toolLimiter,commandRunner});
     if(!actual.valid)return actual.integrity==='unverified'?null:false;
@@ -361,14 +390,16 @@ async function inspectSavedRecord(record,{root,signal,toolLimiter,verifiedSet,re
   const previous=structuredClone(record);
   record.date=recoveredDate(record);
   const result=await inspectRecordCompleteness(record,{folder,signal,toolLimiter,verifiedSet,retry});
-  record.markdownVersion=1;
+  record.markdownVersion=CURRENT_MARKDOWN_VERSION;
   record.markdownSha256=markdownDigest(renderArchiveMarkdown(record));
   const options={signal,guard,previous};
   if(!same(stableRecordSnapshot(record),stableRecordSnapshot(previous))){
     // Retry discovery must not migrate unrelated metadata. The selected
     // records are rechecked by archive() immediately before publication.
     if(!retry)await commitArchiveRecord(folder,record,options);
-  }else await repairMarkdown(folder,record,options);
+  }else if(!retry || previous.markdownVersion===CURRENT_MARKDOWN_VERSION){
+    await repairMarkdown(folder,record,options);
+  }
   if(record!==compact){
     const {versions,...latest}=record;
     Object.assign(compact,latest,{versionCount:versions.length});
@@ -445,6 +476,9 @@ async function saveMedia(input,prior,options) {
     signal.throwIfAborted();
     if(errors.has('rate-limit'))throw archiveError('rate-limit');
     const result=await transfer(input,tmp,signal);
+    if(result.rateLimited)errors.add('rate-limit');
+    if(result.stderrTruncated)errors.add('extractor');
+    if(result.workLimited)errors.add('unverified');
     signal.throwIfAborted();
     const stat=await fs.lstat(tmp);
     if(!stat.isFile() || !extensions.has(result.ext))throw archiveError('media-invalid');
@@ -554,7 +588,7 @@ async function archive(post,options) {
     record.versions=[{text:old.text,textState:old.textState,media:old.media,observed:old.observed},...old.versions];
     counts.versions++;
   }
-  record.markdownVersion=1;
+  record.markdownVersion=CURRENT_MARKDOWN_VERSION;
   record.markdownSha256=markdownDigest(renderArchiveMarkdown(record));
   signal.throwIfAborted();
   await guard();
@@ -575,7 +609,7 @@ function mustStopTransfer(error,signal) {
   return signal.aborted || error.name==='AbortError' || error.code==='ABORT_ERR' ||
     isStorageError(error) || ['rate-limit','media-unverified'].includes(toolIssue(error));
 }
-async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter,gate={},download=downloadMedia,runTool=command,commandRunner=command}={}) {
+async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter,gate={},request:fetchMedia,post,staging,download=downloadMedia,runTool=command,commandRunner=command}={}) {
   const verify=path=>requireValid(path,{type:media.type,expected:media,signal,toolLimiter,commandRunner});
   function completed(actual,extra){
     const result={...actual,...extra,bytes:actual.bytes};
@@ -593,7 +627,7 @@ async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter
   }
   const tool=media.videoUseTool && media.postUrl;
   const base=file+'.'+randomUUID();
-  let winner,lastError;
+  let winner,lastError,rateLimited=false,stderrTruncated=false,workLimited=false;
   async function consider(candidate,info,expected,confirmed,selected){
     const actual=await verify(candidate);
     if(info.bytes && info.bytes!==actual.bytes)throw archiveError('media-invalid');
@@ -610,17 +644,32 @@ async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter
     }else await fs.rm(candidate,{force:true});
   }
   async function tryTool(){
-    const args=['--ignore-config','--no-playlist','--no-progress','--no-warnings','--socket-timeout','25','--retries','0','--extractor-retries','0','--fragment-retries','0',
+    const url=canonicalPostURL(post,media.postUrl,credentials);
+    const args=[...ytFlags,'--max-filesize','4G','--no-playlist','--no-progress','--no-warnings','--socket-timeout','25','--retries','0','--extractor-retries','0','--fragment-retries','0',
       '--format-sort-force','-S','res,fps,vbr,tbr','-f','bv*+ba/b','-o',base+'.tool.%(ext)s',
       '--print','after_move:%(.{filepath,width,height,fps,vbr,acodec,format_id,duration})j'];
-    const run=cookieFile=>dispatch(()=>runTool('yt-dlp',
-      [...args,...(cookieFile?['--cookies',cookieFile]:[]),'--',media.postUrl],signal,300000));
+    const observe=result=>{
+      if(result?.rateLimited || toolIssue(result)==='rate-limit')rateLimited=gate.limited=true;
+      if(result?.stderrTruncated)stderrTruncated=gate.stderrTruncated=true;
+    };
+    const run=cookieFile=>dispatch(()=>monitorStaging(base,signal,async stop=>{
+      // Close the gate before the next staging check, jar cleanup or semaphore release.
+      if(gate.limited)throw archiveError('rate-limit');
+      try{
+        const result=await runTool('yt-dlp',[...args,...(cookieFile?['--cookies',cookieFile]:[]),'--',url],stop,300000);
+        observe(result);
+        return result;
+      }catch(error){observe(error);throw error;}
+    },staging));
     const execTool=()=>credentials && !gate.limited?credentials.withWritableFile(run):run(null);
     const {stdout}=toolLimiter ? await toolLimiter.run(execTool,signal) : await execTool();
     const selected=JSON.parse(stdout.trim().split('\n').at(-1));
     const final=selected.filepath;
-    if(!final || !final.startsWith(base+'.tool.') || path.dirname(final)!==path.dirname(file) ||
-      !(await fs.lstat(final)).isFile())throw new Error('storage');
+    if(typeof final!=='string' || !final.startsWith(base+'.tool.') || path.dirname(final)!==path.dirname(file))
+      throw archiveError('media-invalid');
+    const stat=await fs.lstat(final).catch(error=>{if(error.code!=='ENOENT')throw error;});
+    if(!stat?.isFile())throw archiveError('media-invalid');
+    if(stat.size>limits.media)throw exceeded();
     const expected={...media,width:media.width||selected.width,height:media.height||selected.height,
       fps:media.fps||selected.fps,bitrate:media.bitrate||Number(selected.vbr)*1000,
       duration:media.duration||selected.duration,
@@ -628,10 +677,15 @@ async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter
     await consider(final,{source:'yt-dlp',ext:path.extname(final).slice(1),sourceVariantId:selected.format_id},
       expected,Boolean(selected.width && selected.height),
       {...selected,expectedAudio:expected.expectedAudio,bitrate:Number(selected.vbr)*1000});
+    if(winner?.file===final){
+      const accepted=base+'.verified';
+      await fs.rename(final,accepted);
+      winner.file=accepted;
+    }
   }
   async function direct(url,index){
     const candidate=base+'.direct-'+index;
-    const request=()=>dispatch(()=>download(url,candidate,signal,{gate}));
+    const request=()=>dispatch(()=>download(url,candidate,signal,{gate,request:fetchMedia,platform:post?.platform}));
     const dl=directLimiter ? await directLimiter.run(request,signal) : await request();
     const variant=media.variants?.find(v=>v.urls.includes(url));
     const confirmed=media.type==='image'?index===0:Boolean(media.variantVerified &&
@@ -645,15 +699,21 @@ async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter
     for(const attempt of candidates){
       try{await attempt();}
       catch(error){
-        if(mustStopTransfer(error,signal))throw error;
+        if(rateLimited && !signal.aborted && !isStorageError(error)){
+          if(winner)break;
+          if(toolIssue(error)!=='rate-limit')throw archiveError('rate-limit');
+        }
+        if(winner && error.message==='work-limit'){workLimited=true;break;}
+        if(mustStopTransfer(error,signal) || error.message==='work-limit' || error.message==='invalid-post-link')throw error;
         lastError=error;
       }
+      if(gate.limited && winner)break;
       if(winner && (media.type==='image'||winner.entry.confirmed))break;
     }
     if(!winner)throw lastError || Error('No supported media URL');
     signal.throwIfAborted();
     await fs.rename(winner.file,file);
-    return completed(winner.entry,winner.extra);
+    return completed(winner.entry,{...winner.extra,rateLimited,stderrTruncated,...(workLimited?{workLimited}:{})});
   }finally{
     const dir=path.dirname(base),prefix=path.basename(base)+'.';
     for(const name of await fs.readdir(dir).catch(()=>[]))if(name.startsWith(prefix))
@@ -672,7 +732,9 @@ async function scanArchiveTarget(root,folder,rootGen,rootIdentity){
   const record=await readRecord(folder,(stat,data)=>{
     metadataIdentity={dev:stat.dev,ino:stat.ino,size:stat.size,mtimeMs:stat.mtimeMs,digest:createHash('sha256').update(data).digest('hex')};
   });
-  const snapshot={exportId:randomUUID(),rootGen,platform:record.platform,accountId:record.accountId,
+  const timestamp=Date.parse(record.date);
+  const snapshot={exportId:randomUUID(),rootGen,platform:record.platform,account:record.account,accountId:record.accountId,
+    calendarDay:Number.isFinite(timestamp)?calendarDay(timestamp):null,
     postId:record.id,accountFolder:path.relative(root,folder).split(path.sep)[1],folder,
     rootIdentity:rootIdentity || dirIdentity(await fs.lstat(root)),dirIdentity:dirIdentity(dir),metadataIdentity};
   // Keep the internal binding out of stored records and renderer views.
