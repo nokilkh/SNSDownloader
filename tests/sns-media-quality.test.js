@@ -485,6 +485,24 @@ test('R062 remuxing the identical X streams keeps the prior file without countin
   assert.equal(calls.tool+calls.direct,transfers);
 });
 
+test('R062 streamhash compares both complete tracks even when FFmpeg defaults to format 2',async()=>{
+  const {sameVideoStreams}=require('../src/main/sns/mediaQuality');
+  const signal=new AbortController().signal;
+  const video='0,v,SHA256='+hash('video'),audio='1,a,SHA256='+hash('audio');
+  const pair=video+'\n'+audio;
+  const compare=(first,second)=>sameVideoStreams('old','new',{signal,commandRunner:async(_,args)=>{
+    const file=args[args.indexOf('-i')+1];
+    const version=args[args.indexOf('-format_version')+1];
+    const stdout=version==='1'?(file==='old'?first:second):
+      '#format: stream checksums\n#version: 2\n#hash: SHA256\n0, 120, '+hash('video')+'\n1, 80, '+hash('audio');
+    return {stdout,stderr:''};
+  }});
+  assert.equal(await compare(pair,video+'\r\n'+audio+'\r\n'),true);
+  assert.equal(await compare(pair,'0,v,SHA256='+hash('other')+'\n'+audio),false);
+  assert.equal(await compare(pair,video+'\n1,a,SHA256='+hash('other')),false);
+  for(const invalid of [video,audio,pair.slice(0,-1)])assert.equal(await compare(invalid,invalid),false);
+});
+
 test('R062 unlabelled HLS audio requires both a ranked audio stream and decoded sound',()=>{
   const {toolVideoFormat,matchesTopFormat}=require('../src/main/sns/mediaQuality');
   const input={expectedAudio:'unknown',width:720,height:1280};

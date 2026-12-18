@@ -226,8 +226,10 @@ function isSafeReplacement(prior,candidate) {
 // with different container metadata. Hash both tracks without transcoding.
 async function sameVideoStreams(first,second,{signal,toolLimiter,commandRunner=command}){
   async function fingerprint(file){
+    // FFmpeg 9.1 defaults to streamhash v2. Only v1 labels each digest with its track type.
     const run=()=>commandRunner('ffmpeg',['-nostdin','-v','error','-xerror','-protocol_whitelist','file','-i',file,
-      '-map','0:v:0','-map','0:a:0','-c','copy','-f','streamhash','-hash','sha256','pipe:1'],signal,300000);
+      '-map','0:v:0','-map','0:a:0','-c','copy','-f','streamhash','-format_version','1',
+      '-hash','sha256','pipe:1'],signal,300000);
     const result=await (toolLimiter?toolLimiter.run(run,signal):run());
     const hash=result.stdout.trim().replaceAll('\r','');
     if(!result.stderr && !result.stderrTruncated && !result.rateLimited &&

@@ -360,6 +360,16 @@ app.whenReady().then(async()=>{
     await checkDialog('#x-paste-dialog');
     assert.equal(await exec('document.querySelectorAll("#x-paste-dialog input[type=password]").length'),2);
     const cleared='![...document.querySelectorAll("#x-paste-dialog input")].some(input=>input.value)';
+    // Reopen and trigger validation in the same task, before the previous close event runs.
+    assert.equal(await exec(`new Promise(resolve=>{
+      const dialog=document.querySelector('#x-paste-dialog'),notice=document.querySelector('#x-paste-error');
+      dialog.addEventListener('close',()=>resolve(dialog.open && !notice.hidden),{once:true});
+      document.querySelector('#x-paste-cancel').click();
+      ${showPaste};
+      for(const input of dialog.querySelectorAll('input'))input.value='x'.repeat(4097);
+      document.querySelector('#x-paste-form').requestSubmit();
+      if(notice.hidden)throw Error('invalid setup');
+    })`),true);
     await exec('document.querySelector("#x-auth-token").value="fixture-cancel";document.querySelector("#x-csrf-token").value="fixture-cancel";document.querySelector("#x-paste-cancel").click();');
     await until(cleared);
     await exec(showPaste);

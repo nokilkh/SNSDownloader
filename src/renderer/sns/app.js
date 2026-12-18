@@ -1123,15 +1123,19 @@ $('account-form').onsubmit=async event=>{
   }
 };
 $('cancel-form').onclick=()=>$('account-dialog').close();
+function resetXPaste(){
+  $('x-paste-form').reset();
+  $('x-paste-error').hidden=true;
+}
 function cancelXPaste(){
   if($('x-paste-submit').disabled)void call('cancel-x-check').catch(()=>notice('操作未能完成，請檢查設定後再試。',true));
-  $('x-paste-form').reset();
+  resetXPaste();
   $('x-paste-dialog').close();
 }
 $('x-paste-cancel').onclick=cancelXPaste;
 $('x-paste-dialog').addEventListener('close',()=>{
-  $('x-paste-form').reset();
-  $('x-paste-error').hidden=true;
+  // A queued close event can arrive after the dialog has reopened.
+  if(!$('x-paste-dialog').open)resetXPaste();
 });
 $('x-paste-dialog').addEventListener('cancel',event=>{
   event.preventDefault();
@@ -1144,15 +1148,16 @@ $('x-paste-form').onsubmit=async event=>{
   const authToken=$('x-auth-token').value;
   const csrfToken=$('x-csrf-token').value;
   const errorNotice=$('x-paste-error');
-  errorNotice.hidden=true;
-  $('x-paste-form').reset();
+  resetXPaste();
   submit.disabled=true;
   $('x-paste-form').setAttribute('aria-busy','true');
   try{
     if(authToken.length>4096 || csrfToken.length>4096)throw new Error('invalid-x-values');
     const result=await call('paste-x-login',authToken,csrfToken);
-    if(result.accepted)$('x-paste-dialog').close();
-    else if(result.status!=='aborted' && $('x-paste-dialog').open){
+    if(result.accepted){
+      resetXPaste();
+      $('x-paste-dialog').close();
+    }else if(result.status!=='aborted' && $('x-paste-dialog').open){
       errorNotice.textContent=tr(loginCopy[result.status] || loginCopy['candidate-unverified']);
       errorNotice.hidden=false;
     }

@@ -1,7 +1,7 @@
 {
   "name": "sns-downloader",
   "productName": "SNS Downloader",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Back up X, Instagram and TikTok media",
   "main": "src/main/sns/main.js",
   "scripts": {
