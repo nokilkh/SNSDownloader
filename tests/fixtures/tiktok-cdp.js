@@ -26,7 +26,7 @@ function mockDebugger(read){
     }
   });
 }
-async function listing({pages=[{}],target=actor,results,read,options={}}={}){
+async function listing({pages=[{}],target=actor,results,read,options={},range={}}={}){
   const session=Object.assign(new EventEmitter(),{webRequest:{onBeforeRequest(){}},
     setPermissionRequestHandler(){},setPermissionCheckHandler(){}});
   const dbg=mockDebugger(read || (id=>({body:JSON.stringify(results?.[id] || {itemList:[],statusCode:0,hasMore:false})})));
@@ -38,7 +38,7 @@ async function listing({pages=[{}],target=actor,results,read,options={}}={}){
       async executeJavaScriptInIsolatedWorld(){return target;},
       async executeJavaScript(){throw Error('unexpected scroll');}});
   }
-  const result=await webPosts({platform:'TikTok',handle:'sample',accountId:'100'},null,
+  const result=await webPosts({platform:'TikTok',handle:'sample',accountId:'100',...range},null,
     new AbortController().signal,{BrowserWindow:Window,...options});
   return {...result,buffers:dbg.buffers};
 }

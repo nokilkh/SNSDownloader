@@ -347,3 +347,415 @@ test('a selected tool format is checked even when the listing reports a smaller 
   assert.equal(result.quality,'limited');
   assert.equal(result.qualityIssue,'video-quality-unverified');
 });
+
+async function videoRun(t,platform,{toolOnly=false}={}){
+  const {root,signal}=await fixture(t);
+  const account={platform,handle:post.account};
+  const bytes=sample();
+  const probe=path.join(root,'probe');
+  await fs.writeFile(probe,bytes);
+  const {bitrate,fps}=await validateMediaFile(probe,{type:'video',signal});
+  const source={bytes,bitrate:bitrate+1,width:32,height:24,fps,id:'top'};
+  const calls={direct:0,tool:0,checks:0};
+  let previous,sequence=0;
+  const run=async(retry=false)=>{
+    const {width,height,bitrate,fps,id}=source;
+    const url='https:'+'//video.'+(platform==='X'?'twimg':'tiktokcdn')+'.com/movie.mp4?rotate='+ ++sequence;
+    const author={id:post.accountId,name:post.account,uniqueId:post.account};
+    const variants=toolOnly?[]:[{width,height,bitrate,fps,id,url}];
+    const [entry]=platform==='X'?require('../src/main/sns/sources').normalize(account,'posts',[
+      [3,url,{author,tweet_id:post.id,media_id:'v',extension:'mp4',width:source.noSize?0:width,
+        height:source.noSize?0:height,date,hasAudio:true,variants}]
+    ]):require('../src/main/sns/tiktokWeb').accountPage(account,{statusCode:0,hasMore:false,itemList:[
+      {author,id:post.id,createTime:Date.parse(date)/1000,video:{hasAudio:true,width,height,bitrate,fps,playAddr:url,
+        bitrateInfo:toolOnly?[]:[
+        {GearName:id,Bitrate:bitrate,FPS:fps,PlayAddr:{Width:width,Height:height,UrlList:[url],DataSize:source.size}}
+      ]}}
+    ]}).posts;
+    Object.assign(entry.media[0],source.listing);
+    const result=await archive(entry,{root,signal,previous,retry,transfer:(media,file)=>transfer(media,file,signal,null,{
+      post:entry,download:async(_,dest)=>{
+        calls.direct++;
+        if(source.error)throw Object.assign(Error(),{code:source.error});
+        await fs.writeFile(dest,source.bytes);
+      },
+      runTool:async(_,args)=>{
+        const format={width,height,fps,vbr:bitrate/1000,acodec:'aac',format_id:id,...source.tool};
+        const output=selected=>{
+          const lines=[];
+          if(source.ranked && args.includes('res,fps,vbr,tbr') && args.some(arg=>arg.includes('formats.:.')))
+            lines.push(JSON.stringify(source.formats||[format]));
+          return {stdout:[...lines,JSON.stringify(selected)].join('\n')};
+        };
+        if(args.includes('--simulate')){
+          calls.checks++;
+          return output(format);
+        }
+        calls.tool++;
+        const filepath=args[args.indexOf('-o')+1].replace('%(ext)s','mp4');
+        await fs.writeFile(filepath,source.toolBytes||source.bytes);
+        return output({...format,filepath});
+      }
+    })});
+    previous=result.record;
+    return result;
+  };
+  return {run,calls,source,bitrate,account:{...account,accountId:post.accountId}};
+}
+
+for(const platform of ['X','TikTok']){
+  test('R061 '+platform+' renews R060 evidence, verifies the ranked download and rechecks without a transfer',async t=>{
+    const {run,source,calls,bitrate}=await videoRun(t,platform,{toolOnly:platform==='X'});
+    const first=await run();
+    const file=path.join(first.record.folder,'metadata.json');
+    const old=JSON.parse(await fs.readFile(file));
+    const m=old.media[0];
+    assert.ok(m.videoEvidence && m.toolEvidence);
+    delete m.videoEvidenceVersion;
+    // R060 stored unversioned hashes of both the offer and the tool result.
+    const format=['top',32,24,source.fps,source.bitrate,null,null];
+    const variants=platform==='X'?[]:[JSON.stringify(format)];
+    const offer=platform==='X'?[null,32,24,0,0,null,null]:format;
+    m.videoEvidence=hash(JSON.stringify([m.sha256,m.id,offer,'required',0,platform!=='X',true,true,variants]));
+    m.toolEvidence=hash(JSON.stringify([null,null,[...format.slice(0,6),'aac'],'required',null,false,false,false,[]]));
+    await fs.writeFile(file,JSON.stringify(old));
+    source.ranked=true;
+    source.tool={filesize:source.bytes.length,vcodec:'mpeg4',duration:0.4};
+    const result=await run();
+    assert.equal(result.pending,null);
+    assert.equal(result.record.media[0].bitrate,bitrate);
+    assert.equal(result.record.media[0].sha256,m.sha256);
+    assert.equal(result.counts.upgraded,0);
+    assert.equal(result.record.media[0].quality,'best');
+    assert.equal(result.record.media[0].sourceVariantId,'top');
+    const before={...calls};
+    assert.equal((await run()).pending,null);
+    assert.equal((await run(true)).pending,null);
+    assert.equal(calls.tool,before.tool);
+    assert.equal(calls.direct,before.direct);
+    assert.doesNotMatch(JSON.stringify(result.record.media),/https:|rotate/);
+    source.tool={...source.tool,format_id:'higher',width:64,height:48};
+    assert.ok((await run()).pending);
+    assert.ok(calls.tool>before.tool);
+  });
+}
+
+test('R062 X can verify a paired top video and audio, then recheck the pair without a new transfer',async t=>{
+  const {run,source,calls}=await videoRun(t,'X',{toolOnly:true});
+  const v={format_id:'hls-video',width:32,height:24,vcodec:'mpeg4',acodec:'none',fps:source.fps,vbr:source.bitrate/1000};
+  const a={format_id:'hls-audio',vcodec:'none',acodec:'aac',tbr:128};
+  source.ranked=true;
+  source.tool={format_id:'hls-video+hls-audio',vcodec:'mpeg4',tbr:v.vbr+128};
+  for(const formats of [[v],[a,v,a],[a,v,{...v,width:64,height:48,format_id:'high'}],
+    [{...a,has_drm:true},v],[a,v,{...a,tbr:256,format_id:'better'}],[a,{...v,acodec:'aac'}]]){
+    source.formats=formats;
+    assert.ok((await run()).pending);
+  }
+  source.formats=[a,v];
+  const ok=await run();
+  assert.equal(ok.pending,null);
+  assert.equal(ok.counts.upgraded,0);
+  assert.equal(ok.record.media[0].sourceVariantId,'hls-video+hls-audio');
+  const transfers=calls.tool+calls.direct;
+  assert.equal((await run()).pending,null);
+  assert.equal(calls.tool+calls.direct,transfers);
+  assert.equal(calls.checks,1);
+});
+
+test('R062 remuxing the identical X streams keeps the prior file without counting an upgrade',async t=>{
+  const {run,source,calls}=await videoRun(t,'X',{toolOnly:true});
+  const first=await run();
+  const file=path.join(first.record.folder,'metadata.json');
+  const old=JSON.parse(await fs.readFile(file));
+  delete old.media[0].videoEvidenceVersion;
+  await fs.writeFile(file,JSON.stringify(old));
+  const v={format_id:'hls-video',width:32,height:24,vcodec:'mpeg4',acodec:'none',fps:source.fps,vbr:source.bitrate/1000};
+  source.ranked=true;
+  source.formats=[{format_id:'hls-audio',vcodec:'none',acodec:'aac',tbr:128},v];
+  source.tool={format_id:'hls-video+hls-audio',vcodec:'mpeg4',tbr:v.vbr+128};
+  source.toolBytes=Buffer.concat([source.bytes,Buffer.from([0,0,0,8,102,114,101,101])]);
+  const next=await run();
+  assert.equal(next.pending,null);
+  assert.equal(next.counts.upgraded,0);
+  assert.equal(next.counts.skipped,1);
+  assert.equal(next.record.media[0].sha256,old.media[0].sha256);
+  assert.equal(next.record.media[0].file,old.media[0].file);
+  const transfers=calls.tool+calls.direct;
+  assert.equal((await run()).pending,null);
+  assert.equal(calls.tool+calls.direct,transfers);
+});
+
+test('R062 unlabelled HLS audio requires both a ranked audio stream and decoded sound',()=>{
+  const {toolVideoFormat,matchesTopFormat}=require('../src/main/sns/mediaQuality');
+  const input={expectedAudio:'unknown',width:720,height:1280};
+  const v={width:720,height:1280,vcodec:'avc1.640020',acodec:'none',format_id:'hls-video',vbr:1200};
+  const a={vcodec:'none',tbr:128,format_id:'hls-sound'};
+  const s={...v,acodec:undefined,format_id:'hls-video+hls-sound'};
+  const actual={...input,valid:true,integrity:'verified',codec:'h264',hasAudio:true,audioCodec:'aac',fps:30,duration:4};
+  const format=toolVideoFormat(s,[a,v],input);
+  assert.ok(matchesTopFormat(actual,input,format,'X'));
+  assert.ok(!matchesTopFormat({...actual,hasAudio:false},input,format,'X'));
+  for(const bad of [{...a,tbr:undefined},{...a,acodec:'none'},{...a,format_id:'other'}])
+    assert.ok(!toolVideoFormat(s,[bad,v],input).ranked);
+});
+
+test('R061 TikTok accepts rounded listing seconds with a verified progressive stream and no variants',async t=>{
+  const {run,source,calls}=await videoRun(t,'TikTok',{toolOnly:true});
+  source.ranked=true;
+  source.listing={duration:1,bitrate:900000};
+  source.tool={duration:1,filesize:source.bytes.length,vcodec:'mpeg4',vbr:null,tbr:800};
+  const result=await run();
+  assert.equal(result.pending,null);
+  assert.equal(result.record.media[0].quality,'best');
+  assert.equal(calls.direct,0);
+  assert.equal((await run()).counts.upgraded,0);
+  assert.equal(calls.tool,1);
+});
+
+test('R061 TikTok joins different gear names only with matching top bytes and consistent exact sizes',async t=>{
+  const {run,source,calls}=await videoRun(t,'TikTok');
+  source.ranked=true;
+  source.tool={format_id:'progressive',duration:0.4};
+  source.size=source.bytes.length+1;
+  assert.ok((await run()).pending);
+  source.size=source.bytes.length;
+  const verified=await run();
+  assert.equal(verified.pending,null);
+  assert.equal(verified.counts.upgraded,0);
+  assert.equal(verified.record.media[0].sourceVariantId,'progressive');
+  const downloads=calls.tool;
+  await run();
+  assert.equal(calls.tool,downloads);
+});
+
+test('R061 a new higher format ID returning old bytes stays retryable',async t=>{
+  const {run,source,calls}=await videoRun(t,'X',{toolOnly:true});
+  source.ranked=true;
+  assert.equal((await run()).pending,null);
+  source.id='higher';
+  source.bitrate+=1000;
+  const failed=await run();
+  assert.ok(failed.pending);
+  assert.equal(failed.counts.upgraded,0);
+  const count=calls.tool;
+  await run(true);
+  assert.ok(calls.tool>count);
+});
+
+test('R061 unversioned evidence cannot be promoted by the listing when the tool offers more',async t=>{
+  const {run,source,calls,bitrate}=await videoRun(t,'TikTok');
+  const first=await run();
+  const file=path.join(first.record.folder,'metadata.json');
+  const old=JSON.parse(await fs.readFile(file));
+  delete old.media[0].videoEvidenceVersion;
+  await fs.writeFile(file,JSON.stringify(old));
+  source.bitrate=bitrate;
+  source.ranked=true;
+  source.tool={width:64,height:48};
+  const count=calls.tool;
+  const next=await run();
+  assert.ok(calls.tool>count);
+  assert.ok(next.pending);
+});
+
+test('R061 a mismatched size, higher candidate or wrong format never certifies matching bytes',async t=>{
+  const {run,source,calls,bitrate}=await videoRun(t,'TikTok');
+  source.ranked=true;
+  source.bitrate=bitrate+1000;
+  const top={width:32,height:24,fps:source.fps,vbr:source.bitrate/1000,acodec:'aac',format_id:'top'};
+  for(const [tool,formats] of [
+    [{filesize:source.bytes.length+1},null],
+    [{},[top,{...top,format_id:'better',vbr:top.vbr+1}]],
+    [{format_id:'lower'},[top]],
+    [{vcodec:'h264'},null],
+    [{duration:3},null],
+    [{fps:source.fps+1},null]
+  ]){
+    source.tool=tool;
+    source.formats=formats;
+    const count=calls.tool;
+    const result=await run();
+    assert.ok(calls.tool>count);
+    assert.ok(result.pending);
+    assert.equal(result.counts.upgraded,0);
+  }
+});
+
+for(const platform of ['X','TikTok']){
+  test('R060 '+platform+' keeps byte-identical verified video when only its nominal rate changes',async t=>{
+    const {run,calls,source,bitrate}=await videoRun(t,platform);
+    source.bitrate=bitrate;
+    const first=await run();
+    const prior=first.record.media[0];
+    assert.equal(prior.quality,'best');
+    source.bitrate=bitrate+1;
+    const checked=await run();
+    const attempts={...calls};
+    for(const result of [checked,await run(),await run(true)]){
+      const media=result.record.media[0];
+      assert.equal(media.sha256,prior.sha256);
+      assert.equal(media.file,prior.file);
+      assert.equal(media.quality,'limited');
+      assert.equal(media.upgradeError,undefined);
+      assert.deepEqual(result.errors,['video-quality-unverified']);
+      assert.equal(result.counts.upgraded,0);
+      assert.equal(result.record.versions.length,0);
+    }
+    assert.deepEqual(calls,attempts);
+    source.bitrate=bitrate;
+    const corrected=await run();
+    assert.equal(corrected.pending,null);
+    assert.equal(corrected.counts.upgraded,0);
+    assert.deepEqual(calls,attempts);
+    source.id='other';
+    source.bitrate=bitrate+500;
+    const higher=await run();
+    assert.deepEqual(higher.errors,['quality-upgrade-failed']);
+    assert.equal(higher.record.media[0].sha256,prior.sha256);
+    const count=calls.direct;
+    await run(true);
+    assert.ok(calls.direct>count);
+  });
+
+  test('R060 '+platform+' keeps measured and advertised rates separate on repeat and retry',async t=>{
+    const {run,calls,source,bitrate,account}=await videoRun(t,platform);
+    const first=await run();
+    assert.equal(first.record.media[0].bitrate,bitrate);
+    assert.deepEqual(first.errors,['video-quality-unverified']);
+    const original={...calls};
+    for(const retry of [false,true]){
+      const next=await run(retry);
+      assert.deepEqual(calls,original);
+      assert.equal(next.counts.skipped,1);
+      assert.equal(next.counts.upgraded,0);
+      assert.equal(next.counts.limited,1);
+      assert.equal(next.record.media[0].quality,'limited');
+      assert.deepEqual(next.pending.issues,['video-quality-unverified']);
+      assert.equal(next.record.media[0].sha256,hash(source.bytes));
+      assert.doesNotMatch(JSON.stringify(next.record.media),/rotate|https:/);
+      const plan=await require('../src/main/sns/retry').buildRetryPlan(account,[next.record]);
+      assert.equal(plan.summary.lowQuality,1);
+    }
+    source.bitrate=bitrate;
+    const verified=await run();
+    assert.equal(verified.pending,null);
+    assert.deepEqual(calls,original);
+    assert.equal(verified.counts.upgraded,0);
+  });
+}
+
+test('R060 rechecks a tool-only format without downloading it and detects a new selection',async t=>{
+  const {run,calls,source}=await videoRun(t,'X',{toolOnly:true});
+  await run();
+  const before={...calls};
+  const next=await run();
+  assert.equal(calls.direct,before.direct);
+  assert.equal(calls.tool,before.tool);
+  assert.equal(calls.checks,1);
+  assert.deepEqual(next.errors,['video-quality-unverified']);
+  source.id='new';
+  source.bitrate+=500;
+  const failed=await run();
+  assert.deepEqual(failed.pending.issues,['quality-upgrade-failed']);
+  assert.ok(calls.tool>before.tool);
+});
+
+test('R060 a verified tool correction clears uncertainty without counting identical bytes as an upgrade',async t=>{
+  const {run,source,bitrate}=await videoRun(t,'X',{toolOnly:true});
+  source.noSize=true;
+  assert.deepEqual((await run()).errors,['video-quality-unverified']);
+  source.bitrate=bitrate;
+  const result=await run();
+  assert.equal(result.pending,null);
+  assert.equal(result.counts.upgraded,0);
+  assert.equal(result.record.media[0].quality,'best');
+});
+
+test('R060 a higher selected format cannot be hidden by weaker listing dimensions on a repeat',async t=>{
+  const {run,source,calls}=await videoRun(t,'X');
+  source.tool={width:64,height:48,format_id:'larger'};
+  await run();
+  const result=await run();
+  assert.equal(calls.tool,2);
+  assert.equal(result.record.media[0].quality,'limited');
+  assert.ok(result.pending);
+});
+
+test('R060 legacy evidence is renewed once, and damage, a better format and a 429 force another attempt',async t=>{
+  const {run,calls,source}=await videoRun(t,'X');
+  const {record}=await run();
+  const file=path.join(record.folder,'metadata.json');
+  const legacy=JSON.parse(await fs.readFile(file));
+  const item=legacy.media[0];
+  delete item.videoEvidence;
+  item.upgradeError='quality-upgrade-failed';
+  await fs.writeFile(file,JSON.stringify(legacy));
+  assert.deepEqual((await run()).errors,['video-quality-unverified']);
+  assert.equal(calls.direct,2);
+  await run();
+  assert.equal(calls.direct,2);
+  await fs.writeFile(path.join(record.folder,item.file),Buffer.alloc(item.bytes));
+  assert.equal((await run(true)).record.media[0].integrity,'verified');
+  assert.equal(calls.direct,3);
+  Object.assign(source,{width:64,height:48,id:'larger',bitrate:1});
+  const low=await run();
+  assert.deepEqual(low.errors,['quality-upgrade-failed']);
+  assert.equal(low.record.media[0].sha256,item.sha256);
+  source.error='rate-limit';
+  assert.ok((await run()).errors.includes('rate-limit'));
+  delete source.error;
+  source.bytes=sample('mp4',64,48);
+  const upgraded=await run(true);
+  assert.equal(upgraded.counts.upgraded,1);
+  assert.equal(upgraded.pending,null);
+  assert.equal((await run()).counts.upgraded,0);
+  assert.equal(calls.direct,6);
+});
+
+test('R060 low resolution and missing audio remain eligible even with matching source identifiers',async t=>{
+  const {run,source,calls}=await videoRun(t,'TikTok');
+  source.width=64;
+  source.height=48;
+  await run();
+  await run();
+  assert.equal(calls.direct,2);
+  source.bytes=require('node:child_process').execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi',
+    '-i','color=blue:size=64x48:rate=5:duration=0.4','-c:v','mpeg4','-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1']);
+  const silent=await run();
+  assert.equal(silent.record.media[0].hasAudio,true);
+  assert.equal(silent.counts.upgraded,0);
+  await run(true);
+  assert.equal(calls.direct,4);
+});
+
+test('R060 a stable direct-only X video can stay unverified without downloading every run',async t=>{
+  const {root,signal}=await fixture(t);
+  const bytes=sample();
+  let calls=0;
+  const input={id:'v',type:'video',ext:'mp4',width:32,height:24,directBest:true,
+    expectedAudio:'required',videoUseTool:false,sourceVariantId:'direct',urls:['synthetic']};
+  const run=previous=>archive({...post,media:[input]},{root,signal,previous,
+    transfer:(media,file)=>transfer(media,file,signal,null,{post,
+      download:async(_,dest)=>{calls++;await fs.writeFile(dest,bytes);}})});
+  const first=await run();
+  const second=await run(first.record);
+  assert.deepEqual(second.pending.issues,['video-quality-unverified']);
+  assert.equal(calls,1);
+  input.sourceVariantId='changed';
+  await run(second.record);
+  assert.equal(calls,2);
+});
+
+test('R060 identical silent files remain audio-unverified and eligible to recover their missing track',async t=>{
+  const {run,source,calls}=await videoRun(t,'TikTok');
+  source.bytes=require('node:child_process').execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi',
+    '-i','color=blue:size=32x24:rate=5:duration=0.4','-c:v','mpeg4','-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1']);
+  assert.deepEqual((await run()).pending.issues,['audio-unverified']);
+  assert.deepEqual((await run(true)).pending.issues,['audio-unverified']);
+  assert.equal(calls.direct,2);
+  source.bytes=sample();
+  source.bitrate=1;
+  const repaired=await run(true);
+  assert.equal(repaired.counts.upgraded,1);
+  assert.equal(repaired.pending,null);
+});

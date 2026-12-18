@@ -1,5 +1,5 @@
 const {sourceText,mergeAltField}=require('./contentMerge');
-const {listingCoverage}=require('./coverage');
+const {listingCoverage,calendarDay,dayInAccount}=require('./coverage');
 const { spawn } = require('node:child_process');
 const {ytFlags,resolveExecutable,resolveCommandPath,prepareCommand,buildToolEnvironment,listingURL}=require('./toolPolicy');
 const path = require('node:path');
@@ -60,7 +60,7 @@ function sourceDate(value) {
 
 const hasId=value=>/^[1-9]\d*$/.test(String(value||''));
 
-function normalize(account, scope, rows, posts=new Map(), finish=true) {
+function normalize(account, scope, rows, posts=new Map(), finish=true, outside) {
   for (const row of rows) {
     if (!Array.isArray(row) || ![2,3].includes(row[0])) continue;
     const m = row.at(-1);
@@ -78,6 +78,13 @@ function normalize(account, scope, rows, posts=new Map(), finish=true) {
     const accountId = String(author?.id || author?.pk || m.user_id || '');
     const id = String((x ? m.tweet_id : ig ? (story ? m.media_id : m.post_id) : m.id) || '');
     if (!/^\d+$/.test(id) || !/^\d+$/.test(accountId)) continue;
+    const date=sourceDate(m.date) || posts.get(id)?.date;
+    const excluded=!ig && date && (!account.accountId || account.accountId===accountId) &&
+      !dayInAccount(calendarDay(Date.parse(date)),account);
+    if(excluded && !x){
+      outside?.add(id);
+      continue;
+    }
     if (row[0] === 3 && /^(audio|preview|cover|avatar)$/i.test(m.type || '')) continue;
     const shortcode = m.post_shortcode || m.shortcode;
     const kind = x ? (hasId(m.reply_id) ? 'reply':'post') : story ? 'story' : scope === 'reels' ? 'reel' : 'post';
@@ -89,7 +96,7 @@ function normalize(account, scope, rows, posts=new Map(), finish=true) {
     const field=sourceText(value,{sourceKind,confirmedEmpty:m.textState!=='unknown' &&
       m.contentVerified!==false && (value==='' || m.textState==='empty')});
     const post = posts.get(id) || {
-      platform:account.platform, account:account.handle, accountId, id, date:sourceDate(m.date),
+      platform:account.platform, account:account.handle, accountId, id, date:date||null,
       ...(x && author.date ? {accountCreated:sourceDate(author.date)} : {}),
       ...field,sourceKind,contentVerified:m.contentVerified!==false && !['playlist','fallback','embed'].includes(sourceKind),kind,url,
       parent:x && hasId(m.reply_id) ? String(m.reply_id):null, media:[], memberships:[],
@@ -102,6 +109,9 @@ function normalize(account, scope, rows, posts=new Map(), finish=true) {
       String(author.pinned_tweet_id||'')===id || [author.pinned_tweet_ids_str,author.pinned_tweet_ids]
         .some(ids=>Array.isArray(ids) && ids.some(value=>String(value)===id))))post.pinned=true;
     posts.set(id,post);
+    // X still needs the ordered, dated tail (including pins) to assess the
+    // timeline boundary and count the full UTC search window.
+    if(excluded || (!ig && !date && (account.since || account.until)))continue;
     if (scope === 'highlight') post.memberships.push({id:String(m.post_id),title:String(m.highlight_title || '')});
     if (row[0] !== 3) continue;
     const ext = String(m.extension || '').toLowerCase();
@@ -129,6 +139,9 @@ function normalize(account, scope, rows, posts=new Map(), finish=true) {
       const variants=(Array.isArray(m.variants)?m.variants:[]).map((v,i)=>({
         urls:(Array.isArray(v.urls)?v.urls:[v.url]).filter(mediaURL),
         width:Number(v.width)||0,height:Number(v.height)||0,fps:Number(v.fps)||0,
+        ...(/^[1-9]\d*$/.test(String(v.filesize)) && Number.isSafeInteger(+v.filesize)?{filesize:+v.filesize}:{}),
+        ...(account.platform==='TikTok' && typeof v.toolFormatId==='string' &&
+          /^(?:bytevc1|h264|h265)_\d{2,4}p_[1-9]\d{0,9}$/.test(v.toolFormatId)?{toolFormatId:v.toolFormatId}:{}),
         bitrate:Number(v.bitrate)||0,sourceVariantId:String(v.sourceVariantId??v.id??i)
       })).filter(v=>v.urls.length).sort((a,b)=>b.width*b.height-a.width*a.height || b.fps-a.fps || b.bitrate-a.bitrate);
       const top=variants[0];
@@ -393,6 +406,11 @@ function buildEnumerateArgs(account, url, cookieFile, probe=false) {
   if (account.platform==='X') {
     args.push('-o','extractor.twitter.ratelimit=abort');
   }
+  if(!probe && account.platform==='IG' && account.since && /\/(?:posts|reels)\/$/.test(url)){
+    // gallery-dl supplies UTC dates. Only interpolate a normalized date, never user input.
+    const start=new Date(account.since+'T00:00:00+08:00').toISOString().slice(0,19).replace('T',' ');
+    args.push('--post-filter',"not date or str(date) >= '"+start+"' or pinned or abort()");
+  }
   if (cookieFile) args.push('-o','extractor.cookies-update=false','--cookies',cookieFile);
   if (probe) {
     args.push('--post-range','1-3');
@@ -423,16 +441,25 @@ async function enumerate(account, scope, url, cookieFile, signal, probe=false,ru
     if(account.platform!=='X')return false;
     if(hasId(m?.retweet_id) || hasId(m?.quote_id) ||
       (m?.author?.name && m.author.name.toLowerCase()!==account.handle.toLowerCase()))return false;
-    return !/^\d+$/.test(m?.tweet_id||'') || !/^\d+$/.test(m?.author?.id||'') ||
-      !m?.author?.name || (m.user?.id && String(m.user.id)!==String(m.author.id));
+    if(!/^\d+$/.test(m?.author?.id||'') || !m?.author?.name ||
+       (m.user?.id && String(m.user.id)!==String(m.author.id)))return true;
+    if(/^\d+$/.test(m.tweet_id||''))return false;
+    const date=sourceDate(m.date);
+    if(date && (!requested.accountId || requested.accountId===String(m.author.id)) &&
+       !dayInAccount(calendarDay(Date.parse(date)),requested)){
+      skippedRows++;
+      return false;
+    }
+    return true;
   }
-  const issues=new Set(),collected=new Map();
-  let unresolved=0,seen=false,truncated=false;
+  const issues=new Set(),collected=new Map(),outside=new Set();
+  const requested=probe?{...account,since:null,until:null}:account;
+  let unresolved=0,seen=false,truncated=false,skippedRows=0;
   const onRecord=row=>{
     if(row[0]===-1)issues.add(toolIssue(row[1]));
     if([2,3,6].includes(row[0]))seen=true;
     if(invalidRow(row))unresolved++;
-    normalize(account,scope,[row],collected,false);
+    normalize(requested,scope,[row],collected,false,outside);
   };
   try {
     const {stderr,rateLimited,stderrTruncated,diagnosticCode}=await runner('gallery-dl',[...args,'--',url],signal,probe?25000:480000,environment,{format:'array',onRecord,budget});
@@ -447,23 +474,28 @@ async function enumerate(account, scope, url, cookieFile, signal, probe=false,ru
     if(!issues.size || issue!=='extractor')issues.add(issue);
   }
   const posts=normalize(account,scope,[],collected);
-  if(!posts.length && seen)issues.add('unverified');
+  if(!posts.length && seen && !outside.size && !skippedRows)issues.add('unverified');
   const search=account.platform==='X' && url.startsWith('https://x.com/search?');
   const linked=/\/(status|photo|video)\/\d+\/?$/.test(url);
   if(unresolved)issues.add('listing-incomplete');
   const errors=[...issues];
   const stop=probe?'probe':errors.length?'unverified':search || linked?'end':'timeline';
   return {posts,errors:[...new Set(errors)],...(truncated?{stderrTruncated:true}:{}),coverage:listingCoverage(scope,{
-    stop,resolved:posts.length,failed:unresolved,errors})};
+    stop,resolved:posts.length,failed:unresolved,skippedOutside:outside.size+skippedRows,errors})};
 }
 
-function tiktokPlaylist(account, stdout) {
+function tiktokPlaylist(account, stdout, unknown=new Set()) {
   const rows = stdout.trim().split(/\r?\n/).filter(Boolean).flatMap(line => {
     const item = decode(line);
     const date = new Date(Number(item.timestamp)*1000);
     if (typeof item.uploader !== 'string' || item.uploader.toLowerCase() !== account.handle.toLowerCase() ||
         !/^\d+$/.test(String(item.id)) || !/^\d+$/.test(String(item.uploader_id)) ||
-        !item.timestamp || !Number.isFinite(+date) || !(Number(item.duration)>0)) return [];
+        (account.accountId && String(item.uploader_id)!==account.accountId))return [];
+    if(!(Number(item.timestamp)>0) || !Number.isFinite(+date)){
+      unknown.add(String(item.id));
+      return [];
+    }
+    if(!dayInAccount(calendarDay(+date),account) || !(Number(item.duration)>0))return [];
     const videoUrl = 'https://www.tiktok.com/@'+item.uploader+'/video/'+item.id;
     if (typeof item.url !== 'string' || item.url.split('?')[0].toLowerCase() !== videoUrl.toLowerCase()) return [];
     return [[3,'ytdl:'+videoUrl,{
@@ -471,7 +503,8 @@ function tiktokPlaylist(account, stdout) {
       date:date.toISOString(), desc:item.description, sourceKind:'playlist', type:'video', extension:'mp4', num:0
     }]];
   });
-  return {posts:normalize(account,'posts',rows).map(post=>({...post,fromPublicPlaylist:true})),errors:['photos-unverified']};
+  return {posts:normalize(account,'posts',rows).map(post=>({...post,fromPublicPlaylist:true})),
+    unknownDate:unknown.size,errors:unknown.size?['photos-unverified','unknown-date']:['photos-unverified']};
 }
 
 async function findTikTokAlbum(post,signal,{gate}={}) {
@@ -503,9 +536,10 @@ async function publicFallback(account, signal, probe=false,budget) {
   const args = [...ytFlags,'--flat-playlist','--no-progress','--no-warnings','--socket-timeout','12','--retries','0','--dump-json'];
   if (probe) args.push('--playlist-items','1:3');
   const result={posts:[],errors:['photos-unverified']};
+  const unknown=new Set(),requested=probe?{...account,since:null,until:null}:account;
   try{
     const {stderr,rateLimited,stderrTruncated,diagnosticCode}=await command('yt-dlp',[...args,'--','https://www.tiktok.com/@'+account.handle],signal,probe?25000:480000,{},{
-      format:'jsonl',budget,onRecord:item=>result.posts.push(...tiktokPlaylist(account,JSON.stringify(item)).posts)
+      format:'jsonl',budget,onRecord:item=>result.posts.push(...tiktokPlaylist(requested,JSON.stringify(item),unknown).posts)
     });
     if(stderrTruncated){result.stderrTruncated=true;result.errors.push('extractor');}
     if(rateLimited || diagnosticCode || /\berror\b/i.test(stderr))result.errors.push(rateLimited?'rate-limit':diagnosticCode || toolIssue({stderr}));
@@ -514,6 +548,10 @@ async function publicFallback(account, signal, probe=false,budget) {
     if(!result.posts.length)throw error;
     if(error.stderrTruncated){result.stderrTruncated=true;result.errors.push('extractor');}
     result.errors.push(toolIssue(error));
+  }
+  if(unknown.size){
+    result.unknownDate=unknown.size;
+    result.errors.push('unknown-date');
   }
   return result;
 }

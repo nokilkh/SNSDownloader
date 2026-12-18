@@ -129,7 +129,9 @@ function linkedCandidate(link,result,accounts) {
 
 async function readLinkedPost(link,signal,cookieFile,options={}) {
   const {accounts=[],fetcher=require('./safeRequest').safeRequest,enumerate:read=enumerate}=options;
-  const account=accounts.find(a=>a.key===link.account?.key) || link.account;
+  const saved=accounts.find(a=>a.key===link.account?.key) || link.account;
+  // A manual link selects its own post independently of account update dates.
+  const account=saved && link.platform!=='IG'?{...saved,since:null,until:null}:saved;
   const login=()=>options.jar || options.getLogin?.();
   const stopped=['rate-limit','network','missing-tool','outdated-tool','storage'];
   let best=null,errors=[],secUid,sequence=0,truncated=false;

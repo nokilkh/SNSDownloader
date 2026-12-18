@@ -51,6 +51,22 @@ test('January to June saves each Hong Kong month and waits 15 minutes on repeate
 
 const {runXWithCooldown}=require('../src/main/sns/xHistory');
 const {summarizeRecord}=require('../src/main/sns/backupResult');
+test('R060 a saved video awaiting verification does not reopen an enumerated HK day',async()=>{
+  const start=Date.parse('2026-06-01')/day,end=start+17;
+  const pending={day:start+4,key:'X:17:23',issues:['video-quality-unverified'],mediaIds:['clip']};
+  let state,phase,calls=0;
+  const run=()=>scanHistory({now,floor:start,until:end,ranges:state?.completeRanges,
+    searchedRanges:state?.searchedRanges,pending:state?.pending,
+    search:async()=>{calls++;return {posts:[{date:'2026-06-04T16:00:00Z'}],errors:[]};},
+    save:async()=>({pending:[pending],errors:[]}),commitCoverage:value=>{state=value;},report:r=>{phase=r.state;}});
+  assert.deepEqual(await run(),[]);
+  assert.deepEqual(state.completeRanges,[[start,end]]);
+  assert.deepEqual(state.pending,[pending]);
+  assert.equal(phase,'searched');
+  assert.deepEqual(await run(),[]);
+  assert.equal(calls,1);
+});
+
 test('two limited items reopen only June 15 and survive restart and omission until repaired',async()=>{
   const start=Date.parse('2026-06-01')/day,end=start+30;
   const record={platform:'X',accountId:'1',id:'2',date:'2026-06-14T16:00:00Z',missing:2,media:[]};

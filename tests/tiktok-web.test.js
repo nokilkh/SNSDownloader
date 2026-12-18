@@ -18,6 +18,41 @@ const {test}=require('node:test');
 const {creatorPosts}=require('../src/main/sns/tiktokWeb');
 const {mediaURL}=require('../src/main/sns/sources');
 
+test('R062 TikTok joins an indexed extractor ID only to the same unambiguous listing rendition',()=>{
+  const {toolVideoFormat,matchesTopFormat,videoEvidence}=require('../src/main/sns/mediaQuality');
+  const key='bytevc1_1080p_500789';
+  const listing=(urlKey,bitrate=500789)=>{
+    const bitrateInfo=[{GearName:'gear',Bitrate:bitrate,PlayAddr:{UrlKey:urlKey,
+      Width:1080,Height:1920,DataSize:12345,UrlList:['https://cdn.tiktokcdn.com/a.mp4']}}];
+    const video={...item,imagePost:undefined,video:{bitrateInfo}};
+    return accountPage(account,{...page,itemList:[video]}).posts[0].media[0];
+  };
+  const input=listing('vfixture_'+key+'_suffix');
+  const actual={valid:true,integrity:'verified',width:1080,height:1920,bytes:12345,hasAudio:true,
+    codec:'hevc',audioCodec:'aac',fps:30,duration:4};
+  const s={format_id:key+'-1',width:1080,height:1920,tbr:500,vcodec:'h265',filesize:12345};
+  const matches=(data,selected=s,other={})=>matchesTopFormat(actual,data,
+    toolVideoFormat(selected,[{...selected,format_id:key+'-0',...other},selected],data),'TikTok');
+  assert.equal(matches(input),true);
+  assert.equal(JSON.stringify(input).includes('vfixture'),false);
+  assert.equal(matches(listing('vfixture_'+key,500999)),false);
+  assert.equal(matches(input,{...s,tbr:499}),false);
+  assert.equal(matches(input,{...s,format_id:key+'-invalid'}),false);
+  assert.equal(matches(input,s,{filesize:12344}),false);
+  assert.equal(matches(input,{...s,filesize:undefined}),false);
+  assert.equal(matches({...input,variants:[...input.variants,...input.variants]}),false);
+  assert.notEqual(videoEvidence(input),videoEvidence(listing('unidentified')));
+});
+
+test('R061 TikTok attaches exact byte counts only to the corresponding video variant',()=>{
+  const bitrateInfo=['1210000',630000,0,1.5,-5,'NaN'].map((DataSize,i)=>({
+    Bitrate:6000-i,PlayAddr:{Width:1080,Height:1920,DataSize,UrlList:['https://cdn.tiktokcdn.com/'+i+'.mp4']}
+  }));
+  const video={...item,imagePost:undefined,video:{bitrateInfo}};
+  const [post]=accountPage(account,{...page,itemList:[video]}).posts;
+  assert.deepEqual(post.media[0].variants.map(v=>v.filesize),[1210000,630000,undefined,undefined,undefined,undefined]);
+});
+
 test('TikTok primary timeout still checks the independent public video listing',async()=>{
   const timedOut=async()=>{throw Object.assign(new Error('deadline'),{killed:true});};
   assert.equal(await checkAccountAccess(account,timedOut,async()=>({posts:[{}]})),'videos-access');
@@ -139,6 +174,45 @@ test('creatorPosts rejects legacy cutoff and does not pass a date stop to the pl
 
 const {actor,emitPage,mockDebugger,listing:cdpListing}=require('./fixtures/tiktok-cdp');
 const {classifyListingResponse,webPosts}=require('../src/main/sns/tiktokWeb');
+const range={since:'2026-12-01',until:'2026-12-07'};
+const dated=(id,time,valid=false)=>({...item,id,createTime:Date.parse(time)/1000,
+  imagePost:valid?{images:item.imagePost.images.slice(0,1)}:undefined});
+const firstPage=[{...dated('1','2026-11-30T15:59:59Z'),pinned:true},
+  dated('2','2026-12-07T16:00:00Z'),dated('3','2026-11-01T12:00:00Z')];
+const lastPage=[dated('4','2026-11-30T16:00:00Z',true),dated('5','2026-12-07T15:59:59Z',true)];
+const creatorListing=(rows,dates=range)=>creatorPosts({...account,...dates},new AbortController().signal,{
+  runner:async(_name,_args,_signal,_timeout,_env,{onRecord})=>{
+    rows.forEach((row,i)=>onRecord({...row,last:i===rows.length-1}));
+  }});
+
+test('R060 TikTok creator ignores malformed old media and separates unknown dates',async()=>{
+  const valid=await creatorListing([...firstPage,...lastPage]);
+  assert.deepEqual(valid.errors,[]);
+  assert.equal(valid.coverage.failed,0);
+  assert.equal(valid.coverage.skippedOutside,3);
+  assert.deepEqual(valid.posts.map(p=>p.id),['4','5']);
+  const outside=await creatorListing(firstPage);
+  assert.equal(outside.coverage.state,'verified');
+  assert.equal(outside.posts.length,0);
+  const unknown=await creatorListing([...lastPage,{...item,createTime:null}]);
+  assert.equal(unknown.coverage.unknownDate,1);
+  assert.equal(unknown.coverage.failed,0);
+  assert.deepEqual(unknown.errors,['unknown-date']);
+  const full=await creatorListing([...firstPage,...lastPage],{});
+  assert.ok(full.errors.includes('photos-unverified'));
+  assert.equal(full.coverage.failed,3);
+});
+
+test('R060 TikTok Web keeps reading after old and pinned rows, including a later in-range page',async()=>{
+  const result=await cdpListing({range,pages:[{}, {cursor:'20',requestId:'b'}],
+    results:{a:{...page,itemList:firstPage,cursor:'20'},b:{...page,itemList:lastPage,hasMore:false}}});
+  assert.equal(result.coverage.pages,2);
+  assert.equal(result.coverage.reachedEnd,true);
+  assert.equal(result.coverage.state,'verified');
+  assert.deepEqual(result.posts.map(p=>p.id),['4','5']);
+  assert.equal(result.coverage.skippedOutside,3);
+  assert.equal(result.coverage.failed,0);
+});
 test('TikTok listing HTTP responses and empty bodies have distinct reasons',()=>{
   for(const [status,reason] of [[200,null],[401,'access'],[403,'forbidden'],[429,'rate-limit'],[408,'network'],
     [500,'network'],[599,'network'],['timeout','network'],[302,'photos-unverified']]){
@@ -146,6 +220,56 @@ test('TikTok listing HTTP responses and empty bodies have distinct reasons',()=>
   }
   assert.equal(classifyListingResponse(200,'  '),'tiktok-empty-body');
 });
+test('R062 a direct Electron response without a URL needs a first-party signed-in numeric viewer',async()=>{
+  const {checkTikTokViewer}=require('../src/main/sns/tiktokWeb');
+  const user={uniqueId:'viewer',secUid:'MS4wLjABAAAAfixture',uid:'1234567890123456789',nickName:'Example'};
+  const check=async(ctx,meta={})=>{
+    const html='<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'+
+      JSON.stringify({__DEFAULT_SCOPE__:{'webapp.app-context':ctx}})+'</script>';
+    return checkTikTokViewer({fetch:async()=>({url:'',status:200,redirected:false,...meta,body:new Response(html).body})},new AbortController().signal);
+  };
+  for(const meta of [{url:'https://www.tiktok.com/@profile'},{url:'https://example.org/'},{redirected:true},{redirected:undefined}])
+    assert.ok(!(await check({user},meta)).authenticatedEvidence);
+  for(const context of [{user,isLogin:false},{user:{...user,isCurrentUser:false}},{user:{...user,uid:'0'}},
+      {user:{...user,uid:undefined}},{user:{...user,uniqueId:''}},{user:{...user,secUid:''}}])
+    assert.ok(!(await check(context)).authenticatedEvidence);
+  assert.equal((await check({user})).authenticatedEvidence,true);
+});
+
+test('R062 a signed creator probe binds viewer and target to one snapshot and a private tool copy',async()=>{
+  const {EventEmitter}=require('node:events');
+  const jar=tikJar(),user={uniqueId:'viewer',secUid:'MS4wLjABAAAAfixture',isCurrentUser:true};
+  let verified=false,copies=0,active=false;
+  class Window extends EventEmitter{
+    destroy(){this.closed=true;this.emit('closed');}
+    isDestroyed(){return this.closed;}
+    webContents=Object.assign(new EventEmitter(),{debugger:mockDebugger(),setWindowOpenHandler(){},
+      session:Object.assign(new EventEmitter(),{cookies:{set:async()=>{}},webRequest:{onBeforeRequest(){}},
+        setPermissionCheckHandler(){},setPermissionRequestHandler(){},
+        fetch:async()=>new Response(verified?'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'+
+          JSON.stringify({__DEFAULT_SCOPE__:{'webapp.app-context':{user}}})+'</script>':'<html/>')})});
+  }
+  const credentials={platform:'TikTok',validate:()=>jar,withWritableFile:async fn=>{
+    copies++;active=true;try{return await fn('private-copy');}finally{active=false;}
+  }};
+  const probe=()=>webPosts(account,jar,new AbortController().signal,{BrowserWindow:Window,probe:true,credentials,
+    runner:async(name,args,_signal,_timeout,_env,{onRecord})=>{
+      assert.ok(active);
+      assert.equal(name,'yt-dlp');
+      assert.deepEqual(args.slice(-4),['--cookies','private-copy','--','https://www.tiktok.com/@sample']);
+      onRecord({...item,imagePost:{images:[item.imagePost.images[0]]}});
+    }});
+  assert.equal((await probe()).authenticatedEvidence,false);
+  assert.equal(copies,0);
+  verified=true;
+  const result=await probe();
+  assert.equal(copies,1);
+  assert.equal(active,false);
+  assert.deepEqual(result.errors,[]);
+  assert.equal(result.posts.length,1);
+  assert.equal(result.authenticatedEvidence,true);
+});
+
 test('an isolated TikTok probe verifies the viewer before the target, rejecting generic HTTP 200 and 429',async()=>{
   const {EventEmitter}=require('node:events');
   const viewer={uniqueId:'viewer',secUid:'MS4wLjABAAAAfixture',isCurrentUser:true};

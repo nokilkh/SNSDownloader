@@ -6,6 +6,17 @@ const root={real:'/synthetic',dev:4,ino:7};
 const account={platform:'X',key:'X:example'};
 const id='12345678901234567890';
 
+test('R060 restore searched quality-only days except deleted days and mixed gaps',()=>{
+  const key='backupCoverageV1.'+coverageIdentity(root,account,id);
+  const pending=[11,12,13,14].map(day=>({day,key:'X:'+id+':'+day,mediaIds:['clip'],
+    issues:day===12?['post-incomplete','audio-unverified']:['video-quality-unverified']}));
+  const store=new Map([[key,{version:1,accountId:id,xHistory:{searched:[[10,14]],complete:[[10,11]]},
+    reopened:[13],pending}]]);
+  const {value}=readCoverage(store,root,account,id);
+  assert.deepEqual(value.xHistory.complete,[[10,12]]);
+  assert.equal(value.pending.length,4);
+});
+
 test('a verified week cannot cover all earlier dates or an open end',()=>{
   const week={since:'2026-01-01',until:'2026-01-07'};
   assert.ok(!rangeContains(week,{since:null,until:null}));

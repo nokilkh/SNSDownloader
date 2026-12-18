@@ -1,4 +1,4 @@
-const {calendarDay,dayMs,addRange,closedRanges,subtractPendingDays}=require('./coverage');
+const {calendarDay,dayMs,addRange,closedRanges,subtractPendingDays,qualityOnly}=require('./coverage');
 const {isCoverageComplete}=require('./backupResult');
 const firstDay=Date.parse('2006-03-21')/dayMs;
 const cooldownMs=900000;
@@ -34,9 +34,10 @@ async function scanHistory({ranges=[],searchedRanges=ranges,reopened=[],pending=
   const today=calendarDay(now);
   let end=Math.min(until??today+1,today+1),days=Infinity;
   const remaining=new Map(pending.map(p=>[p.key,p]));
-  const relevant=()=>[...remaining.values()].filter(p=>p.day==null ||
+  const gaps=()=>[...remaining.values()].filter(p=>!qualityOnly(p));
+  const relevant=()=>gaps().filter(p=>p.day==null ||
     (p.day>=floor && p.day<(until??today+1)));
-  ranges=subtractPendingDays(closedRanges(ranges,today),[...pending,...reopened.map(day=>({day}))]);
+  ranges=subtractPendingDays(closedRanges(ranges,today),[...gaps(),...reopened.map(day=>({day}))]);
   searchedRanges=closedRanges(searchedRanges,today);
   while(end>Math.max(floor,accountFloor())){
     const covered=ranges.find(([a,b])=>a<end && end<=b);
@@ -68,9 +69,9 @@ async function scanHistory({ranges=[],searchedRanges=ranges,reopened=[],pending=
         return batch;
       }
     });
-    const gaps=[...remaining.values()];
+    const unresolved=[...remaining.values()];
     if(result.errors.length){
-      if(gaps.length)await commitCoverage?.({searchedRanges,completeRanges:subtractPendingDays(ranges,gaps),pending:gaps});
+      if(unresolved.length)await commitCoverage?.({searchedRanges,completeRanges:subtractPendingDays(ranges,gaps()),pending:unresolved});
       report({...window,state:'pending'});
       return result.errors;
     }
@@ -84,9 +85,9 @@ async function scanHistory({ranges=[],searchedRanges=ranges,reopened=[],pending=
     }
     const sealedEnd=Math.min(end,today);
     searchedRanges=addRange(searchedRanges,start,sealedEnd);
-    ranges=subtractPendingDays(addRange(ranges,start,sealedEnd),gaps);
+    ranges=subtractPendingDays(addRange(ranges,start,sealedEnd),gaps());
     signal?.throwIfAborted();
-    await commitCoverage?.({searchedRanges,completeRanges:ranges,pending:gaps});
+    await commitCoverage?.({searchedRanges,completeRanges:ranges,pending:unresolved});
     await commit?.(ranges);
     end=start;
     days=Infinity;

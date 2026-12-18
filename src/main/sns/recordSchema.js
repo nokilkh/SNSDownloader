@@ -58,10 +58,12 @@ function validateMediaEntry(item,{platform,files=new Map()}={}){
   for(const key of ['width','height','sourceWidth','sourceHeight']){
     if(!optional(item[key],v=>count(v) && v<=1000000))return false;
   }
-  for(const key of ['fps','duration','bitrate','mtimeMs']){
+  if(!optional(item.videoEvidence,sha) || !optional(item.toolEvidence,sha) ||
+    !oneOf(item.videoEvidenceVersion,2))return false;
+  for(const key of ['fps','duration','bitrate','mtimeMs','sourceBitrate','sourceFps']){
     if(!optional(item[key],v=>Number.isFinite(v) && v>=0))return false;
   }
-  for(const key of ['variantVerified','hasAudio','directBest']){
+  for(const key of ['variantVerified','hasAudio','directBest','toolMismatch']){
     if(!optional(item[key],v=>typeof v==='boolean'))return false;
   }
   for(const key of ['audioCodec','codec','error','upgradeError','sourceVariantId']){

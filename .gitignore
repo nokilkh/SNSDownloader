@@ -6,6 +6,7 @@ node_modules/
 dist/
 out/
 *.app/
+/.SNS Downloader.app.staging/
 
 # Media downloads
 *.mp4
@@ -84,3 +85,4 @@ Screenshot*.png
 *.msi
 *.pkg
 SNS-Downloader-*.zip
+/app/

@@ -8,6 +8,18 @@ const { decode, normalize, target, routes, parseVersion, versionAtLeast, ensureX
 const { archive, scan, inside, verified, scanArchiveTarget, trashPostFolders } = require('../src/main/sns/archive');
 const { postLink, instagramEmbedPost } = require('../src/main/sns/postLink');
 
+test('IG gallery listings stop on older unpinned posts in UTC, excluding login probes',()=>{
+  const a={platform:'IG',handle:'example',since:'2026-12-01'};
+  for(const [scope,url] of routes(a)){
+    const args=buildEnumerateArgs(a,url,null);
+    if(['posts','reels'].includes(scope)){
+      assert.ok(args.includes('--post-filter'));
+      assert.match(args[args.indexOf('--post-filter')+1],/2026-11-30 16:00:00.*pinned or abort/);
+    }else assert.ok(!args.includes('--post-filter'));
+    assert.ok(!buildEnumerateArgs(a,url,null,true).includes('--post-filter'));
+  }
+});
+
 test('backup links are restricted to canonical platform posts', () => {
   assert.equal(postLink('https://www.instagram.com/p/Df1-qHsmG5H/?img_index=1').url,
     'https://www.instagram.com/p/Df1-qHsmG5H/');
@@ -298,6 +310,56 @@ test('TikTok playlist accepts owned videos with stable IDs and records incomplet
   assert.equal(post.date,'2026-11-17T13:39:05.000Z');
   assert.equal(post.media[0].id,'0');
   assert.equal(post.media[0].postUrl.toLowerCase(),video.url);
+  assert.equal(tiktokPlaylist({...account,since:'2026-11-18'},JSON.stringify(video)).posts.length,0);
+  assert.equal(tiktokPlaylist({...account,until:'2026-11-16'},JSON.stringify(video)).posts.length,0);
+  const unknown=tiktokPlaylist({...account,since:'2026-11-01'},JSON.stringify({...video,timestamp:null}));
+  assert.equal(unknown.unknownDate,1);
+  assert.ok(unknown.errors.includes('unknown-date'));
+});
+
+test('R061 X keeps exact format sizes separate from estimates',()=>{
+  const url='https://video.twimg.com/sample.mp4';
+  const [p]=normalize(target('X','example'),'posts',[[3,url,{
+    author:{id:'17',name:'example'},tweet_id:'7',media_id:'9',extension:'mp4',
+    variants:[{url,width:64,height:36,filesize:1500},{url,width:32,height:18,filesize_approx:750}]
+  }]]);
+  assert.deepEqual(p.media[0].variants.map(v=>v.filesize),[1500,undefined]);
+});
+
+test('R060 gallery retains X boundary witnesses but never parses out-of-range X or TikTok media',async()=>{
+  for(const platform of ['X','TikTok']){
+    const account={...target(platform,'example'),since:'2026-12-01'};
+    const author={id:'17',name:'example',uniqueId:'example'};
+    const rows=['2026-11-30 15:59:59','2026-11-30 16:00:00'].map((date,i)=>{
+      const id=String(i+1);
+      return [3,'fixture',{id,tweet_id:id,author,date,pinned:!i,extension:'mp4',
+        get variants(){if(!i)throw Error('outside-media-read');return [];} }];
+    });
+    const runner=async(_,args,_signal,_timeout,_env,stream)=>{
+      if(args.includes('--version'))return {stdout:'1.32.22'};
+      rows.forEach(stream.onRecord);
+      return {stderr:''};
+    };
+    const result=await enumerate(account,'posts',routes(account)[0][1],null,undefined,false,runner);
+    assert.deepEqual(result.errors,[]);
+    assert.equal(result.posts.at(-1).id,'2');
+    if(platform==='X')assert.equal(result.posts[0].pinned,true);
+    else assert.equal(result.posts.length,1);
+  }
+});
+
+test('R060 out-of-range X rows with a known author and date do not count as unreadable items',async()=>{
+  const account={...target('X','example'),accountId:'17',since:'2026-12-01'};
+  const runner=async(_,args,_signal,_timeout,_env,stream)=>{
+    if(args.includes('--version'))return {stdout:'1.32.22'};
+    const author={id:'17',name:'example'};
+    stream.onRecord([2,{author,date:'2026-11-30 15:59:59'}]);
+    stream.onRecord([2,{author,tweet_id:'9',date:'2026-11-30 16:00:00',content:'ok'}]);
+    return {stderr:''};
+  };
+  const result=await enumerate(account,'posts',routes(account)[0][1],null,undefined,false,runner);
+  assert.equal(result.coverage.failed,0);
+  assert.deepEqual(result.errors,[]);
 });
 
 test('inside() handles root directories and rejects prefix-escape paths', () => {

@@ -18,6 +18,13 @@ assert.deepEqual(options,[
 ]);
 
 for(const lang of ['zh-Hant','en','ja'])assert.equal(tables.isLanguage(lang),true);
+for(const lang of ['zh-Hant','en','ja']){
+  for(const key of ['ig-unknown-date','ig-estimated-older','ig-invalid-details']){
+    const text=tables.createTranslator(lang,{}).format(key,{count:11});
+    assert.match(text,/11/);
+    if(lang!=='zh-Hant')assert.equal(text,tables.translations[lang][tables.labels[key]].replace('{count}','11'));
+  }
+}
 for(const lang of ['fr',undefined,42])assert.equal(tables.isLanguage(lang),false);
 const cantonese=/[嘅喺揀冇搵唔睇吓畀]|呢[篇個次]|遲過|先會|先可|今次|讀到|未入|一條/;
 assert.doesNotMatch(html+JSON.stringify(tables.translations),cantonese);
@@ -139,6 +146,84 @@ function rendererFixture(){
   vm.runInContext(fs.readFileSync(path.join(root,'src/renderer/sns/app.js'),'utf8'),context);
   return {context,get,document,controls,sns};
 }
+
+require('node:test')('R061 account summary distinguishes saved videos from failures and incomplete listings',()=>{
+  const {context}=rendererFixture();
+  const saved={phase:'partial',counts:{limited:14,failed:0},reasons:['video-quality-unverified'],unlinkedItems:0,
+    postIssues:Array.from({length:14},()=>({failed:0,limited:1,savedVideoOnly:true}))};
+  for(const lang of ['zh-Hant','en','ja']){
+    const translate=tables.createTranslator(lang);
+    const summary=context.accountOutcome(saved,translate);
+    assert.equal(summary.title,translate.tr(tables.labels['pending-quality-title']));
+    assert.match(summary.notes.join(' '),/14/);
+    assert.notEqual(summary.title,translate.tr(tables.phases.complete));
+    for(const changed of [{reasons:[...saved.reasons,'network']},{counts:{limited:14,failed:1}},
+      {listingInterrupted:true},{unknownDate:1},{postIssues:[]},{unlinkedItems:1},{phase:'failed'}]){
+      assert.equal(context.accountOutcome({...saved,...changed},translate).title,
+        translate.tr(tables.phases[changed.phase||'partial']));
+    }
+  }
+  const ig={...saved,reasons:['unknown-date','stories-unverified','video-quality-unverified'],
+    igScopes:{reels:{unknownDate:10,estimatedOlder:10},story:{unverifiedVideoSizes:1}}};
+  const summary=context.accountOutcome(ig,tables.createTranslator('zh-Hant'));
+  assert.equal(summary.title,'部分完成');
+  assert.match(summary.notes[0],/10.*Reels.*推算/);
+  assert.match(summary.notes[1],/Stories.*解像度/);
+  ig.igScopes.reels.unknownDate++;
+  delete ig.igScopes.story.unverifiedVideoSizes;
+  assert.deepEqual([...context.accountOutcome(ig,tables.createTranslator('zh-Hant')).notes],
+    [tables.labels['unknown-date'],tables.labels['stories-unverified']]);
+});
+
+require('node:test')('R062 date-only Reels status stays distinct from failures and success',()=>{
+  const {context}=rendererFixture();
+  const report={phase:'partial',reasons:['unknown-date'],counts:{limited:0,failed:0},unlinkedItems:0,
+    igScopes:{reels:{unknownDate:10,estimatedOlder:10,stop:'date-cutoff'}}};
+  for(const lang of ['zh-Hant','en','ja']){
+    const text=tables.createTranslator(lang);
+    const outcome=context.accountOutcome(report,text);
+    assert.equal(outcome.title,text.tr(tables.labels['pending-date-title']));
+    assert.match(outcome.notes[0],/10/);
+    assert.notEqual(outcome.title,text.tr(tables.phases.complete));
+    for(const changes of [{reasons:['unknown-date','network']},{counts:{failed:1}},{igUnknownDate:2},{unlinkedItems:3}]){
+      assert.equal(context.accountOutcome({...report,...changes},text).title,text.tr(tables.phases.partial));
+    }
+  }
+});
+
+require('node:test')('R060 linked warnings do not imply a missing link, including legacy reports',()=>{
+  const {context,document}=rendererFixture();
+  document.createElement=tag=>({tag,dataset:{},children:[],setAttribute(){},addEventListener(){},
+    append(...items){this.children.push(...items);},replaceChildren(...items){this.children=items;}});
+  const flatten=node=>[node,...node.children.flatMap(flatten)];
+  const postIssues=Array.from({length:14},(_,i)=>({url:'fixture-'+i,limited:1}));
+  const render=result=>flatten(context.renderAccountReport({result}));
+  const videos=postIssues.map(row=>({...row,savedVideoOnly:true}));
+  const saved=render({reasons:['video-quality-unverified'],postIssues:videos,counts:{limited:14}});
+  assert.equal(saved.filter(node=>node.textContent==='已保存 1 個影片檔，最高畫質待核實').length,14);
+  assert.ok(saved.some(node=>node.textContent==='畫質待核實（檔）'));
+  assert.ok(saved.some(node=>node.textContent==='已保存、畫質待核實的貼文'));
+  const mixed=render({postIssues:[videos[0],postIssues[1]],counts:{limited:2}});
+  assert.ok(mixed.some(node=>node.textContent==='受限項目（個）'));
+  assert.ok(mixed.some(node=>node.textContent==='1 個項目受限'));
+  assert.equal(mixed.filter(node=>node.textContent==='已保存 1 個影片檔，最高畫質待核實').length,1);
+  for(const reasons of [['quality-upgrade-failed','history-pending','x-date-unverified'],
+    ['video-quality-unverified','quality-upgrade-failed'],['audio-unverified'],['unknown-warning']]){
+    const rows=render({reasons,postIssues,counts:{limited:14}});
+    assert.equal(rows.filter(node=>node.tag==='button').length,28);
+    assert.equal(rows.some(node=>node.textContent?.includes('未取得原文連結')),false);
+  }
+  for(const issues of [[],postIssues]){
+    const rows=render({reasons:['listing-incomplete'],postIssues:issues,unlinkedItems:2,unknownDate:3});
+    assert.ok(rows.some(node=>node.textContent?.includes('未取得原文連結') && node.textContent.includes('2')));
+    assert.ok(rows.some(node=>node.textContent?.includes('日期未核實') && node.textContent.includes('3')));
+  }
+  assert.ok(render({counts:{failed:2}}).some(node=>node.textContent==='本次結果沒有原文連結記錄。'));
+  for(const key of ['unlinked-items','listing-interrupted','saved-video-quality','pending-quality-count','pending-quality-posts']){
+    const translated=['zh-Hant','en','ja'].map(lang=>tables.createTranslator(lang).format(key,{count:2}));
+    assert.equal(new Set(translated).size,3);
+  }
+});
 require('node:test')('export failure appears inside the active post dialog without exposing internal details',async()=>{
   const {get,context,sns}=rendererFixture();
   get('post-dialog').open=true;

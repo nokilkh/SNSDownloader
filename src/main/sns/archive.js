@@ -12,7 +12,9 @@ const {mapLimit}=require('./concurrency');
 const {calendarDay}=require('./coverage');
 const {createCounts,hasRetryableGap:gap,summarizeRecord}=require('./backupResult');
 const {mergeTextField,mergeAltField,contentChanged}=require('./contentMerge');
-const {compareVideo,videoQuality,validateMediaFile,integrityVersion,compareResolution,meetsResolution,shouldAttemptUpgrade,isSafeReplacement}=require('./mediaQuality');
+const {compareVideo,videoQuality,videoEvidence,sameVideoOffer,reusableVideo,betterVideoOffer,sameVideoStreams,
+  toolVideoFormat,matchesTopFormat,matchesSize,videoEvidenceVersion,
+  validateMediaFile,integrityVersion,compareResolution,meetsResolution,shouldAttemptUpgrade,isSafeReplacement}=require('./mediaQuality');
 
 const {CURRENT_MARKDOWN_VERSION,markdownProjection,markdownDigest,renderMarkdownV2:renderArchiveMarkdown,
   classifyExistingMarkdown}=require('./archiveMarkdown');
@@ -440,6 +442,8 @@ async function saveMedia(input,prior,options) {
   delete media.alt;
   Object.assign(media,mergeAltField(prior,input,{platform:options.platform,archived:true}));
   const good=prior?await inspectMedia(folder,media,options):false;
+  const video=input.type==='video' && ['X','TikTok'].includes(options.platform);
+  let recheckFormat,better=false,renewEvidence=false;
   verification.set(input.id,good);
   if(good===null){
     media.integrity='unverified';
@@ -449,12 +453,25 @@ async function saveMedia(input,prior,options) {
   }
   if(good){
     if(['media-invalid','media-unverified'].includes(media.error))delete media.error;
-    const higher=shouldAttemptUpgrade(media,input);
+    const sameOffer=video && sameVideoOffer(media,input);
+    renewEvidence=video && media.quality==='limited' && media.qualityIssue==='video-quality-unverified' &&
+      (!media.videoEvidence || media.videoEvidenceVersion!==videoEvidenceVersion);
+    const higher=shouldAttemptUpgrade(media,input) || video && !sameOffer &&
+      (media.toolMismatch || media.upgradeError || media.quality==='best' && media.toolEvidence ||
+        renewEvidence || !matchesSize(media,input.variants?.[0]));
     const confirmed=input.type==='image'?meetsResolution(media,input):!videoQuality(media,input,input.variantVerified);
+    if(sameOffer){
+      if(!input.videoUseTool || input.variantVerified && media.quality!=='best'){
+        counts.skipped++;
+        return media;
+      }
+      recheckFormat=media.toolEvidence;
+    }
+    better=video && higher && betterVideoOffer(media,input);
     if(input.type==='video' && (input.expectedAudio==='required' && !media.hasAudio ||
         input.expectedAudio!=='none' && !media.hasAudio && !media.expectedAudio))media.quality='limited';
     const altOnly=options.retry && media.quality==='best' && !media.error && !media.upgradeError;
-    if(altOnly || (!higher && (media.quality==='best' || confirmed))){
+    if(altOnly || (!recheckFormat && !higher && (media.quality==='best' || confirmed && !(video && media.toolMismatch)))){
       if(confirmed && !altOnly && !shouldAttemptUpgrade(media,{width:media.sourceWidth,height:media.sourceHeight})){
         media.quality='best';
         if(input.type==='video')media.expectedAudio=input.expectedAudio||'unknown';
@@ -475,11 +492,15 @@ async function saveMedia(input,prior,options) {
   try {
     signal.throwIfAborted();
     if(errors.has('rate-limit'))throw archiveError('rate-limit');
-    const result=await transfer(input,tmp,signal);
+    const result=await transfer(recheckFormat || renewEvidence?{...input,recheckFormat,renewEvidence}:input,tmp,signal);
     if(result.rateLimited)errors.add('rate-limit');
     if(result.stderrTruncated)errors.add('extractor');
     if(result.workLimited)errors.add('unverified');
     signal.throwIfAborted();
+    if(recheckFormat && result.unchangedFormat===recheckFormat){
+      counts.skipped++;
+      return media;
+    }
     const stat=await fs.lstat(tmp);
     if(!stat.isFile() || !extensions.has(result.ext))throw archiveError('media-invalid');
     const trusted=validatedTransfers.get(result);
@@ -487,12 +508,54 @@ async function saveMedia(input,prior,options) {
       trusted:await requireValid(tmp,{...options,type:input.type,expected:input});
     const sha256=await digest(tmp);
     if((result.sha256 && sha256!==result.sha256) || (result.bytes && result.bytes!==stat.size))throw archiveError('media-invalid');
-    const issue=input.type==='video'?result.qualityIssue || videoQuality(actual,
+    const proven=video && actual===trusted && actual.topFormat && result.quality==='best';
+    const issue=input.type==='video' && !proven?result.qualityIssue || videoQuality(actual,
       {...input,width:input.width||actual.width,height:input.height||actual.height},result.quality==='best'):null;
     const quality=result.quality==='best' && !issue && (compareResolution(actual,input)===null || meetsResolution(actual,input))?'best':'limited';
+    const selected=result.toolFormat;
+    const betterTool=good && video && betterVideoOffer(media,selected);
+    better ||= betterTool;
+    const reusable=video && selected?.ranked===undefined && !result.formatMismatch &&
+      issue==='video-quality-unverified' && !result.rateLimited && !result.stderrTruncated &&
+      !result.workLimited && !result.candidateError && reusableVideo(actual,input,selected);
+    const advertised=input.variantVerified?input:selected||input;
+    const evidence=video?{
+      videoEvidenceVersion:reusable || proven?videoEvidenceVersion:undefined,
+      videoEvidence:reusable || proven?videoEvidence(input,sha256):undefined,
+      toolEvidence:(reusable || proven) && selected?videoEvidence(selected):undefined,
+      toolMismatch:!proven && (result.formatMismatch || selected?.ranked!==undefined ||
+        selected && !reusable && videoQuality(actual,selected,true))?true:undefined,
+      sourceBitrate:Number.isFinite(advertised.bitrate) && advertised.bitrate>0?advertised.bitrate:undefined,
+      sourceFps:Number.isFinite(advertised.fps) && advertised.fps>0?advertised.fps:undefined
+    }:{};
     if(good){
+      const sameMux=proven && options.platform==='X' && media.sha256!==sha256 &&
+        selected.sourceVariantId.includes('+') && media.codec===actual.codec && media.audioCodec===actual.audioCodec &&
+        media.fps===actual.fps && matchesTopFormat({...media,valid:true},input,selected,options.platform) &&
+        await sameVideoStreams(path.join(folder,media.file),tmp,options);
+      if(video && (media.sha256===sha256 || sameMux)){
+        if(sameMux)evidence.videoEvidence=videoEvidence(input,media.sha256);
+        if(proven && better && media.sourceVariantId && media.sourceVariantId!==selected.sourceVariantId &&
+          !(options.platform==='TikTok' && selected.listingKey &&
+            media.sourceVariantId.replace(/-\d+$/,'')===selected.listingKey) &&
+          (media.quality==='best' || media.source==='yt-dlp' || betterVideoOffer(media,input)))
+          throw archiveError('quality-upgrade-failed');
+        // A revised rate for the very same rendition can invalidate a
+        // previous best claim without establishing a failed upgrade.
+        const sameRendition=reusable && media.sourceVariantId &&
+          media.sourceVariantId===advertised.sourceVariantId &&
+          (!betterTool || selected.sourceVariantId===media.sourceVariantId) &&
+          compareResolution(media,advertised)===0 && (advertised.fps||0)===(media.sourceFps||0);
+        if(quality!=='best' && !sameRendition && (better || media.quality==='best'))throw archiveError('quality-upgrade-failed');
+        Object.assign(media,evidence,{quality,qualityIssue:issue,expectedAudio:input.expectedAudio||'unknown'});
+        if(proven)media.sourceVariantId=selected.sourceVariantId;
+        delete media.upgradeError;
+        delete media.error;
+        counts.skipped++;
+        return media;
+      }
       if(!isSafeReplacement(media,{...actual,quality}))throw archiveError('quality-upgrade-failed');
-      if(compareResolution(actual,media)===0 && (input.type!=='video' || compareVideo(actual,{...media,valid:true})===0)){
+      if(!proven && compareResolution(actual,media)===0 && (input.type!=='video' || compareVideo(actual,{...media,valid:true})===0)){
         // A tool can prove the highest resolution without changing the bytes.
         if(quality!=='best' || shouldAttemptUpgrade(media,input))throw archiveError('quality-upgrade-failed');
         media.quality='best';
@@ -508,7 +571,7 @@ async function saveMedia(input,prior,options) {
     const published=await publishMedia(tmp,folder,input.id,sha256,result.ext,prior);
     const {width,height,codec,hasAudio,duration,bytes,fps,bitrate,audioCodec}=actual;
     const source=['direct','yt-dlp'].includes(result.source)?result.source:undefined;
-    Object.assign(media,published,{sha256,bytes,width,height,codec,hasAudio,duration,quality,source,ext:result.ext,
+    Object.assign(media,published,evidence,{sha256,bytes,width,height,codec,hasAudio,duration,quality,source,ext:result.ext,
       ...(input.type==='video'?{fps,bitrate,audioCodec,expectedAudio:input.expectedAudio||'unknown',
         sourceVariantId:/^[\w.+-]{1,128}$/.test(result.sourceVariantId||'')?result.sourceVariantId:undefined,qualityIssue:issue}:{}),
       integrity:'verified',integrityVersion,sourceWidth:input.width || width,sourceHeight:input.height || height});
@@ -521,7 +584,10 @@ async function saveMedia(input,prior,options) {
     if(isStorageError(error))throw new Error('storage');
     const issue=toolIssue(error);
     if(!good || issue==='rate-limit')errors.add(issue);
-    if(good){
+    if(good && video && !better && media.quality!=='best' && issue!=='rate-limit'){
+      delete media.videoEvidence;
+      errors.add(issue);
+    }else if(good){
       media.upgradeError=issue==='rate-limit'?issue:'quality-upgrade-failed';
       if(issue!=='rate-limit')errors.add(media.upgradeError);
       if(shouldAttemptUpgrade(media,input) && input.width && input.height){
@@ -626,28 +692,56 @@ async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter
     }
   }
   const tool=media.videoUseTool && media.postUrl;
+  const checkFormats=media.type==='video' && ['X','TikTok'].includes(post?.platform);
   const base=file+'.'+randomUUID();
-  let winner,lastError,rateLimited=false,stderrTruncated=false,workLimited=false;
-  async function consider(candidate,info,expected,confirmed,selected){
+  let winner,lastError,toolFormat,rateLimited=false,stderrTruncated=false,workLimited=false,formatMismatch=false;
+  async function consider(candidate,info,expected,confirmed,selected,variant){
     const actual=await verify(candidate);
     if(info.bytes && info.bytes!==actual.bytes)throw archiveError('media-invalid');
     const video=media.type==='video';
-    const qualityIssue=video?videoQuality(actual,expected,confirmed) ||
+    let qualityIssue=video?videoQuality(actual,expected,confirmed) ||
       (selected?videoQuality(actual,selected,confirmed):null):null;
+    let topFormat=false;
+    if(checkFormats){
+      const topDirect=variant && variant===media.variants?.[0];
+      const sameBytes=toolFormat?.ranked && winner && winner.extra.source!==info.source &&
+        winner.entry.bytes===actual.bytes && await digest(winner.file)===await digest(candidate);
+      const bound=selected || (topDirect && sameBytes && winner.extra.source==='yt-dlp');
+      topFormat=Boolean(bound && !rateLimited && !stderrTruncated &&
+        matchesTopFormat(actual,media,toolFormat,post.platform,sameBytes && (topDirect || winner.topDirect)));
+      if(topFormat){
+        qualityIssue=null;
+        info.sourceVariantId=toolFormat.sourceVariantId;
+        if(sameBytes){
+          winner.entry.confirmed=winner.entry.topFormat=true;
+          Object.assign(winner.extra,{quality:'best',qualityIssue:null,sourceVariantId:toolFormat.sourceVariantId});
+          await fs.rm(candidate,{force:true});
+          return;
+        }
+      }else if(toolFormat?.ranked!==undefined || !matchesSize(actual,variant) || !matchesSize(actual,selected)){
+        formatMismatch=true;
+        qualityIssue=qualityIssue||'video-quality-unverified';
+      }
+    }
     const ext=video?info.ext:({mjpeg:'jpg',png:'png',webp:'webp',gif:'gif',av1:'avif',hevc:'heic',bmp:'bmp'})[actual.codec]||info.ext;
     if(!extensions.has(ext))throw archiveError('media-invalid');
     const best=video?!qualityIssue:confirmed && meetsResolution(actual,media);
-    const entry={...actual,confirmed:best};
+    const entry={...actual,confirmed:best,topFormat};
     if(!winner || compareVideo(entry,winner.entry,media)>0){
       if(winner)await fs.rm(winner.file,{force:true});
-      winner={entry,file:candidate,extra:{...info,ext,quality:best?'best':'limited',qualityIssue}};
+      winner={entry,file:candidate,topDirect:Boolean(variant && variant===media.variants?.[0]),
+        extra:{...info,ext,quality:best?'best':'limited',qualityIssue}};
     }else await fs.rm(candidate,{force:true});
   }
-  async function tryTool(){
+  async function readTool(probe){
     const url=canonicalPostURL(post,media.postUrl,credentials);
+    const fields=checkFormats?'width,height,fps,vbr,tbr,filesize,vcodec,acodec,format_id,duration':
+      'width,height,fps,vbr,acodec,format_id,duration';
     const args=[...ytFlags,'--max-filesize','4G','--no-playlist','--no-progress','--no-warnings','--socket-timeout','25','--retries','0','--extractor-retries','0','--fragment-retries','0',
-      '--format-sort-force','-S','res,fps,vbr,tbr','-f','bv*+ba/b','-o',base+'.tool.%(ext)s',
-      '--print','after_move:%(.{filepath,width,height,fps,vbr,acodec,format_id,duration})j'];
+      '--format-sort-force','-S','res,fps,vbr,tbr','-f','bv*+ba/b',
+      ...(checkFormats?['--print','%(formats.:.{'+fields+',abr,has_drm})j']:[]),
+      ...(probe?['--simulate','--print','%(.{'+fields+'})j']:
+        ['--no-simulate','-o',base+'.tool.%(ext)s','--print','after_move:%(.{filepath,'+fields+'})j'])];
     const observe=result=>{
       if(result?.rateLimited || toolIssue(result)==='rate-limit')rateLimited=gate.limited=true;
       if(result?.stderrTruncated)stderrTruncated=gate.stderrTruncated=true;
@@ -663,7 +757,14 @@ async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter
     },staging));
     const execTool=()=>credentials && !gate.limited?credentials.withWritableFile(run):run(null);
     const {stdout}=toolLimiter ? await toolLimiter.run(execTool,signal) : await execTool();
-    const selected=JSON.parse(stdout.trim().split('\n').at(-1));
+    const lines=stdout.trim().split('\n');
+    const selected=JSON.parse(lines.at(-1));
+    const formats=checkFormats && lines.length>1?JSON.parse(lines.at(-2)):selected.formats;
+    toolFormat=toolVideoFormat(selected,checkFormats?formats:undefined,media);
+    return selected;
+  }
+  async function tryTool(){
+    const selected=await readTool(false);
     const final=selected.filepath;
     if(typeof final!=='string' || !final.startsWith(base+'.tool.') || path.dirname(final)!==path.dirname(file))
       throw archiveError('media-invalid');
@@ -676,7 +777,7 @@ async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter
       expectedAudio:selected.acodec && selected.acodec!=='none'?'required':media.expectedAudio};
     await consider(final,{source:'yt-dlp',ext:path.extname(final).slice(1),sourceVariantId:selected.format_id},
       expected,Boolean(selected.width && selected.height),
-      {...selected,expectedAudio:expected.expectedAudio,bitrate:Number(selected.vbr)*1000});
+      toolFormat);
     if(winner?.file===final){
       const accepted=base+'.verified';
       await fs.rename(final,accepted);
@@ -688,14 +789,22 @@ async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter
     const request=()=>dispatch(()=>download(url,candidate,signal,{gate,request:fetchMedia,platform:post?.platform}));
     const dl=directLimiter ? await directLimiter.run(request,signal) : await request();
     const variant=media.variants?.find(v=>v.urls.includes(url));
-    const confirmed=media.type==='image'?index===0:Boolean(media.variantVerified &&
+    const confirmed=media.type==='image'?index===0:Boolean(media.variantVerified && !(media.renewEvidence && tool) &&
       (variant?variant===media.variants[0]:index===0 && !media.variants?.length));
     await consider(candidate,{source:'direct',ext:String(media.ext||'').toLowerCase(),
-      sha256:dl?.sha256,bytes:dl?.bytes,sourceVariantId:variant?.sourceVariantId},media,confirmed);
+      sha256:dl?.sha256,bytes:dl?.bytes,sourceVariantId:variant?.sourceVariantId},media,confirmed,undefined,variant);
   }
   const candidates=[...new Set(media.urls||[])].map((url,i)=>()=>direct(url,i));
-  if(tool)candidates[media.directBest?'push':'unshift'](tryTool);
+  const checkToolFirst=post?.platform==='X' && media.renewEvidence && !media.variants?.length ||
+    post?.platform==='TikTok' && Boolean(media.variants?.[0]?.toolFormatId);
+  if(tool)candidates[media.directBest && !checkToolFirst?'push':'unshift'](tryTool);
   try{
+    if(tool && media.recheckFormat){
+      await readTool(true);
+      if(rateLimited)throw archiveError('rate-limit');
+      if(stderrTruncated)throw archiveError('unverified');
+      if(videoEvidence(toolFormat)===media.recheckFormat)return {unchangedFormat:media.recheckFormat};
+    }
     for(const attempt of candidates){
       try{await attempt();}
       catch(error){
@@ -713,7 +822,8 @@ async function transfer(media,file,signal,credentials,{directLimiter,toolLimiter
     if(!winner)throw lastError || Error('No supported media URL');
     signal.throwIfAborted();
     await fs.rename(winner.file,file);
-    return completed(winner.entry,{...winner.extra,rateLimited,stderrTruncated,...(workLimited?{workLimited}:{})});
+    return completed(winner.entry,{...winner.extra,rateLimited,stderrTruncated,toolFormat,formatMismatch,
+      ...(lastError?{candidateError:true}:{}),...(workLimited?{workLimited}:{})});
   }finally{
     const dir=path.dirname(base),prefix=path.basename(base)+'.';
     for(const name of await fs.readdir(dir).catch(()=>[]))if(name.startsWith(prefix))

@@ -11,6 +11,210 @@ const {scan}=require('../src/main/sns/archive');
 
 const {fixture,post,from,through}=require('./sns-main-fixture');
 
+for(const platform of ['X','TikTok']){
+  test('R060 '+platform+' reports 14 linked quality issues once across reload and retry',async t=>{
+    const bytes=require('./sns-fixtures').sample();
+    const listed=Array.from({length:14},(_,i)=>{
+      const id=String(BigInt(post.id)+BigInt(i));
+      const url=platform==='X'?post.url.replace(post.id,id):
+        require('../src/main/sns/sources').routes({platform,handle:post.account})[0][1].replace('/posts','/video/'+id);
+      return {...post,platform,url,id,expected:1,media:[{id:'clip',type:'video',width:32,height:24,
+        expectedAudio:'required',variantVerified:true,sourceVariantId:'main',bitrate:100000}]};
+    });
+    let transfers=0,searches=0;
+    const listing=posts=>({posts,errors:[],coverage:listingCoverage('posts',{pages:1,resolved:posts.length})});
+    const f=await fixture(t,{enumerate:async(_a,_s,url)=>{
+      if(new URL(url).searchParams.has('q')){searches++;return listing(listed);}
+      return listing(listed.filter(p=>p.url===url));
+    },tiktok:{creatorPosts:async(_a,_s,{id})=>listing(id?listed.filter(p=>p.id===id):listed)},
+    transfer:async(_media,file)=>{
+      transfers++;
+      await fs.writeFile(file,bytes);
+      return {quality:'best',ext:'mp4'};
+    }});
+    f.call('save-account',platform,post.account,from,null,through);
+    for(const retry of [false,false,true]){
+      const result=await f.update(retry);
+      assert.equal(result.phase,'partial');
+      assert.equal(result.success,undefined);
+      assert.equal(result.counts.limited,14);
+      assert.equal(result.counts.failed,0);
+      assert.equal(result.postIssues.filter(p=>p.url).length,14);
+      assert.ok(result.postIssues.every(p=>p.savedVideoOnly===true));
+      assert.deepEqual(result.reasons,['video-quality-unverified']);
+      assert.equal(result.unlinkedItems,0);
+      assert.equal(f.coverage().scopes.posts.state,'verified');
+      assert.equal(f.coverage().pending.length,14);
+      assert.equal(transfers,14);
+      if(platform==='X')assert.equal(searches,1);
+      f.boot();
+      await delay(0);
+    }
+  });
+}
+
+test('R060 X timeline and date search deduplicate video attempts without masking a broken listing',async t=>{
+  let reads=0,writes=0,broken=false;
+  const video={...post,date:new Date().toISOString(),expected:1,
+    media:[{type:'video',id:'v',width:32,height:24,variantVerified:true,bitrate:100000}]};
+  const bytes=require('./sns-fixtures').sample();
+  const f=await fixture(t,{enumerate:async(_a,_s,url)=>{
+    reads++;
+    const failed=broken && new URL(url).searchParams.has('q');
+    return {posts:[video],errors:failed?['listing-incomplete']:[],
+      coverage:listingCoverage('posts',{resolved:1,failed:Number(failed),stop:failed?'unverified':new URL(url).searchParams.has('q')?'end':'timeline'})};
+  },transfer:async(_m,file)=>{writes++;await fs.writeFile(file,bytes);return {ext:'mp4',quality:'best'};}});
+  const today=new Date(Date.now()+28800000).toISOString().slice(0,10);
+  f.call('save-account','X',post.account,today);
+  const result=await f.update();
+  assert.equal(writes,1);
+  assert.equal(reads,2);
+  assert.equal(result.xHistory.state,'searched');
+  assert.deepEqual(result.reasons,['video-quality-unverified']);
+  broken=true;
+  const mixed=await f.update();
+  assert.ok(mixed.reasons.includes('x-date-unverified'));
+  assert.equal(mixed.unlinkedItems,1);
+  assert.equal(mixed.postIssues.length,1);
+  assert.equal(mixed.counts.limited,2);
+  assert.equal(writes,1);
+});
+
+test('R060 X unknown dates stay separate and the UTC overlap never dispatches outside media',async t=>{
+  const dates=['2026-05-31T15:59:59Z','2026-05-31T16:00:00Z','2026-06-30T15:59:59Z','2026-06-30T16:00:00Z',null];
+  const f=await fixture(t,{enumerate:async()=>({posts:dates.map((date,i)=>({...post,date,id:String(300+i),
+    expected:[0,3].includes(i)?1:0})),errors:[]})});
+  f.call('save-account','X',post.account,from,null,through);
+  const result=await f.update();
+  assert.equal(result.counts.added,2);
+  assert.equal(result.counts.limited,0);
+  assert.equal(result.unknownDate,1);
+  assert.ok(result.reasons.includes('unknown-date'));
+  assert.ok(result.reasons.includes('x-date-unverified'));
+});
+
+test('R060 an interrupted X listing does not invent a number of unreadable items',async t=>{
+  const f=await fixture(t,{enumerate:async()=>({posts:[post],errors:['network']})});
+  f.call('save-account','X',post.account,from,null,through);
+  const result=await f.update();
+  assert.equal(result.listingInterrupted,true);
+  assert.equal(result.unlinkedItems,0);
+  assert.equal(result.counts.limited,0);
+  assert.equal(result.xHistory.state,'pending');
+  assert.ok(result.reasons.includes('x-date-unverified'));
+});
+
+test('R060 X media outage on a verified timeline does not start another listing',async t=>{
+  const bytes=require('./sns-fixtures').sample();
+  const dated={...post,expected:1,media:[{id:'v',type:'video',width:32,height:24}]};
+  const posts=[dated,...['2026-05-31','2026-05-30'].map((date,i)=>({...post,date,id:String(i+1)}))];
+  let calls=0,transfers=0;
+  const f=await fixture(t,{enumerate:async()=>{calls++;return {posts,errors:[]};},
+    transfer:async(_,file)=>{
+      if(++transfers>1)throw Object.assign(Error(),{code:'network'});
+      await fs.writeFile(file,bytes);
+      return {ext:'mp4',quality:'limited'};
+    }});
+  f.call('save-account','X',post.account,from);
+  await f.update();
+  const result=await f.update();
+  assert.equal(calls,2);
+  assert.equal(f.coverage().scopes.posts.state,'verified');
+  assert.equal(result.xHistory.state,'searched');
+  assert.ok(result.reasons.includes('network'));
+  assert.ok(!result.reasons.includes('quality-upgrade-failed'));
+  assert.ok(!result.reasons.includes('x-date-unverified'));
+  const retry=await f.update(true);
+  assert.ok(retry.reasons.includes('network'));
+  assert.ok(!retry.reasons.includes('listing-incomplete'));
+});
+
+test('R060 a TikTok date cutoff never certifies a partial listing',async t=>{
+  const f=await fixture(t,{tiktok:{creatorPosts:async()=>({
+    posts:[{...post,platform:'TikTok',url:null}],errors:[],
+    coverage:listingCoverage('posts',{pages:1,resolved:1,rangeStart:from,skippedOutside:2,stop:'date-cutoff'})
+  })}});
+  f.call('save-account','TikTok',post.account,from);
+  const result=await f.update();
+  assert.equal(result.phase,'partial');
+  assert.ok(result.reasons.includes('photos-unverified'));
+  assert.equal(result.success,undefined);
+});
+
+test('R060 X drops obsolete date warnings on repair when the listing is verified',async t=>{
+  const bytes=require('./sns-fixtures').sample();
+  const clip={type:'video',id:'v',width:32,height:24,variantVerified:true,bitrate:100000};
+  const f=await fixture(t,{enumerate:async()=>({posts:[{...post,media:[clip]}],errors:[]}),
+    transfer:async(_,file)=>{await fs.writeFile(file,bytes);return {ext:'mp4',quality:'best'};}});
+  f.call('save-account','X',post.account,from,null,through);
+  await f.update();
+  f.db.get('accounts')[0].result.reasons.push('x-date-unverified','listing-incomplete');
+  clip.bitrate=1;
+  const result=await f.update(true);
+  assert.deepEqual(result.reasons,[]);
+  assert.equal(result.success,undefined);
+  assert.equal(result.phase,'complete');
+});
+
+test('R060 TikTok counts one known failed album once and never claims its link is missing',async t=>{
+  const url=require('../src/main/sns/sources').routes({platform:'TikTok',handle:post.account})[0][1]
+    .replace('/posts','/photo/'+post.id);
+  const source={...post,platform:'TikTok',url,expected:1,media:[{id:'img',type:'image',width:1,height:1}]};
+  let missing=false;
+  const f=await fixture(t,{tiktok:{creatorPosts:async()=>({posts:[missing?{...source,media:[]}:source],
+    errors:missing?['photos-unverified']:[],coverage:listingCoverage('posts',{resolved:1,failed:Number(missing),
+      failedIds:missing?[post.id]:[]})})},
+    transfer:async(_,file)=>{await fs.writeFile(file,png());return {ext:'png',quality:'best'};}});
+  f.call('save-account','TikTok',post.account,from);
+  assert.equal((await f.update()).phase,'complete');
+  missing=true;
+  const result=await f.update();
+  assert.equal(result.counts.limited,1);
+  assert.equal(result.unlinkedItems,0);
+  assert.equal(result.postIssues.length,1);
+  assert.ok(result.postIssues[0].url);
+  assert.ok(!result.postIssues[0].savedVideoOnly);
+});
+
+test('R060 TikTok retains actual unreadable items when a fallback also fails',async t=>{
+  const f=await fixture(t,{tiktok:{creatorPosts:async()=>({
+    posts:[],errors:['photos-unverified'],coverage:listingCoverage('posts',{failed:2})})},
+    enumerate:async()=>({posts:[],errors:['network'],coverage:listingCoverage('posts',{stop:'unverified'})})});
+  f.call('save-account','TikTok',post.account,from);
+  const result=await f.update();
+  assert.equal(result.unlinkedItems,2);
+  assert.equal(result.counts.limited,2);
+  assert.equal(result.postIssues.length,0);
+  assert.equal(result.listingInterrupted,true);
+});
+
+test('IG date cutoffs certify only the requested range, unknown dates never count as limited',async t=>{
+  let uncertain=false;
+  const f=await fixture(t,{ig:async(account,jar,signal,options)=>{
+    const scope=options.scope||'posts';
+    if(scope==='story' || scope==='highlight')return {posts:[],errors:[],coverage:listingCoverage(scope,verifiedListing)};
+    const unknownDate=scope==='reels' && uncertain?11:0;
+    const errors=unknownDate?['unknown-date']:[];
+    const posts=scope==='posts'?[{...post,platform:'IG',url:'https://www.instagram.com/p/Example/'}]:[];
+    if(posts.length)await options.onPage(posts);
+    options.onScan({stop:'date-cutoff',pages:1,posts:posts.length,unknownDate});
+    return {posts,errors,coverage:listingCoverage(scope,{pages:1,rangeStart:account.since,stop:'date-cutoff',
+      skippedOutside:4,resolved:posts.length,errors,unknownDate})};
+  }});
+  f.call('save-account','IG','example',from,null,through);
+  const first=await f.update();
+  assert.equal(first.phase,'complete');
+  assert.equal(f.coverage().verifiedRange.since,from);
+  assert.equal(f.coverage().scopes.reels.reachedEnd,false);
+  uncertain=true;
+  const second=await f.update();
+  assert.equal(second.phase,'partial');
+  assert.equal(second.success,first.success);
+  assert.equal(second.igScopes.reels.unknownDate,11);
+  assert.equal(second.counts.limited,0);
+  assert.deepEqual(second.reasons,['unknown-date']);
+});
+
 test('signed history persists a partial date across restart, rechecks only it, and repairs without losing success',async t=>{
   let mode=0;
   const queries=[];
@@ -146,7 +350,7 @@ test('coverage write failure leaves previous coverage intact and cannot advance 
 test('IG scope errors at end survive, do not advance verifiedRange and never start a known-ID cutoff',async t=>{
   let fail=false;
   const f=await fixture(t,{ig:async(account,jar,signal,options)=>{
-    assert.equal(options.coveragePolicy.requireEnd,true);
+    assert.equal(options.timelineDates instanceof Map,Boolean(account.since));
     assert.equal(options.knownCompleteIds,undefined);
     const scope=options.scope||'posts';
     const errors=fail && scope==='reels'?['reels-unverified']:[];
@@ -213,6 +417,27 @@ test('a single dated or pinned item always needs history and a signed retry can 
   assert.deepEqual(result.postIssues,[]);
   assert.equal(result.counts.added,1);
   assert.equal(result.counts.versions,0,'first confirmed text fills an unknown field');
+});
+
+test('R062 IG reuses only owner-bound older dates with a matching shortcode from the local index',async t=>{
+  const {shortcodeId}=require('../src/main/sns/instagramWeb');
+  const records=['Old1','Old2','Old3','Old4'].map(code=>({...post,id:shortcodeId(code),kind:'reel',platform:'IG',
+    url:'https://www.instagram.com/reel/'+code+'/',date:'2026-05-04T12:00:00Z'}));
+  records[1].url=records[2].url;
+  records[2].accountId='91';
+  records[3].date=post.date;
+  let dates;
+  const f=await fixture(t,{archive:{scan:async()=>records.map(r=>({...r,folder:path.join(f.root,'IG','example')})),
+    inspectSavedRecord:async()=>({pending:null})},
+    ig:async(_a,_j,_s,opts)=>{
+      const scope=opts.scope||'posts';
+      if(scope==='reels')dates=opts.timelineDates;
+      return {posts:[],errors:[],coverage:listingCoverage(scope,{...verifiedListing,resolved:0})};
+    }});
+  f.call('save-account','IG','example',from,null,through);
+  f.db.set('accounts',f.db.get('accounts').map(a=>({...a,accountId:'17'})));
+  await f.update();
+  assert.deepEqual([...dates],[[records[0].id,{time:Date.parse(records[0].date),userId:'17',code:'Old1'}]]);
 });
 
 test('signed IG post, Story and highlight merge into two records with shared membership',async t=>{
@@ -297,6 +522,144 @@ test('IG rejects an unproven empty scope even when other scopes carry evidence',
   assert.ok(result.reasons.includes('stories-unverified'));
   assert.ok(!result.success);
 });
+
+for(const platform of ['X','TikTok']){
+  test('R062 '+platform+' can recheck login during a signed transfer',async t=>{
+    const url=platform==='X'?post.url:'https://www.tiktok.com/@example/photo/'+post.id;
+    const item={...post,platform,url,expected:1,media:[{id:'img',type:'image',altState:'empty'}]};
+    const list=async()=>({posts:[item],errors:[],authenticatedEvidence:true,
+      coverage:listingCoverage('posts',{pages:1,resolved:1})});
+    let checked,validate;
+    const f=await fixture(t,{enumerate:list,tiktok:{creatorPosts:list,webPosts:list},
+      remote:{verifyXViewer:async()=>true},
+      transfer:async(_,file,_signal,credentials)=>{
+        validate=credentials.validate;
+        validate();
+        checked=await f.call('check-login',platform);
+        validate();
+        await fs.writeFile(file,png());
+        return {ext:'png',quality:'best'};
+      }});
+    if(platform==='TikTok')f.db.set('credentials.TikTok',Buffer.from([2]).toString('base64'));
+    f.call('save-account',platform,post.account,from,null,through);
+    const result=await f.update();
+    assert.equal(checked?.status,'authenticated-access');
+    assert.deepEqual(result.reasons,[]);
+    assert.equal(result.phase,'complete');
+    assert.equal(result.counts.added,1);
+    assert.throws(validate,{name:'AbortError'});
+  });
+}
+
+for(const action of ['recheck','reject','cancel','replace']){
+  test('R062 IG shared session during backup and login '+action,async t=>{
+    const {EventEmitter}=require('node:events');
+    const {host,loginCookies}=require('../src/main/sns/sources').sites.IG;
+    const win=new EventEmitter(),cookies=new EventEmitter();
+    cookies.get=async()=>loginCookies.map(name=>({name,domain:'.'+host,path:'/',secure:true,value:'fixture'}));
+    win.webContents=Object.assign(new EventEmitter(),{session:{cookies}});
+    win.isDestroyed=()=>Boolean(win.closed);
+    win.destroy=()=>{win.closed=true;win.emit('closed');};
+    const resume=Promise.withResolvers(),probe=Promise.withResolvers();
+    const shared={cookies:new Map([['fixture',true]])};
+    const item={...post,platform:'IG',url:'https://www.instagram.com/p/Test/'};
+    let box,validate,checking=false,scopes=0,final;
+    const f=await fixture(t,{remote:{createRemoteWindow:()=>({win,load:async()=>{}})},
+      ig:async(_account,content,_signal,options)=>{
+        if(options.probe){
+          checking=true;
+          await probe.promise;
+          return {posts:[item],errors:[],authenticatedEvidence:action!=='reject'};
+        }
+        scopes++;
+        const scope=options.scope||'posts';
+        const posts=scope==='posts'?[item]:[];
+        if(scope==='posts'){
+          validate=options.validate;
+          box=options.sessionBox;
+          Object.assign(box,{current:shared,jar:content});
+          await resume.promise;
+        }
+        options.validate();
+        return {posts,errors:[],coverage:listingCoverage(scope,{...verifiedListing,resolved:posts.length})};
+      }});
+    f.call('save-account','IG',post.account,from,null,through);
+    if(action!=='recheck')await f.call('login','IG');
+    const backup=f.update();
+    await f.until(()=>Boolean(box));
+    try{
+      assert.throws(()=>f.call('clear-login','IG'),/busy/);
+      const check=f.call('check-login','IG');
+      await f.until(()=>checking);
+      assert.doesNotThrow(validate);
+      assert.ok(box.current===shared && box.jar && shared.cookies.size===1);
+      if(action==='cancel')win.destroy();
+      probe.resolve();
+      const result=await check;
+      assert.equal(result.status,({recheck:'authenticated-access',reject:'candidate-rejected',
+        cancel:'aborted',replace:'authenticated-access'})[action]);
+      assert.equal(result.accepted,action==='replace');
+      if(action==='replace'){
+        assert.throws(validate,{name:'AbortError'});
+        assert.equal(shared.cookies.size,0);
+        assert.ok(!box.current && !box.jar);
+      }else{
+        assert.doesNotThrow(validate);
+        assert.ok(box.current===shared && box.jar && shared.cookies.size===1);
+      }
+    }finally{
+      probe.resolve();
+      resume.resolve();
+      final=await backup;
+    }
+    if(action==='replace'){
+      assert.ok(final.reasons.includes('aborted'));
+      assert.notEqual(final.phase,'complete');
+    }else{
+      assert.equal(scopes,4);
+      assert.equal(final.phase,'complete');
+      assert.equal(final.counts.added,1);
+    }
+    if(action==='reject'){
+      assert.equal(win.isDestroyed(),false);
+      f.call('clear-login','IG');
+      assert.equal(win.isDestroyed(),true);
+      assert.equal(f.state().login.IG,'anonymous');
+      assert.equal(f.db.has('credentials.IG'),false);
+    }
+  });
+}
+
+for(const changed of [false,true]){
+  test('R062 retry after abort with '+(changed?'changed range':'current listing proof'),async t=>{
+    let mode='initial';
+    const f=await fixture(t,{enumerate:async()=>mode==='abort'?{posts:[],errors:['aborted']}:
+      {posts:[{...post,expected:1,media:[{id:'img',type:'image',altState:mode==='initial'?'unknown':'empty'}]}],errors:[]},
+      transfer:async(_,file)=>{
+        await fs.writeFile(file,png());
+        return {ext:'png',quality:'best'};
+      }});
+    f.call('save-account','X',post.account,from,null,through);
+    const initial=await f.update();
+    assert.equal(initial.retryable,true);
+    mode='abort';
+    const failed=await f.update(true);
+    assert.ok(failed.reasons.includes('aborted'));
+    if(changed)f.call('save-account','X',post.account,'2026-05-01',null,through);
+    mode='repair';
+    const repaired=await f.update(true);
+    if(changed){
+      assert.ok(repaired.reasons.includes('listing-incomplete'));
+      assert.ok(repaired.reasons.includes('aborted'));
+      assert.notEqual(repaired.phase,'complete');
+    }else{
+      assert.deepEqual(repaired.reasons,[]);
+      assert.equal(repaired.phase,'complete');
+    }
+    assert.equal(repaired.success,initial.success);
+    assert.equal(repaired.retryable,false);
+  });
+}
 
 test('an expired saved login never reaches an authenticated tool or a probe',async t=>{
   const expired=require('../src/main/sns/login').pastedXSnapshot('synthetic','fixture').replaceAll('\t0\t','\t1\t');

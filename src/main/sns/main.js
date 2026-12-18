@@ -25,7 +25,7 @@ const {mapLimit,createSemaphore,archivePages,replacePostStats}=require('./concur
 const {sourceURL}=require('./recordSchema');
 const {postLink,readLinkedPost}=require('./postLink');
 const {scanHistory,dateSearchUrl,runXWithCooldown,getCooldownMs}=require('./xHistory');
-const {journalKey,rootDigest,resolveCoverageIntent,planCoverageInvalidation,recoverCoverageInvalidations,calendarDay,dayMs,rangeContains,subtractRange,dayInAccount,subtractPendingDays,readCoverage,listingCoverage}=require('./coverage');
+const {journalKey,rootDigest,resolveCoverageIntent,planCoverageInvalidation,recoverCoverageInvalidations,calendarDay,dayMs,rangeContains,subtractRange,dayInAccount,subtractPendingDays,readCoverage,listingCoverage,qualityOnly}=require('./coverage');
 const {createCounts:rollup,finalizeAccountResult,isCoverageComplete,assessTimelineBoundary}=require('./backupResult');
 const {instagramWebPosts,instagramWebScope}=require('./instagramWeb');
 
@@ -34,6 +34,7 @@ const store=new Store({name:'sns-settings'});
 const loginWindows=new Map();
 const loginStates=new Map();
 const loginProbes=new Map(),loginGeneration=new Map(),loginAccess=new Map();
+const credentialEpoch=new Map();
 const {createLibraryIndex,deleteBatches}=require('./library');
 let libraryIndex;
 let mediaPaths=new Map();
@@ -189,7 +190,8 @@ const tempRoot=path.join(app.getPath('temp'),'sns-downloader-'+stableKey('temp',
 const authTemp=createAuthTemp(process.platform==='win32'?tempRoot+'-v2':tempRoot,{legacyNamespace:tempRoot});
 function providerFor(platform,content,signal,run){
   if(!content)return null;
-  const generation=loginGeneration.get(platform);
+  const epoch=credentialEpoch.get(platform);
+  const probeGeneration=loginGeneration.get(platform);
   return createCredentialProvider(()=>content,{platform,signal,registry:authTemp,
     validateSession:(site,value,now)=>{
       const session=sessionSnapshot(site,value,now);
@@ -199,8 +201,8 @@ function providerFor(platform,content,signal,run){
       }
       return session;
     },
-    isCurrent:()=>!operations.quitting && loginGeneration.get(platform)===generation &&
-      (!run || isCurrentOperation(run.id))});
+    isCurrent:()=>!operations.quitting && credentialEpoch.get(platform)===epoch &&
+      (run?isCurrentOperation(run.id):loginGeneration.get(platform)===probeGeneration)});
 }
 
 function secret(platform) {
@@ -236,16 +238,21 @@ function setLoginStatus(platform,status) {
   emit();
 }
 
-function invalidateLogin(platform){
-  loginProbes.get(platform)?.abort();
-  loginProbes.delete(platform);
-  loginAccess.delete(platform);
+// Only a committed replacement or clear invalidates credentials held by a run.
+function revokeCredentials(platform){
+  credentialEpoch.set(platform,(credentialEpoch.get(platform)||0)+1);
   if(platform==='IG' && job?.igSession){
     job.igSession.current?.cookies.clear();
     delete job.igSession.current;
     delete job.igSession.jar;
     delete job.igSession;
   }
+}
+
+function invalidateProbe(platform){
+  loginProbes.get(platform)?.abort();
+  loginProbes.delete(platform);
+  loginAccess.delete(platform);
   if(['checking','waiting'].includes(loginStates.get(platform)))loginStates.delete(platform);
   const generation=(loginGeneration.get(platform)||0)+1;
   loginGeneration.set(platform,generation);
@@ -300,7 +307,8 @@ async function enumerateSignedIn(account,scope,url,credentials,signal,probe=fals
   const content=validate();
   const list=()=>credentials.withReadOnlyFile(file=>enumerate(account,scope,url,file,signal,probe,undefined,extra.budget));
   if(account.platform==='TikTok' && scope==='posts'){
-    const result=await require('./tiktokWeb').webPosts(account,content,signal,{probe,validate,budget:extra.budget});
+    const result=await require('./tiktokWeb').webPosts(account,content,signal,{probe,validate,budget:extra.budget,
+      credentials:probe?credentials:undefined});
     if(result.posts.length || result.errors.length!==1 || !result.errors.includes('tiktok-empty-body'))return result;
     try{
       const other=await list();
@@ -312,14 +320,15 @@ async function enumerateSignedIn(account,scope,url,credentials,signal,probe=fals
   }
   if(account.platform==='IG' && scope!=='posts')return instagramWebScope(account,content,signal,{
     scope,probe,onScan,onPage:extra.onPage,budget:extra.budget,sessionBox,validate,opCache:extra.opCache,knownPosts,
-    coveragePolicy:extra.coveragePolicy,userAgent:app.userAgentFallback
+    timelineDates:extra.timelineDates,userAgent:app.userAgentFallback
   });
   if(account.platform!=='IG')return list();
   const web=await instagramWebPosts(account,content,signal,{
     probe,onScan,onPage:extra.onPage,budget:extra.budget,sessionBox,validate,opCache:extra.opCache,
-    coveragePolicy:extra.coveragePolicy,userAgent:app.userAgentFallback
+    timelineDates:extra.timelineDates,userAgent:app.userAgentFallback
   });
-  if(extra.budget?.limited || web.posts.length || web.errors.includes('rate-limit') || !web.errors.some(issue=>issue.startsWith('ig-web-')))return web;
+  if((account.since && !probe) || extra.budget?.limited || web.posts.length || web.errors.includes('rate-limit') ||
+    !web.errors.some(issue=>issue.startsWith('ig-web-')))return web;
   try{
     const fallback=await list();
     if(fallback.posts.length)return {...fallback,errors:[...new Set([...web.errors,...fallback.errors])]};
@@ -339,7 +348,7 @@ function candidateStatus(result,previous){
 
 function runLoginCheck(platform,content,{candidate=false,readSnapshot,savedStatus}={}){
   if(operations.quitting)throw Error('busy');
-  const generation=invalidateLogin(platform);
+  const generation=invalidateProbe(platform);
   const controller=new AbortController();
   loginProbes.set(platform,controller);
   const {signal}=controller;
@@ -358,7 +367,10 @@ function runLoginCheck(platform,content,{candidate=false,readSnapshot,savedStatu
     try{
       const result=candidate ? await validateAndReplaceLogin(platform,content,{
         signal,verifyAccess,readExisting,generation:current,encrypt:encryptLogin,
-        commit:(blob,expected)=>commitCredential(store,platform,blob,expected)
+        commit:(blob,expected)=>{
+          commitCredential(store,platform,blob,expected);
+          revokeCredentials(platform);
+        }
       }) : await verifyAccess(platform,content,signal);
       if(!current())return {accepted:false,status:'aborted'};
       if(!result.accepted && readExisting()!==previous){
@@ -401,7 +413,7 @@ async function importInstagramLogin() {
   let generation;
   try {
     busy();
-    generation=invalidateLogin(platform);
+    generation=invalidateProbe(platform);
     emit();
     const {canceled,filePaths}=await dialog.showOpenDialog(parent,{
       title,properties:['openFile'],filters:[
@@ -499,7 +511,7 @@ async function openLogin(platform) {
     title:pick({'zh-Hant':platform+' 登入',en:platform+' Sign In',ja:platform+' ログイン'})});
   const web=login.webContents;
   const cookies=web.session.cookies;
-  let generation=invalidateLogin(platform),timer,closed=false;
+  let generation=invalidateProbe(platform),timer,closed=false;
   const current=()=>!closed && !operations.quitting && generation===loginGeneration.get(platform);
   const readSnapshot=async()=>loginSnapshot(await cookies.get({domain:site.host}),platform);
   async function check(epoch){
@@ -518,7 +530,7 @@ async function openLogin(platform) {
   }
   const recheck=()=>{
     clearTimeout(timer);
-    generation=invalidateLogin(platform);
+    generation=invalidateProbe(platform);
     setLoginStatus(platform,'waiting');
     return track(check(generation));
   };
@@ -534,7 +546,7 @@ async function openLogin(platform) {
     if(!current() && loginProbes.has(platform))return;
     // Cancel immediately. Waiting for the debounce would let an obsolete
     // snapshot commit while the new login was still being assembled.
-    generation=invalidateLogin(platform);
+    generation=invalidateProbe(platform);
     setLoginStatus(platform,'waiting');
     queueCheck();
   };
@@ -543,7 +555,7 @@ async function openLogin(platform) {
   function cancel(){
     if(closed)return;
     if(current()){
-      if(['waiting','checking'].includes(loginStatus(platform)))invalidateLogin(platform);
+      if(['waiting','checking'].includes(loginStatus(platform)))invalidateProbe(platform);
       else loginGeneration.set(platform,generation+1);
       emit();
     }
@@ -836,7 +848,7 @@ async function updateAccount(account,run,root,index) {
     return result;
   }
   const status={attempt:new Date().toISOString(),success:previous.success,phase:'running',
-    coverageVersion:1,counts,reasons:[],postIssues:[]};
+    coverageVersion:1,counts,reasons:[],postIssues:[],unlinkedItems:0};
   reportResult(status);
   let observedAccountId=account.accountId,savedContent=false,retryPlan;
   const saved=[...index.values()].filter(p=>p.platform===account.platform && (!run.retry || observedAccountId) &&
@@ -856,14 +868,15 @@ async function updateAccount(account,run,root,index) {
       else pending.delete(key);
     }
   }
-  function persistCoverage(verifiedRange){
+  function persistCoverage(verifiedRange,listingRange){
     if(!current() || !coverage?.key)return;
     const next={...coverage.value,pending:[...pending.values()],updatedAt:new Date().toISOString()};
     if(run.retry){
       const prior=store.get(coverage.key);
       if(prior?.version===1 && prior.accountId===observedAccountId)next.xHistory=prior.xHistory;
-    }else next.xHistory={...next.xHistory,complete:subtractPendingDays(next.xHistory.complete,next.pending)};
+    }else next.xHistory={...next.xHistory,complete:subtractPendingDays(next.xHistory.complete,next.pending.filter(p=>!qualityOnly(p)))};
     if(!run.retry){
+      next.listingRange=listingRange||null;
       next.scopes={...scopes};
       if(next.reopened){
         next.reopened=next.reopened.filter(day=>day==null?!verifiedRange:
@@ -881,11 +894,20 @@ async function updateAccount(account,run,root,index) {
     const [platform,id,postId]=key.split(':');
     const fallback=platform==='X' && id===observedAccountId && /^\d+$/.test(postId)?
       'https://x.com/'+account.handle+'/status/'+postId:null;
-    postIssues.set(key,{url:(post && issueSource(post)) || fallback,failed,limited});
+    const item=pending.get(key);
+    const savedVideoOnly=!failed && limited>0 && item?.issues.length===1 && item.issues[0]==='video-quality-unverified' &&
+      item.mediaIds.length===limited && item.mediaIds.every(mediaId=>post?.media?.some(m=>m.id===mediaId &&
+        m.type==='video' && m.file && m.integrity==='verified' && !m.error && !m.upgradeError));
+    postIssues.set(key,{url:(post && issueSource(post)) || fallback,failed,limited,...(savedVideoOnly?{savedVideoOnly:true}:{})});
   }
   function applyPending(){
     for(const [key,item] of pending){
       if(!dayInRange(item.day) || postStats.has(key))continue;
+      if(account.platform!=='IG' && hasDateRange && item.day==null){
+        undated.add(key);
+        reasons.add('unknown-date');
+        continue;
+      }
       const summary=known.get(key);
       const retained=index.get(key);
       savedContent ||= Boolean(retained?.text || retained?.media.some(m=>m.file && m.integrity==='verified'));
@@ -917,8 +939,18 @@ async function updateAccount(account,run,root,index) {
     return folderCache.get(id);
   }
   const transferOpts={directLimiter:run.directLimiter,toolLimiter:run.toolLimiter,gate};
+  const undatedIgPosts=new Set(),undated=new Set();
   function acceptPost(post,batchIssues){
     if(run.retry && !retryPlan.posts.has(accountKey(post)))return false;
+    // Anonymous gallery listings can also return posts with no usable date.
+    if(account.platform==='IG' && account.since && !inDateRange(post.date)){
+      if(!Number.isFinite(Date.parse(post.date))){
+        undatedIgPosts.add(accountKey(post));
+        status.igUnknownDate=undatedIgPosts.size;
+        batchIssues.add('unknown-date');
+      }
+      return false;
+    }
     if(post.platform!==account.platform || !/^\d+$/.test(post.accountId||'') || (observedAccountId && observedAccountId!==post.accountId)){
       batchIssues.add('identity');
       setPostIssue(accountKey(post),post,0,1);
@@ -930,7 +962,8 @@ async function updateAccount(account,run,root,index) {
     }
     if(!post.date || !Number.isFinite(Date.parse(post.date))){
       batchIssues.add('unknown-date');
-      setPostIssue(accountKey(post),post,0,1);
+      if(account.platform==='IG')setPostIssue(accountKey(post),post,0,1);
+      else undated.add(accountKey(post));
       return false;
     }
     return inDateRange(post.date);
@@ -968,7 +1001,7 @@ async function updateAccount(account,run,root,index) {
       });
       if(!run.retry && !gate.limited && post.fromPublicPlaylist && !album && !suspectAlbum && result.counts.failed){
         const detected=await findTikTokAlbum(post,signal,{gate});
-        if(detected && accountKey(detected)===key){
+        if(detected && accountKey(detected)===key && inDateRange(detected.date)){
           const initial=result;
           result=await archive(detected,{
             root:root.real,rootIdentity:root,toolLimiter:run.toolLimiter,previous:initial.record,signal,verifiedSet,mediaConcurrency:4,
@@ -987,7 +1020,10 @@ async function updateAccount(account,run,root,index) {
         batchIssues.add(issue);
       }
       if(result.pending){
-        savedSignatures.delete(key);
+        const stable=qualityOnly(result.pending) && result.pending.mediaIds.every(id=>
+          result.record.media.some(m=>m.id===id && m.videoEvidence && !m.upgradeError));
+        if(stable)savedSignatures.set(key,postSignature(post));
+        else savedSignatures.delete(key);
         pending.set(key,result.pending);
       }else{
         pending.delete(key);
@@ -1023,7 +1059,7 @@ async function updateAccount(account,run,root,index) {
     }
   }
 
-  async function saveBatch(listed,credentials,{history=false}={}){
+  async function saveBatch(listed,credentials){
     signal.throwIfAborted();
     if(!current())throw Error('stale-operation');
     const issues=new Set(),batch=new Map();
@@ -1034,23 +1070,31 @@ async function updateAccount(account,run,root,index) {
       const merged=posts.get(key);
       if(savedSignatures.get(key)!==postSignature(merged))batch.set(key,merged);
     }
-    await archivePages([...batch],([key,post])=>archiveEntry(key,post,credentials,issues),{signal});
+    const mediaIssues=new Set();
+    await archivePages([...batch],([key,post])=>archiveEntry(key,post,credentials,mediaIssues),{signal});
     const keys=[...batch.keys()];
-    const resolvedKeys=keys.filter(key=>savedSignatures.has(key));
-    if(gate.stderrTruncated)issues.add('extractor');
-    const errors=[...issues];
-    // Content failures are represented by pending days. A listing failure,
-    // identity conflict or a rate limit must stop the window itself.
-    const blocking=history && !issues.has('rate-limit') ?
-      errors.filter(code=>['identity','unknown-date','storage','extractor'].includes(code)) : errors;
-    return {errors:blocking,pending:keys.map(key=>pending.get(key)).filter(Boolean),
+    const resolvedKeys=keys.filter(key=>savedSignatures.has(key) && !pending.has(key));
+    if(gate.stderrTruncated)mediaIssues.add('extractor');
+    // Only a media rate limit participates in the X listing cooldown.
+    // Other transfer diagnostics belong to the account and pending files.
+    for(const issue of mediaIssues){
+      if(account.platform==='X' && issue!=='rate-limit')reasons.add(issue);
+      else issues.add(issue);
+    }
+    return {errors:[...issues],pending:keys.map(key=>pending.get(key)).filter(Boolean),
       resolvedKeys,saved:keys.filter(key=>postStats.has(key)).length,verified:resolvedKeys.length};
   }
 
   async function updateX(credentials,login){
     const budget=createWorkBudget();
+    let unidentified=0;
+    const failedIds=new Set(),listingIssues=new Set();
+    function listingIssue(issue){
+      listingIssues.add(issue);
+      reasons.add(issue);
+    }
     const xRoutes=resolveXRoutes(account,await ensureXGalleryDlCapabilities(signal));
-    if(!xRoutes.verified)reasons.add('tool-capability-unverified');
+    if(!xRoutes.verified)listingIssue('tool-capability-unverified');
     const fixed=Boolean(login && account.until);
     const interval=getCooldownMs();
     function report(progress){
@@ -1067,24 +1111,31 @@ async function updateAccount(account,run,root,index) {
     const controls={signal,waitUntilRunning:waitAccountRunning,ensureStorage:()=>ensureRoot(root),
       wait:()=>require('node:timers/promises').setTimeout(interval,undefined,{signal}),
       onResume:()=>{gate.listingLimited=gate.limited=false;exitAccountCooldown('pending');}};
-    const read=async(url,provider)=>{
+    const read=async(url,provider,detail=false)=>{
       setAccountPhase('reading');
       if(budget.limited)return {posts:[],errors:['unverified']};
       const list=file=>enumerate(account,'posts',url,file,signal,false,undefined,budget);
       try{
         const result=await (provider?provider.withReadOnlyFile(list):list(null));
+        if(!detail){
+          const proof=result.coverage;
+          const ids=proof?.failedIds||[];
+          for(const id of ids)failedIds.add(id);
+          unidentified+=Math.max(0,(proof?.failed||0)-ids.length);
+          for(const post of result.posts)if(!Number.isFinite(Date.parse(post.date)))undated.add(accountKey(post));
+        }
         return observeListing(result);
       }
       catch(error){signal.throwIfAborted();return {posts:[],errors:[toolIssue(error)]};}
     };
+    const lookup=(url,keys)=>runXWithCooldown({...controls,
+      onCooldown:()=>report({state:'cooldown'}),
+      read:()=>read(url,credentials,true),
+      save:listed=>saveBatch(listed.filter(post=>keys.has(accountKey(post))),credentials)
+    });
     if(run.retry){
       // A point lookup proves nothing about the rest of a timeline. Only
       // unresolved IDs with a known HK day may fall back to date search.
-      const lookup=async(url,keys)=>runXWithCooldown({...controls,
-        onCooldown:()=>report({state:'cooldown'}),
-        read:()=>read(url,credentials),
-        save:listed=>saveBatch(listed.filter(post=>keys.has(accountKey(post))),credentials)
-      });
       const byDay=new Map();
       for(const [key,entry] of retryPlan.posts){
         const id=key.split(':')[2];
@@ -1125,18 +1176,19 @@ async function updateAccount(account,run,root,index) {
         },
         save:listed=>saveBatch(listed,credentials)
       });
-      for(const issue of timeline.errors)reasons.add(issue);
+      for(const issue of timeline.errors)listingIssue(issue);
       boundary=assessTimelineBoundary(timeline.posts,{sinceMs:since,untilMs:end,expectedAccountId:observedAccountId,
         coverage:timeline.coverage});
-      needsHistory=coverage.value.reopened?.some(dayInRange) || !account.since || !boundary.verified || reasons.size>0 || [...pending.values()].some(p=>dayInRange(p.day));
+      needsHistory=coverage.value.reopened?.some(dayInRange) || !account.since || !boundary.verified || listingIssues.size>0 ||
+        [...pending.values()].some(p=>dayInRange(p.day) && !qualityOnly(p));
       if(!needsHistory)report({state:'searched'});
     }
     if(needsHistory){
-      if(!login || ['tool-capability-unverified','network','rate-limit','missing-tool','outdated-tool','storage','expired','aborted'].some(code=>reasons.has(code))){
+      if(!login || ['tool-capability-unverified','network','rate-limit','missing-tool','outdated-tool','storage','expired','aborted'].some(code=>listingIssues.has(code))){
         report({state:login?'pending':'login'});
-        if(!login)reasons.add('access');
-        if(boundary?.hasOrderingIssue)reasons.add('listing-order-unverified');
-        reasons.add('x-date-unverified');
+        if(!login)listingIssue('access');
+        if(boundary?.hasOrderingIssue)listingIssue('listing-order-unverified');
+        listingIssue('x-date-unverified');
       }else{
         let createdDay,matched=false;
         function observe(post){
@@ -1152,13 +1204,23 @@ async function updateAccount(account,run,root,index) {
         const reopened=(coverage.value.reopened||[]).filter(dayInRange);
         const refresh=fixed && !outstanding.length && !reopened.length;
         const ranges=refresh?[]:history.complete;
+        // A closed search can still have saved videos awaiting better format
+        // evidence. Refresh those posts directly without reopening the day.
+        for(const item of outstanding){
+          if(!qualityOnly(item) || posts.has(item.key) || !ranges.some(([a,b])=>a<=item.day && item.day<b))continue;
+          const id=item.key.split(':')[2];
+          const url=new URL('/'+account.handle+'/status/'+id,xRoutes.primary).href;
+          const result=await lookup(url,new Set([item.key]));
+          for(const issue of result.errors)reasons.add(issue);
+          if(result.errors.length)break;
+        }
         const issues=await scanHistory({...controls,ranges,reopened,searchedRanges:history.searched,pending:outstanding,report,
           floor:account.since?Date.parse(account.since)/dayMs:undefined,
           until:fixed?Date.parse(account.until)/dayMs+1:undefined,
           accountFloor:()=>!fixed && createdDay!==undefined?createdDay:-Infinity,
           search:(from,until)=>read(dateSearchUrl(account.handle,from,until),credentials),
           save:async listed=>{
-            const batch=await saveBatch(listed,credentials,{history:true});
+            const batch=await saveBatch(listed,credentials);
             for(const post of listed){
               observe(post);
               if(post.accountId===observedAccountId)matched=true;
@@ -1172,15 +1234,16 @@ async function updateAccount(account,run,root,index) {
             persistCoverage();
           }
         });
-        for(const issue of issues)reasons.add(issue);
+        for(const issue of issues)listingIssue(issue);
         if(issues.includes('history-pending')){
           savedContent ||= outstanding.some(item=>{
             const record=index.get(item.key);
             return record && (record.text || record.media.some(m=>m.file && !m.error));
           });
         }
-        if(issues.length || !observedAccountId || (fixed && !matched && !run.retry && !reopened.length)){
-          reasons.add('x-date-unverified');
+        const knownRange=outstanding.some(item=>qualityOnly(item) && ranges.some(([a,b])=>a<=item.day && item.day<b));
+        if(issues.length || !observedAccountId || (fixed && !matched && !knownRange && !reopened.length)){
+          listingIssue('x-date-unverified');
           if(!issues.length && fixed && !matched){
             coverage.value.xHistory.complete=subtractRange(coverage.value.xHistory.complete,
               Date.parse(account.since)/dayMs,Date.parse(account.until)/dayMs+1);
@@ -1190,9 +1253,11 @@ async function updateAccount(account,run,root,index) {
       }
     }
     if(!fixed && !posts.size && !['history-pending','x-date-unverified'].some(issue=>reasons.has(issue))){
-      reasons.add('unverified-empty');
+      listingIssue('unverified-empty');
     }
-    scopes.posts=listingCoverage('posts',{stop:reasons.size?'unverified':'end',resolved:posts.size,errors:[...reasons]});
+    if(undated.size)listingIssue('unknown-date');
+    scopes.posts=listingCoverage('posts',{stop:listingIssues.size?'unverified':'end',resolved:posts.size,
+      failed:unidentified+failedIds.size,failedIds:[...failedIds],unknownDate:undated.size,errors:[...listingIssues]});
   }
 
   async function retryTikTok(credentials,login){
@@ -1226,7 +1291,19 @@ async function updateAccount(account,run,root,index) {
     }
   }
 
-  const scopeComplete=value=>isCoverageComplete(value,{requireEmptyEvidence:account.platform!=='X'});
+  const scopeComplete=value=>(account.platform!=='TikTok' || value?.stop==='end' && value.reachedEnd===true) &&
+    isCoverageComplete(value,{requireEmptyEvidence:account.platform!=='X'});
+  function fallbackCoverage(first,other){
+    if(!first || scopeComplete(other) || account.platform!=='TikTok')return other;
+    if(!other)return first;
+    // Two incomplete attempts can describe the same items. Only stable IDs
+    // prove distinct failures. Keep the larger anonymous count once.
+    const failedIds=[...new Set([...(first.failedIds||[]),...(other.failedIds||[])])];
+    const anonymous=proof=>Math.max(0,(proof.failed||0)-(proof.failedIds?.length||0));
+    const failed=failedIds.length+Math.max(anonymous(first),anonymous(other));
+    const unknownDate=Math.max(first.unknownDate||0,other.unknownDate||0);
+    return {...other,failedIds,failed,unknownDate};
+  }
   async function updateOther(credentials,login){
     const ig=account.platform==='IG';
     if(run.retry && !ig)return retryTikTok(credentials,login);
@@ -1234,7 +1311,18 @@ async function updateAccount(account,run,root,index) {
     const sessionBox=run.igSession || (run.igSession={});
     const savedPages=new Map();
     let archiveError,closing=false,pipeline=Promise.resolve();
-    const extra={opCache,coveragePolicy:{requireEnd:true,allowKnownCutoff:false,allowDateCutoff:false},
+    const timelineDates=ig && account.since?new Map():undefined;
+    // Reuse dates already in the scan. Do not read historical detail pages
+    // solely to date the sparse items on a Reels boundary page. Current
+    // timeline dates overwrite these entries before Reels are inspected.
+    if(timelineDates && observedAccountId)for(const item of saved){
+      const time=Date.parse(item.date);
+      if(!(time<since) || item.kind==='story' || item.accountId!==observedAccountId ||
+        item.account.toLowerCase()!==account.handle.toLowerCase())continue;
+      const code=sourceURL(item)?.match(/\/(?:p|reel)\/([\w-]+)\/$/)?.[1];
+      if(code)timelineDates.set(item.id,{time,userId:item.accountId,code});
+    }
+    const extra={opCache,timelineDates,
       onPage:page=>{
         if(closing || !current() || signal.aborted)return Promise.resolve();
         const task=pipeline.then(async()=>{
@@ -1278,6 +1366,11 @@ async function updateAccount(account,run,root,index) {
         let result;
         if(ig && login){
           result=await safeRead(signed);
+          // An all-old first page can still establish the owner for the other IG tabs.
+          if(!observedAccountId && scope==='posts' && result.observedOwner && !result.errors.length){
+            account.accountId=observedAccountId=result.observedOwner;
+            loadCoverage();
+          }
         }else{
           if(!ig){
             result=await safeRead(()=>require('./tiktokWeb').creatorPosts(account,signal,{budget}));
@@ -1287,22 +1380,27 @@ async function updateAccount(account,run,root,index) {
               store.set('accounts',accounts().map(row=>row.key===account.key?{...row,secUid:result.secUid}:row));
             }
           }
-          if(!result || (!budget.limited && !result.posts.length && !scopeComplete(result.coverage) &&
+          if(!result || (!budget.limited && !result.posts.length && !result.coverage?.unknownDate && !scopeComplete(result.coverage) &&
             !result.errors.some(code=>['rate-limit','network'].includes(code)))){
             const other=await safeRead(()=>enumerate(account,scope,url,null,signal,false,undefined,budget));
-            if(result)other.errors=[...new Set([...result.errors,...other.errors])];
+            if(result){
+              other.errors=[...new Set([...result.errors,...other.errors])];
+              other.coverage=fallbackCoverage(result.coverage,other.coverage);
+            }
             result=other;
           }
           if(login && !budget.limited && !scopeComplete(result.coverage) && shouldTrySavedLogin(result)){
             const auth=await safeRead(signed);
             if(scopeComplete(auth.coverage) && !auth.errors.length)result=auth;
-            else result={posts:[...result.posts,...auth.posts],errors:[...new Set([...result.errors,...auth.errors])],coverage:auth.coverage};
+            else result={posts:[...result.posts,...auth.posts],errors:[...new Set([...result.errors,...auth.errors])],
+              coverage:fallbackCoverage(result.coverage,auth.coverage)};
           }
-          if(!ig && !budget.limited && !scopeComplete(result.coverage) && (!result.posts.length || result.errors.includes('access')) &&
+          if(!ig && !budget.limited && !result.coverage?.unknownDate && !scopeComplete(result.coverage) && (!result.posts.length || result.errors.includes('access')) &&
              !result.errors.some(code=>['rate-limit','network','missing-tool','outdated-tool','forbidden'].includes(code))){
             const fallback=await safeRead(()=>publicFallback(account,signal,false,budget));
             result.posts.push(...fallback.posts);
             result.errors.push(...fallback.errors);
+            if(fallback.unknownDate)status.unknownDate=fallback.unknownDate;
           }
         }
         if(budget.limited && !result.errors.length)result.errors.push('unverified');
@@ -1317,7 +1415,13 @@ async function updateAccount(account,run,root,index) {
           continue;
         }
         const proof=result.coverage;
-        scopes[scope]=proof?.scope===scope && (result.posts.length || proof.state!=='verified') &&
+        if(!ig && !observedAccountId && result.observedOwner && !result.errors.length){
+          account.accountId=observedAccountId=result.observedOwner;
+          loadCoverage();
+        }
+        const onlyOutside=proof?.skippedOutside>0 && proof.resolved===0 &&
+          (ig?proof.rangeStart===account.since:hasDateRange && proof.reachedEnd);
+        scopes[scope]=proof?.scope===scope && (result.posts.length || proof.state!=='verified' || onlyOutside) &&
           (proof.state!=='empty' || (!result.posts.length && scopeComplete(proof))) ?
           proof : listingCoverage(scope,{resolved:result.posts.length,stop:'unverified'});
         if(!scopeComplete(scopes[scope]) && !result.errors.length){
@@ -1333,11 +1437,12 @@ async function updateAccount(account,run,root,index) {
     }
   }
 
-  let stopped=false,fatalError=false;
+  let stopped=false,fatalError=false,reusable=false;
   try{
     await inspectSaved();
-    const priorRange=coverage.value.verifiedRange;
-    const reusable=Boolean(coverage.key && priorRange && !previous.rangeChanged && previous.phase==='complete' &&
+    const listingRange=account.platform!=='IG' && coverage.value.listingRange;
+    const priorRange=listingRange || coverage.value.verifiedRange;
+    reusable=Boolean(coverage.key && priorRange && !previous.rangeChanged && (listingRange || previous.phase==='complete') &&
       rangeContains(priorRange,account) && priorRange.throughDay>=Math.min(today,account.until?Date.parse(account.until)/dayMs:today) &&
       routes(account).every(([scope])=>scopeComplete(coverage.value.scopes[scope])));
     signal.throwIfAborted();
@@ -1378,8 +1483,12 @@ async function updateAccount(account,run,root,index) {
     }
   }
   if(run.retry){
-    for(const issue of previous.reasons||[])if(!['history-pending','unavailable','media-rate-limit',
-      'audio-unverified','video-quality-unverified','media-invalid','media-unverified','quality-upgrade-failed','content-unverified','post-incomplete'].includes(issue))reasons.add(issue);
+    for(const issue of previous.reasons||[]){
+      if(reusable && issue==='aborted')continue;
+      if(reusable && account.platform!=='IG' && ['x-date-unverified','listing-incomplete','network'].includes(issue))continue;
+      if(!['history-pending','unavailable','media-rate-limit','audio-unverified','video-quality-unverified',
+        'media-invalid','media-unverified','quality-upgrade-failed','content-unverified','post-incomplete'].includes(issue))reasons.add(issue);
+    }
   }
   if(gate.limited && !gate.listingLimited){
     reasons.delete('rate-limit');
@@ -1393,18 +1502,33 @@ async function updateAccount(account,run,root,index) {
   for(const item of pending.values())if(dayInRange(item.day)){
     for(const issue of item.issues)if(archiveMessages[issue])reasons.add(issue);
   }
-  if(account.platform==='X' && [...pending.values()].some(p=>dayInRange(p.day)))reasons.add('history-pending');
+  if(account.platform==='X' && [...pending.values()].some(p=>dayInRange(p.day) && !qualityOnly(p)))reasons.add('history-pending');
   const unresolvedIds=new Set();
   for(const scope of Object.values(scopes)){
     const ids=scope.failedIds||[];
     for(const id of ids){
       const key=[account.platform,observedAccountId,id].join(':');
-      if(!postIssues.has(key))unresolvedIds.add(key);
+      if(postIssues.has(key))continue;
+      const post=posts.get(key) || index.get(key);
+      if(account.platform!=='IG' && post && issueSource(post)){
+        setPostIssue(key,post,0,1);
+        counts.limited++;
+      }else unresolvedIds.add(key);
     }
-    counts.limited+=Math.max(0,(scope.failed||0)-ids.length);
+    status.unlinkedItems+=Math.max(0,(scope.failed||0)-ids.length);
   }
-  counts.limited+=unresolvedIds.size;
+  status.unlinkedItems+=unresolvedIds.size;
+  counts.limited+=status.unlinkedItems;
+  if(account.platform!=='IG'){
+    status.unknownDate=(status.unknownDate||0)+undated.size+(account.platform==='TikTok'?scopes.posts?.unknownDate||0:0);
+    if(status.unknownDate)reasons.add('unknown-date');
+  }
   const coverageComplete=routes(account).every(([scope])=>scopeComplete(scopes[scope]));
+  if(account.platform!=='IG' && !stopped && !coverageComplete){
+    status.listingInterrupted=run.retry?previous.listingInterrupted===true:
+      ['network','forbidden','access','rate-limit','extractor','expired','missing-tool','outdated-tool']
+        .some(code=>reasons.has(code));
+  }
   if(!coverageComplete && !stopped && !reasons.size)reasons.add('listing-incomplete');
   if(!current())return;
   const {summary:retrySummary,hasWork:retryable}=await buildRetryPlan({...account,accountId:observedAccountId},
@@ -1416,10 +1540,14 @@ async function updateAccount(account,run,root,index) {
   let result=finalize();
   if(!run.storageError && coverage?.key){
     try{
-      persistCoverage(result.phase==='complete' && !run.retry?{
-        since:account.since||null,until:account.until||null,verifiedAt:result.success,
+      const range={
+        since:account.since||null,until:account.until||null,
         throughDay:Math.min(today,account.until?Date.parse(account.until)/dayMs:today)
-      }:null);
+      };
+      const cleanListing=coverageComplete && !stopped && !fatalError && !counts.failed && !status.unknownDate &&
+        (account.platform==='X' || [...reasons].every(code=>['audio-unverified','video-quality-unverified','quality-upgrade-failed'].includes(code)));
+      persistCoverage(result.phase==='complete' && !run.retry?{...range,verifiedAt:result.success}:null,
+        cleanListing && account.platform!=='IG'?range:null);
     }catch(error){
       reasons.add('storage');
       fatalError=true;
@@ -1792,21 +1920,22 @@ function setup(){
   register('login',openLogin);
   register('paste-x-login',(authToken,csrfToken)=>{
     busy();
-    invalidateLogin('X');
+    invalidateProbe('X');
     emit();
     const content=pastedXSnapshot(authToken,csrfToken);
     return runLoginCheck('X',content,{candidate:true});
   });
   register('cancel-x-check',()=>{
-    if(loginProbes.has('X')){invalidateLogin('X');emit();}
+    if(loginProbes.has('X')){invalidateProbe('X');emit();}
   });
   register('clear-login',platform=>{
     busy();
     if(!Object.hasOwn(sites,platform))return;
-    invalidateLogin(platform);
+    invalidateProbe(platform);
     loginWindows.get(platform)?.win.destroy();
     const previous=store.get(credentialKey(platform));
     if(previous!==undefined)commitCredential(store,platform,undefined,previous);
+    revokeCredentials(platform);
     loginStates.delete(platform);
     emit();
   });

@@ -113,6 +113,31 @@ test('X isolated probe requires the signed-in navigation and a matching viewer, 
   assert.equal(win.cleaned.length,3);
 });
 
+test('R062 X sidebar requires a signed-in nav and matching account control in the same sidebar',async()=>{
+  const {verifyXViewer}=require('../src/main/sns/remoteWindow');
+  const {pastedXSnapshot}=require('../src/main/sns/login');
+  const seen=[];
+  class Sidebar extends Window{
+    constructor(opts){
+      super(opts);
+      this.webContents.session.cookies.set=async()=>{};
+      this.webContents.executeJavaScriptInIsolatedWorld=async(_, [{code}])=>{
+        const read=({handle='viewer',account='@viewer',nav=true,sidebar=true,main=false,origin='https://x.com'}={})=>{
+          const links=['/home','/notifications',...(nav?['/i/chat']:[]),'/'+handle].map(href=>({getAttribute:()=>href}));
+          const region={querySelector:()=>main?{}:null,querySelectorAll:()=>[{querySelectorAll:()=>[{textContent:account}]}]};
+          const menu={querySelectorAll:()=>links,closest:()=>null,parentElement:sidebar?{parentElement:region}:null};
+          return require('node:vm').runInNewContext(code,{location:{origin},document:{querySelector:()=>null,querySelectorAll:()=>[menu]}});
+        };
+        for(const overrides of [{account:'@viewer_2'},{nav:false},{sidebar:false},{main:true},{handle:'home',account:'@home'},{origin:'https://example.com'}])
+          seen.push(read(overrides));
+        return read({account:'@Viewer'});
+      };
+    }
+  }
+  assert.equal(await verifyXViewer({handle:'target'},pastedXSnapshot('sample','fixture'),new AbortController().signal,{BrowserWindow:Sidebar}),true);
+  assert.deepEqual(seen,Array(6).fill(false));
+});
+
 test('source opens only canonical known post routes, never platform redirects or external destinations',async t=>{
   const opened=[];
   const f=await fixture(t,{shell:{openExternal:url=>opened.push(url)}});

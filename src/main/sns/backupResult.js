@@ -54,8 +54,11 @@ function isCoverageComplete(coverage,{requireEmptyEvidence=false}={}) {
        coverage.seen!==0 || coverage.resolved!==0 || !['identityVerified','operationVerified','paginationVerified','emptyVerified']
          .every(key=>coverage[key]===true))return false;
   }
+  const boundary=coverage.stop==='date-cutoff' && ['posts','reels'].includes(coverage.scope) &&
+    coverage.pages>0 && coverage.skippedOutside>0 && Number.isFinite(Date.parse(coverage.rangeStart));
   return !coverage.rateLimited && !coverage.stderrTruncated && ['verified','empty'].includes(coverage.state) && !coverage.failed && !coverage.failedIds?.length &&
-    coverage.reachedEnd!==false && (coverage.seen==null || coverage.seen===coverage.resolved+(coverage.skippedForeign||0));
+    !coverage.unknownDate && (coverage.reachedEnd!==false || boundary) &&
+    (coverage.seen==null || coverage.seen===coverage.resolved+(coverage.skippedForeign||0)+(coverage.skippedOutside||0));
 }
 function finalizeAccountResult({status={},counts=createCounts(),reasons=[],postIssues=[],coverage,
   coverageComplete=isCoverageComplete(coverage),savedContent=false,stopped=false,fatalError=false,initializationFailed=false,

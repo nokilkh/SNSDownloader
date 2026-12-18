@@ -810,6 +810,20 @@ app.whenReady().then(async()=>{
     const firstLink='https://x.com/Boss/status/1828419307900149793';
     await until('document.querySelector("#report")?.textContent.includes('+JSON.stringify(firstLink)+')');
     assert.equal(await exec('document.querySelector("#targets .account-row").contains(document.querySelector("#report"))'),true);
+    const videoReport=await exec(`(() => {
+      const postIssues=Array.from({length:14},(_,i)=>({url:'fixture-'+i,failed:0,limited:1,savedVideoOnly:true}));
+      const result={phase:'partial',counts:{limited:14},reasons:['video-quality-unverified'],postIssues,unlinkedItems:0};
+      const panel=renderAccountReport({result});
+      return {text:panel.textContent,buttons:panel.querySelectorAll('.report-issue button').length,
+        summary:accountOutcome(result),mixed:accountOutcome({...result,reasons:[...result.reasons,'network']})};
+    })()`);
+    assert.equal(videoReport.summary.title,'畫質待核實');
+    assert.match(videoReport.summary.notes[0],/已保存 14 個影片檔/);
+    assert.equal(videoReport.mixed.title,'部分完成');
+    assert.match(videoReport.text,/畫質待核實（檔）14/);
+    assert.equal(videoReport.text.match(/已保存 1 個影片檔/g)?.length,14);
+    assert.doesNotMatch(videoReport.text,/未取得原文連結|個項目受限|升級失敗/);
+    assert.equal(videoReport.buttons,28);
     const openExternal=shell.openExternal, copyText=clipboard.writeText;
     let opened,copied;
     shell.openExternal=async value=>{opened=value;};
@@ -834,7 +848,9 @@ app.whenReady().then(async()=>{
     const retained=JSON.parse(fs.readFileSync(stateFile,'utf8')).accounts[0].result.postIssues;
     assert.deepEqual(retained.map(item=>item.url).sort(),[firstLink,'https://x.com/Boss/status/1828419307900149794']);
     assert.equal(retained.reduce((sum,item)=>sum+item.failed+item.limited,0),2);
-    assert.match(await exec('document.querySelector("#report").textContent'),/未取得原文連結/);
+    const interrupted=await exec('document.querySelector("#report").textContent');
+    assert.match(interrupted,/清單讀取中斷/);
+    assert.doesNotMatch(interrupted,/未取得原文連結/);
     await exec("Array.from(document.querySelectorAll('#targets button')).find(button=>button.textContent==='查看結果').click()");
     assert.equal(await exec('document.querySelector("#report")'),null);
     assert.match(fs.readFileSync(archiveFile,'utf8'),/相片未能擷取/);
@@ -924,7 +940,9 @@ app.whenReady().then(async()=>{
         assert.match(options.headers.cookie,/sessionid=fixture-session/);
         const variables=JSON.parse(options.body.get('variables'));
         if(variables.data?.target_user_id){
-          return Response.json({data:{fetch__XDTUserDict:{clips_connection:{edges:[],page_info:{has_next_page:false}}}}});
+          return Response.json({data:{fetch__XDTUserDict:{clips_connection:{edges:[
+            {node:{media:{pk:'100',code:'Old',user:{pk:'123'},taken_at:1790000000}}}
+          ],page_info:{has_next_page:true,end_cursor:'older'}}}}});
         }
         if(variables.user_id){
           return Response.json({data:{highlights:{edges:[],page_info:{has_next_page:false}}}});
@@ -937,7 +955,9 @@ app.whenReady().then(async()=>{
             caption:{text:'IG web fixture'},media_type:1,image_versions2:{candidates:[
               {width:1,height:1,url:'https://scontent.cdninstagram.com/igfixture.png'}
             ]}
-          }}],page_info:{has_next_page:false}
+          }},{node:{pk:'100',code:'Old',user:{pk:'123',username:'example'},taken_at:1790000000,
+            media_type:1,image_versions2:{candidates:[{width:1,height:1,url:'https://scontent.cdninstagram.com/old.png'}]}}}],
+          page_info:{has_next_page:true,end_cursor:'older'}
         }}});
       }
       if(address==='https://scontent.cdninstagram.com/igfixture.png'){
@@ -946,7 +966,7 @@ app.whenReady().then(async()=>{
       }
       throw new Error('Unexpected fixture request');
     };
-    await exec('sns.invoke("save-account","IG","example")');
+    await exec('sns.invoke("save-account","IG","example","2026-11-01")');
     Menu.getApplicationMenu().items.find(item=>item.label==='ファイル').submenu.items[0].submenu.items[0].click();
     await until('sns.invoke("state").then(s=>s.login.IG==="authenticated-access" && !s.job && !s.accounts[0].result)');
     assert.equal(igScans,1);
@@ -955,7 +975,10 @@ app.whenReady().then(async()=>{
     await until('sns.invoke("state").then(s=>!s.job && s.accounts[0]?.result?.counts?.added===1)');
     const igResult=await exec('sns.invoke("state")');
     assert.deepEqual(igResult.accounts[0].result.reasons,[]);
-    assert.equal(igResult.accounts[0].result.igScopes.reels.stop,'end');
+    assert.equal(igResult.accounts[0].result.igScan.stop,'date-cutoff');
+    assert.equal(igResult.accounts[0].result.igScopes.reels.stop,'date-cutoff');
+    assert.equal(igResult.accounts[0].result.counts.limited,0);
+    assert.equal(igResult.accounts[0].result.phase,'complete');
     assert.equal(igResult.accounts[0].result.igScopes.story.posts,0);
     assert.equal(igResult.accounts[0].result.igScopes.highlight.posts,0);
     const {scan}=require('../src/main/sns/archive');

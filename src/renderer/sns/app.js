@@ -146,16 +146,56 @@ function renderBackupForm(){
   $('backup-post-submit').disabled=isBusy()||submittingPost||!$('post-link').value.trim();
   $('post-link').readOnly=submittingPost;
 }
-function renderPostIssues(result){
+function savedVideoIssuesOnly(report){
+  return !report.counts?.failed && report.counts?.limited>0 && report.postIssues?.length &&
+    report.postIssues.every(row=>row.savedVideoOnly && !row.failed) &&
+    report.postIssues.reduce((sum,row)=>sum+row.limited,0)===report.counts.limited;
+}
+
+function onlyEstimatedReelDates(report){
+  const scopes=report?.igScopes,reels=scopes?.reels;
+  return reels?.unknownDate>0 && reels.estimatedOlder===reels.unknownDate &&
+    !report.igUnknownDate && !report.igScan?.unknownDate && !scopes.story?.unknownDate && !scopes.highlight?.unknownDate;
+}
+
+function reportReason(report,code,{tr,format}){
+  const scopes=report?.igScopes;
+  if(code==='stories-unverified' && scopes?.story?.unverifiedVideoSizes>0){
+    return format('ig-story-video-size',{count:scopes.story.unverifiedVideoSizes});
+  }
+  if(code==='unknown-date' && onlyEstimatedReelDates(report)){
+    return format('ig-reels-estimated-older',{count:scopes.reels.unknownDate});
+  }
+  return tr(Object.hasOwn(labels,code)?labels[code]:labels.unverified);
+}
+
+function accountOutcome(report,text={tr,format}){
+  const phase=report?.rangeChanged?undefined:report?.phase;
+  const reasons=visibleReasons(report);
+  if(phase==='partial' && reasons.length===1 && reasons[0]==='unknown-date' &&
+     report.counts?.failed===0 && report.counts?.limited===0 && report.unlinkedItems===0 &&
+     !report.postIssues?.length && !report.listingInterrupted && onlyEstimatedReelDates(report) &&
+     ['end','date-cutoff'].includes(report.igScopes.reels.stop)){
+    return {title:text.tr(labels['pending-date-title']),notes:[reportReason(report,'unknown-date',text)]};
+  }
+  if(phase==='partial' && reasons.length===1 && reasons[0]==='video-quality-unverified' &&
+     report.unlinkedItems===0 && !report.listingInterrupted && !report.unknownDate && savedVideoIssuesOnly(report)){
+    return {title:text.tr(labels['pending-quality-title']),
+      notes:[text.format('saved-video-quality',{count:report.counts.limited})]};
+  }
+  return {title:text.tr(phases[phase]||'未開始'),notes:reasons.slice(0,2).map(code=>reportReason(report,code,text))};
+}
+function renderPostIssues(result,onlyVideoQuality){
   if(!result.postIssues?.length)return null;
   const list=element('section',undefined,'report-issues');
-  list.append(element('h3',tr('失敗與受限的貼文')));
-  for(const {url,failed,limited} of result.postIssues){
+  list.append(element('h3',onlyVideoQuality?tr(labels['pending-quality-posts']):tr('失敗與受限的貼文')));
+  for(const {url,failed,limited,savedVideoOnly} of result.postIssues){
     const row=element('div',undefined,'report-issue');
     const info=element('div',undefined,'grow');
     const counts=[
       failed && pick({'zh-Hant':failed+' 個項目失敗',en:failed+' failed',ja:failed+' 件失敗'}),
-      limited && pick({'zh-Hant':limited+' 個項目受限',en:limited+' limited',ja:limited+' 件に制限'})
+      limited && (savedVideoOnly?format('saved-video-quality',{count:limited}):
+        pick({'zh-Hant':limited+' 個項目受限',en:limited+' limited',ja:limited+' 件に制限'}))
     ].filter(Boolean).join(' · ');
     info.append(element('div',url||tr('未取得原文連結'),'source-url'),element('div',counts,'warning hint'));
     row.append(info);
@@ -172,6 +212,11 @@ function renderPostIssues(result){
   }
   return list;
 }
+function igScanNotes(scan){
+  return [['unknownDate','ig-unknown-date'],['estimatedOlder','ig-estimated-older'],['invalidDetails','ig-invalid-details']]
+    .filter(([field])=>scan[field]>0).map(([field,key])=>' · '+format(key,{count:scan[field]})).join('');
+}
+
 function renderAccountReport(account){
   const report=account.result;
   const panel=element('div',undefined,'account-report');
@@ -179,13 +224,14 @@ function renderAccountReport(account){
   panel.dataset.action='report';
   panel.tabIndex=-1;
   const m=element('div',undefined,'metrics');
+  const onlyVideoQuality=savedVideoIssuesOnly(report);
   for(const [id,label] of metrics){
-    const block=element('div',tr(label),'hint');
+    const block=element('div',tr(id==='limited' && onlyVideoQuality?labels['pending-quality-count']:label),'hint');
     block.append(element('strong',report.counts?.[id]||0));m.append(block);
   }
   const reasons=visibleReasons(report);
   panel.replaceChildren(element('h3',tr('查看結果')),m,
-    ...reasons.map(reason=>element('p',reasonText(reason),'warning')));
+    ...reasons.map(reason=>element('p',reportReason(report,reason,{tr,format}),'warning')));
   if(report.xHistory){
     const {state:phase,from,through,until}=report.xHistory;
     const span=from && through?' ('+from+' – '+through+' HKT)':'';
@@ -209,6 +255,8 @@ function renderAccountReport(account){
       panel.append(element('p',prefix+(messages[phase]||reasonText(phase))+span,'hint'));
     }
   }
+  if(report.igUnknownDate)panel.append(element('p',format('ig-unknown-date',{count:report.igUnknownDate}),'hint'));
+  if(report.unknownDate)panel.append(element('p',format('ig-unknown-date',{count:report.unknownDate}),'hint'));
   if(report.igScan){
     const {pages,posts,stop}=report.igScan;
     const stops=pick({
@@ -216,7 +264,7 @@ function renderAccountReport(account){
       en:{end:'Reached end','caught-up':'Caught up to previous backup','date-cutoff':'Reached start date','no-progress':'No new posts','invalid-cursor':'Next page cursor invalid or repeated',stopped:'Stopped'},
       ja:{end:'最終ページ','caught-up':'前回のバックアップまで確認済み','date-cutoff':'開始日に到達','no-progress':'新しい投稿がない','invalid-cursor':'次のページを特定できません',stopped:'停止しました'}
     });
-    const detail=stops[stop] || reasonText(stop);
+    const detail=(stops[stop] || reasonText(stop))+igScanNotes(report.igScan);
     panel.append(element('p',pick({
       'zh-Hant':`IG 貼文清單 · 已讀 ${pages} 頁 · ${posts} 篇獨立貼文 · ${detail}`,
       en:`IG Post Listing · ${pages} ${pages===1?'page':'pages'} · ${posts} unique ${posts===1?'post':'posts'} · ${detail}`,
@@ -237,7 +285,7 @@ function renderAccountReport(account){
     const parts=Object.entries(report.igScopes).map(([scope,scan])=>{
       const label=names[scope]?pick(names[scope]):scope;
       const count=scan.posts||0;
-      const detail=stops[scan.stop]||reasonText(scan.stop);
+      const detail=(stops[scan.stop]||reasonText(scan.stop))+igScanNotes(scan);
       return pick({
         'zh-Hant':`${label} ${count} 項 · ${detail}`,
         en:`${label} ${count} ${count===1?'item':'items'} · ${detail}`,
@@ -246,14 +294,13 @@ function renderAccountReport(account){
     });
     if(parts.length)panel.append(element('p',parts.join(' · '),'hint'));
   }
-  const postsReady=report.igScan?.stop==='end' || (report.igScan?.posts||0)>0;
-  const scopeOnly=['media-invalid','media-unverified','quality-upgrade-failed','archive-inconsistent','archive-conflict','content-unverified','range-changed','media-rate-limit','history-pending','post-incomplete','identity','unknown-date','unavailable','storage','reels-unverified','stories-unverified','highlights-unverified','ig-scopes-pending'];
-  if(!postsReady && reasons.some(reason=>!scopeOnly.includes(reason))){
-    panel.append(element('p',tr('未能讀取的清單項目，未取得原文連結。'),'hint'));
-  }else if(!postsReady && !report.postIssues && (report.counts?.failed||report.counts?.limited)){
+  if(report.listingInterrupted)panel.append(element('p',tr(labels['listing-interrupted']),'hint'));
+  if(report.unlinkedItems>0){
+    panel.append(element('p',format('unlinked-items',{count:report.unlinkedItems}),'hint'));
+  }else if(report.unlinkedItems==null && !report.postIssues && (report.counts?.failed||report.counts?.limited)){
     panel.append(element('p',tr('本次結果沒有原文連結記錄。'),'hint'));
   }
-  const list=renderPostIssues(report);
+  const list=renderPostIssues(report,onlyVideoQuality);
   if(list)panel.append(list);
   return panel;
 }
@@ -368,8 +415,9 @@ function renderTargets(){
     times.append(element('div',tr('最近嘗試')+' '+date(r?.attempt),'hint'),element('div',tr('最近成功')+' '+date(r?.success),'hint'));
     const result=element('div');
     const phase=r?.rangeChanged?undefined:r?.phase;
-    result.append(element('strong',tr(phases[phase]||'未開始'),['partial','failed'].includes(phase)?'warning':phase==='complete'?'success':''));
-    for(const issue of visibleReasons(r).slice(0,2))result.append(element('div',reasonText(issue),'hint'));
+    const outcome=accountOutcome(r);
+    result.append(element('strong',outcome.title,['partial','failed'].includes(phase)?'warning':phase==='complete'?'success':''));
+    for(const note of outcome.notes)result.append(element('div',note,'hint'));
     if(r?.reasons?.includes('access')){
       const loginState=state.login?.[a.platform];
       const loginDisabled=a.platform==='X' ? (busy||loginState==='checking') : (loginState==='waiting'||loginState==='checking');

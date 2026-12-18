@@ -318,8 +318,10 @@ test('falls back to GraphQL story media when media info hydration fails',async()
     }
     throw new Error('unexpected '+address);
   };
-  const result=await instagramWebScope(owned,jar,signal,{scope:'story',fetcher,interval:0,sessionBox:{}});
+  let scan;
+  const result=await instagramWebScope(owned,jar,signal,{scope:'story',fetcher,interval:0,sessionBox:{},onScan:s=>scan=s});
   assert.deepEqual(result.errors,['stories-unverified']);
+  assert.equal(scan.unverifiedVideoSizes,1);
   assert.equal(result.coverage.state,'partial');
   assert.equal(result.posts.length,1);
   assert.equal(result.posts[0].id,'4039635806028350651');
@@ -469,6 +471,180 @@ const connection=(nodes,next)=>({edges:nodes.map(node=>({node})),page_info:{has_
 const reelList=(nodes,next)=>Response.json({data:{fetch__XDTUserDict:{clips_connection:connection(nodes,next)}}});
 const listing=(nodes,next)=>Response.json({data:{xdt_api__v1__feed__reels_media__connection:connection(nodes,next)}});
 const story=id=>({...node.carousel_media[0],pk:String(id),taken_at:node.taken_at});
+
+const ranged={...owned,since:'2026-12-01',until:'2026-12-18'};
+const midnight=Date.parse('2026-12-01T00:00:00+08:00')/1000;
+const dated=(id,offset,extra={})=>({...node,pk:String(id),taken_at:midnight+offset,...extra});
+const {isCoverageComplete}=require('../src/main/sns/backupResult');
+
+test('R062 Story uses the sole progressive file only with consistent original and DASH dimensions',async()=>{
+  const url='https://scontent.cdninstagram.com/story.mp4';
+  const item={pk:'22',media_type:2,taken_at:midnight,original_width:720,original_height:1280,
+    video_versions:[{url},{url},{url}],video_dash_manifest:'<MPD><Representation width="720" height="1280"><BaseURL>'+url+'</BaseURL></Representation></MPD>'};
+  const read=async changes=>instagramWebScope(owned,jar,signal,{scope:'story',interval:0,fetcher:async path=>{
+    if(path.endsWith('/graphql'))return listing([{id:'123',user:node.user,items:[{...item,...changes}]}]);
+    if(path.endsWith('/info/'))return new Response('<html></html>');
+    return new Response(home);
+  }});
+  for(const bad of [{video_versions:[{url},{url:url+'?other'}]},{original_width:480},{video_dash_manifest:''},
+    {video_dash_manifest:item.video_dash_manifest.replace('story.mp4','else.mp4')},
+    {video_dash_manifest:item.video_dash_manifest.replace('</MPD>','<Representation width="1080" height="1920"/></MPD>')}]){
+    assert.ok((await read(bad)).errors.includes('stories-unverified'));
+  }
+  const good=await read({});
+  assert.deepEqual(good.errors,[]);
+  const [video]=good.posts[0].media;
+  assert.deepEqual([video.width,video.height,video.variantVerified],[720,1280,true]);
+});
+
+test('R061 Stories with an unreadable item cannot be described as a video size issue alone',async()=>{
+  let scan;
+  const result=await instagramWebScope(owned,jar,signal,{scope:'story',interval:0,onScan:s=>scan=s,fetcher:async url=>{
+    if(url.endsWith('/graphql'))return listing([{id:'123',user:node.user,items:[
+      {pk:'22',media_type:2,taken_at:midnight,video_versions:[{url:'https://scontent.cdninstagram.com/a.mp4'}]},
+      {pk:'23',taken_at:midnight}
+    ]}]);
+    return url.endsWith('/info/')?new Response('',{status:500}):new Response(home);
+  }});
+  assert.equal(scan.unverifiedVideoSizes,undefined);
+  assert.equal(result.coverage.failed,1);
+  assert.ok(result.errors.includes('stories-unverified'));
+});
+
+test('R061 uses explicit publication timestamps for sparse reels and ignores URL-only guesses',async()=>{
+  const older={...sparseReel(-86400),taken_at_timestamp:midnight-1};
+  const recent={...dated(3,1),taken_at:undefined,taken_at_timestamp:midnight};
+  let details=0;
+  const result=await instagramWebScope(ranged,jar,signal,{scope:'reels',interval:0,fetcher:async url=>{
+    if(url.endsWith('/graphql'))return reelList([recent,older],'prior');
+    if(url.endsWith('/info/'))details++;
+    return new Response(home);
+  }});
+  assert.equal(details,0);
+  assert.equal(result.coverage.unknownDate,0);
+  assert.equal(result.coverage.skippedOutside,1);
+  assert.equal(result.posts[0].date,new Date(midnight*1000).toISOString());
+  assert.equal(isCoverageComplete(result.coverage),true);
+});
+
+test('repeated pinned pages do not bypass the range progress guard',async()=>{
+  let calls=0;
+  const result=await instagramWebPosts(ranged,jar,signal,{interval:0,fetcher:async url=>{
+    if(!url.endsWith('/graphql'))return new Response(home);
+    if(++calls>2)throw Error('unexpected');
+    return Response.json(page([dated(1,-100,{timeline_pinned_user_ids:['123']})],'page-'+calls));
+  }});
+  assert.equal(calls,2);
+  assert.equal(result.coverage.stop,'no-progress');
+  assert.equal(isCoverageComplete(result.coverage),false);
+});
+
+function sparseReel(offset){
+  const id=(BigInt((midnight+offset)*1000)-1314220021721n)<<23n;
+  const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  let code='';
+  for(let n=id;n;n>>=6n)code=alphabet[Number(n%64n)]+code;
+  return {pk:String(id),code,user:{pk:'123'}};
+}
+
+test('sparse Reels use timeline dates and keep ID-only estimates unverified without older requests',async()=>{
+  const current=dated(1,1),old=dated(2,-1);
+  const timelineDates=new Map();
+  const feed=await instagramWebPosts(ranged,jar,signal,{interval:0,timelineDates,fetcher:async url=>
+    url.endsWith('/graphql')?Response.json(page([current,old],'older')):new Response(home)});
+  const knownPosts=new Map(feed.posts.map(p=>[p.id,p]));
+  const sparse=[current,old].map(({pk,code})=>({pk,code,user:{pk:'123'}}));
+  let calls=0,scan;
+  const result=await instagramWebScope(ranged,jar,signal,{scope:'reels',interval:0,timelineDates,knownPosts,
+    onScan:s=>scan=s,fetcher:async url=>{
+      if(url.endsWith('.com/'))return new Response(home);
+      if(++calls>1 || !url.endsWith('/graphql'))throw Error('unexpected');
+      return reelList([...sparse,...Array.from({length:10},(_,i)=>sparseReel(-86400*(i+1)))],'older');
+    }});
+  assert.equal(calls,1);
+  assert.deepEqual(result.posts.map(p=>p.id),['1']);
+  assert.deepEqual(result.errors,['unknown-date']);
+  assert.equal(result.coverage.failed,0);
+  assert.equal(result.coverage.skippedOutside,1);
+  assert.equal(scan.unknownDate,10);
+  assert.equal(scan.estimatedOlder,10);
+  assert.equal(scan.stop,'date-cutoff');
+  assert.equal(isCoverageComplete(result.coverage),false);
+});
+
+test('unreadable Reels detail is reported, with no guessed publication date',async()=>{
+  const item=sparseReel(60);
+  let scan,details=0;
+  const result=await instagramWebScope(ranged,jar,signal,{scope:'reels',interval:0,onScan:s=>scan=s,fetcher:async url=>{
+    if(url.endsWith('/graphql'))return reelList([item]);
+    if(url.endsWith('/info/')){details++;return new Response('<html></html>');}
+    return new Response(home);
+  }});
+  assert.equal(details,1);
+  assert.equal(scan.invalidDetails,1);
+  assert.equal(scan.unknownDate,1);
+  assert.equal(result.coverage.failed,0);
+  assert.deepEqual(result.errors,['unknown-date']);
+});
+
+test('dated Stories skip old detail lookups and report missing dates separately',async()=>{
+  let details=0;
+  const result=await instagramWebScope(ranged,jar,signal,{scope:'story',interval:0,fetcher:async url=>{
+    if(url.endsWith('/info/'))details++;
+    if(!url.endsWith('/graphql'))return new Response(home);
+    return listing([{id:'123',user:node.user,items:[{pk:'7',taken_at:midnight-1},{pk:'8'},
+      {...story(9),taken_at:midnight}]}]);
+  }});
+  assert.equal(details,0);
+  assert.deepEqual(result.posts.map(p=>p.id),['9']);
+  assert.equal(result.coverage.unknownDate,1);
+  assert.equal(result.coverage.failed,0);
+  assert.deepEqual(result.errors,['unknown-date']);
+});
+
+for(const scope of ['posts','reels']){
+  const read=(a,options)=>scope==='posts'?instagramWebPosts(a,jar,signal,options):
+    instagramWebScope(a,jar,signal,{...options,scope});
+  const reply=(nodes,next)=>scope==='posts'?Response.json(page(nodes,next)):reelList(nodes,next);
+  test(scope+' stops at the HK date boundary before old details and ignores pinned dates',async()=>{
+    const sent=[],calls=[];
+    const result=await read(ranged,{interval:0,onPage:rows=>sent.push(...rows.map(p=>p.id)),fetcher:async url=>{
+      if(url.endsWith('.com/'))return new Response(home);
+      calls.push(url.endsWith('/graphql')?'list':'detail');
+      if(calls.length===1)return reply([dated(1,-500,{timeline_pinned_user_ids:['123'],clips_tab_pinned_user_ids:['123']}),
+        dated(2,18*86400),dated(3,18*86400-1)],'next');
+      if(calls.length===2)return reply([dated(4,0),dated(5,-1,{carousel_media:[]}),dated(6,-2)],'older');
+      throw Error('unexpected');
+    }});
+    assert.deepEqual(calls,['list','list']);
+    assert.deepEqual(sent,['3','4']);
+    assert.deepEqual(result.posts.map(p=>p.id),sent);
+    assert.deepEqual(result.errors,[]);
+    assert.equal(result.coverage.stop,'date-cutoff');
+    assert.equal(result.coverage.reachedEnd,false);
+    assert.equal(result.coverage.skippedOutside,4);
+    assert.ok(isCoverageComplete(result.coverage,{requireEmptyEvidence:true}));
+  });
+  test(scope+' handles an all-old page and does not mistake reordered items for a boundary',async()=>{
+    let pages=0;
+    const result=await read(ranged,{interval:0,fetcher:async url=>url.endsWith('/graphql')?
+      (++pages===1?reply([dated(1,-10),dated(2,1)],'next'):reply([dated(3,0)],null)):new Response(home)});
+    assert.deepEqual(result.posts.map(p=>p.id),['2','3']);
+    const old=await read(ranged,{interval:0,fetcher:async url=>url.endsWith('/graphql')?
+      reply([dated(4,-10),dated(5,-20)],'older'):new Response(home)});
+    assert.equal(old.posts.length,0);
+    assert.equal(old.coverage.pages,1);
+    assert.ok(isCoverageComplete(old.coverage,{requireEmptyEvidence:true}));
+  });
+  test(scope+' unknown dates are separate from in-range failures and block success',async()=>{
+    const result=await read(ranged,{interval:0,fetcher:async url=>url.endsWith('/graphql')?
+      reply([dated(1,2),dated(2,1,{code:''}),dated(3,0,{taken_at:null}),dated(4,-1,{code:''})],null):new Response(home)});
+    assert.deepEqual(result.coverage.failedIds,['2']);
+    assert.equal(result.coverage.unknownDate,1);
+    assert.ok(result.errors.includes('unknown-date'));
+    assert.equal(isCoverageComplete(result.coverage),false);
+  });
+}
 
 test('Reels tracks eight resolved, one confirmed foreign and one invalid item at end',async()=>{
   const nodes=Array.from({length:8},(_,i)=>({...node,pk:String(i+1)}));

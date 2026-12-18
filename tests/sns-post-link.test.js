@@ -5,6 +5,16 @@ const {shortcodeId}=require('../src/main/sns/instagramWeb');
 const signal=new AbortController().signal;
 const base={platform:'X',account:'example',accountId:'11',date:'2026-01-01',text:'ok',media:[],id:'1999999999999999999'};
 
+test('R060 explicit post backups keep their media outside the account update range',async()=>{
+  const {normalize}=require('../src/main/sns/sources');
+  const link=postLink(require('./sns-main-fixture').post.url);
+  const accounts=[{...link.account,accountId:'11',since:'2026-12-01'}];
+  const result=await readLinkedPost(link,signal,null,{accounts,enumerate:async account=>({
+    posts:normalize(account,'posts',[[3,'fixture',{author:{name:'example',id:'11'},
+      tweet_id:link.id,media_id:'v',date:'2026-01-01',content:'test',extension:'mp4'}]]),errors:[]})});
+  assert.equal(result.post.media.length,1);
+});
+
 test('X keeps a matching large string ID plus rate-limit without login retries',async()=>{
   const link=postLink('https://x.com/example/status/'+base.id);
   const result=await readLinkedPost(link,signal,null,{enumerate:async()=>({posts:[base],errors:['rate-limit']}),

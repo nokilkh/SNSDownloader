@@ -383,6 +383,18 @@ function visibleReasons(report) {
 }
 labels.expired=loginCopy.expired;
 const messages={
+  'pending-quality-title':['畫質待核實','Quality unverified','画質未確認'],
+  'pending-date-title':['Reels 日期待核實','Reels dates unverified','リールの公開日が未確認'],
+  'ig-reels-estimated-older':['{count} 項 Reels 缺少發佈日期，推算早於起始日。','Reels without a publication date: {count}. Their IDs suggest they predate the start date.','リール {count} 件は公開日が不明で、開始日より前と推定されます。'],
+  'ig-story-video-size':['Stories 中有 {count} 條影片缺少來源解像度，未能核實最高畫質。','Story videos without source dimensions: {count}. Highest quality unverified.','ストーリーズの動画 {count} 件は配信元の解像度が不明で、最高画質を確認できません。'],
+  'saved-video-quality':['已保存 {count} 個影片檔，最高畫質待核實','Videos saved: {count}. Highest quality unverified.','動画 {count} 件を保存済み。最高画質は未確認です。'],
+  'pending-quality-count':['畫質待核實（檔）','Quality unverified','画質未確認（件）'],
+  'pending-quality-posts':['已保存、畫質待核實的貼文','Saved posts with unverified video quality','動画の画質が未確認の保存済み投稿'],
+  'unlinked-items':['清單中有 {count} 項未取得原文連結。','Original links were unavailable for {count} listing items.','一覧の {count} 件で投稿リンクを取得できませんでした。'],
+  'listing-interrupted':['清單讀取中斷，請稍後再更新以核對其餘貼文。','The listing was interrupted. Update again later to check the remaining posts.','一覧の取得が中断されました。後でもう一度更新して残りの投稿を確認してください。'],
+  'ig-unknown-date':['日期未核實 {count} 項（不計入受限）','Unverified dates: {count} (excluded from Limited)','日付未確認 {count} 件（制限件数に含めません）'],
+  'ig-estimated-older':['其中 {count} 項按編號推算早於起始日，已略過詳情','Of these, {count} appear older than the start date based on their IDs. Details skipped.','うち {count} 件は ID から開始日より前と推定し、詳細の取得を省略しました'],
+  'ig-invalid-details':['IG 未有提供可讀取的詳情 {count} 項，請稍後再更新。','Instagram returned unreadable details for {count} items. Update again later.','Instagram の詳細を読み取れなかった項目が {count} 件あります。後でもう一度更新してください。'],
   'date-manual':['未能開啟日曆。請手動輸入日期，格式為 DD/MM/YYYY。','The calendar could not open. Enter the date manually as DD/MM/YYYY.','カレンダーを開けませんでした。DD/MM/YYYY の形式で日付を手入力してください。'],
   'credential-temp-failed':['未能建立安全的暫存空間。請檢查系統權限後再試。','Could not create a private temporary folder. Check system permissions and try again.','安全な一時フォルダーを作成できませんでした。システムの権限を確認して再試行してください。'],
   'unsafe-address':['未能安全連接指定來源，已停止請求。請檢查連結及網絡設定。','The request stopped because the destination was unsafe. Check the link and network settings.','接続先の安全性を確認できないため、通信を停止しました。リンクとネットワーク設定を確認してください。'],

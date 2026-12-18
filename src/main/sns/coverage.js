@@ -13,6 +13,11 @@ function dayInAccount(day,account){
   return (!account.since || day>=dateDay(account.since)) && (!account.until || day<=dateDay(account.until));
 }
 
+function qualityOnly(item){
+  return validDay(item.day) && !item.missingSlots && item.mediaIds?.length>0 && item.issues?.length>0 &&
+    item.issues.every(code=>['audio-unverified','video-quality-unverified','quality-upgrade-failed'].includes(code));
+}
+
 function normalizeRanges(ranges) {
   const merged=[];
   if(!Array.isArray(ranges))return merged;
@@ -57,14 +62,18 @@ function coverageIdentity(root,account,accountId) {
 }
 
 function listingCoverage(scope,{stop='end',pages=0,resolved=0,failed=0,skippedForeign=0,
-  seen=resolved+failed+skippedForeign,failedIds=[],reachedEnd=stop==='end',errors=[],
+  skippedOutside=0,unknownDate=0,rangeStart=null,
+  seen=resolved+failed+skippedForeign+skippedOutside+unknownDate,failedIds=[],reachedEnd=stop==='end',errors=[],
   requireEmptyEvidence=false,identityVerified=false,operationVerified=false,paginationVerified=false,emptyVerified=false}={}) {
   const proof=requireEmptyEvidence && !seen ?
     {requireEmptyEvidence,identityVerified,operationVerified,paginationVerified,emptyVerified}:null;
+  const boundary=stop==='date-cutoff' && ['posts','reels'].includes(scope) && pages>0 &&
+    skippedOutside>0 && Number.isFinite(Date.parse(rangeStart));
   const complete=(!proof || (stop==='end' && pages>0 && Object.values(proof).every(value=>value===true))) &&
-    reachedEnd && !errors.length && !failed && seen===resolved+skippedForeign;
+    (reachedEnd || boundary) && !errors.length && !failed && !unknownDate && seen===resolved+skippedForeign+skippedOutside;
   const state=stop==='stopped'?'stopped':complete?(seen?'verified':'empty'):resolved?'partial':'unverified';
-  return {scope,state,stop,pages,seen,resolved,failed,skippedForeign,failedIds,reachedEnd,...proof};
+  return {scope,state,stop,pages,seen,resolved,failed,skippedForeign,failedIds,reachedEnd,...proof,
+    ...(rangeStart || skippedOutside || unknownDate?{rangeStart,skippedOutside,unknownDate}:{})};
 }
 
 const journalKey='coverageInvalidationV1';
@@ -131,7 +140,7 @@ function invalidateDeletedCoverage(previous,changes){
   const scopes={...previous.scopes};
   delete scopes.posts;
   const reopened=[...new Set([...(previous.reopened||[]),...matches.map(c=>c.day)])];
-  return {...previous,verifiedRange:null,scopes,reopened,
+  return {...previous,verifiedRange:null,listingRange:null,scopes,reopened,
     pending:(previous.pending||[]).filter(item=>!removed.has(item.key)),
     xHistory:{...previous.xHistory,complete:subtractPendingDays(previous.xHistory?.complete,matches)}};
 }
@@ -203,15 +212,21 @@ function readCoverage(store,root,account,accountId,{verifiedDays=[],pending=[],t
       issues:issues.length?issues:['unavailable']});
   }
   const gaps=[...items.values()];
-  const excluded=fromLegacy && Array.isArray(prior.reopened)?gaps.concat(prior.reopened.map(day=>({day}))):gaps;
+  // Older versions subtracted even quality-only days. Restore only closed
+  // dates actually searched, keeping deletions and real gaps authoritative.
+  const restored=valid && !fromLegacy?gaps.filter(item=>qualityOnly(item) &&
+    searched.some(([a,b])=>a<=item.day && item.day<b)).map(({day})=>[day,day+1]):[];
+  const excluded=gaps.filter(item=>!qualityOnly(item));
+  if(valid && Array.isArray(prior.reopened))excluded.push(...prior.reopened.map(day=>({day})));
   const value={version:1,accountId,verifiedRange:valid?prior.verifiedRange:null,scopes:valid?prior.scopes||{}:{},
+    listingRange:valid?prior.listingRange:null,
     ...(valid && Array.isArray(prior.reopened)?{reopened:prior.reopened}:{}),
-    xHistory:{searched,complete:subtractPendingDays(proven,excluded)},pending:gaps};
+    xHistory:{searched,complete:subtractPendingDays([...proven,...restored],excluded)},pending:gaps};
   const journal=hash && store.get(journalKey);
   const changes=journal?.changes?.filter(c=>c.hashes.includes(hash))||[];
   return {key,value:invalidateDeletedCoverage(value,changes)};
 }
 
-module.exports={normalizeRanges,addRange,subtractRange,subtractPendingDays,closedRanges,rangeContains,
+module.exports={normalizeRanges,addRange,subtractRange,subtractPendingDays,closedRanges,rangeContains,qualityOnly,
   journalKey,rootDigest,resolveCoverageIntent,planCoverageInvalidation,invalidateDeletedCoverage,recoverCoverageInvalidations,
   coverageIdentity,readCoverage,calendarDay,dayInAccount,dayMs,listingCoverage};

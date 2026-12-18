@@ -124,8 +124,24 @@ function xViewerPresent(){
   const profile=document.querySelector('header a[data-testid="AppTabBar_Profile_Link"]');
   const switcher=document.querySelector('header [data-testid="SideNav_AccountSwitcher_Button"]');
   const handle=profile?.getAttribute('href')?.match(/^\/(\w{1,15})$/)?.[1];
-  return Boolean(handle && switcher && [...switcher.querySelectorAll('span')].some(
-    node=>node.textContent.trim().toLowerCase()==='@'+handle.toLowerCase()));
+  const matches=(control,name)=>[...control.querySelectorAll('span, div')].some(
+    node=>node.textContent.trim().toLowerCase()==='@'+name.toLowerCase());
+  if(profile || switcher)return Boolean(handle && switcher && matches(switcher,handle));
+  // The newer sidebar has no header or test IDs. Keep the account control
+  // and the profile link in the same signed-in navigation, outside the feed.
+  for(const nav of document.querySelectorAll('nav')){
+    const sidebar=nav.parentElement?.parentElement;
+    if(!sidebar || nav.closest('main,article') || sidebar.querySelector('main,article'))continue;
+    const routes=[...nav.querySelectorAll('a[href]')].map(a=>a.getAttribute('href'));
+    if(!['/home','/notifications','/i/chat'].every(url=>routes.includes(url)))continue;
+    const controls=[...sidebar.querySelectorAll('button[aria-haspopup]')];
+    for(const url of routes){
+      const name=url?.match(/^\/(\w{1,15})$/)?.[1];
+      if(!name || /^(home|explore|notifications|messages|settings|bookmarks|compose|help|jobs|grok|search)$/i.test(name))continue;
+      if(controls.some(control=>matches(control,name)))return true;
+    }
+  }
+  return false;
 }
 
 async function verifyXViewer(account,jar,signal,{BrowserWindow,validate}={}) {

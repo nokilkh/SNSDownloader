@@ -4,7 +4,6 @@ const {mergePost}=require('./contentMerge');
 const {decode,mediaURL,normalize,target}=require('./sources');
 const {sessionSnapshot}=require('./login');
 const {listingCoverage}=require('./coverage');
-const fullScan={requireEnd:true,allowKnownCutoff:false,allowDateCutoff:false};
 
 const origin='https://www.instagram.com';
 const timelineField='xdt_api__v1__feed__user_timeline_graphql_connection';
@@ -22,6 +21,59 @@ const bootstrapFailure='ig-web-bootstrap';
 const queryFailure='ig-web-query';
 const identityFailure='ig-web-identity';
 const stopCodes=new Set(['expired','aborted','access','forbidden','network','rate-limit',invalid,bootstrapFailure,queryFailure,identityFailure]);
+
+// A grid entry can omit its publication date. A matching shortcode and ID
+// can hint at creation time, never prove publication or a complete backup.
+function reelCreatedAt(node,id){
+  if(!/^\d{17,19}$/.test(id) || !/^[\w-]{1,32}$/.test(node?.code||'') || shortcodeId(node.code)!==id)return NaN;
+  // Instagram Engineering, “Sharding & IDs at Instagram” (41-bit ms component).
+  return Number(BigInt(id)>>23n)+1314220021721;
+}
+
+function publishedAt(node){
+  const seconds=node?.taken_at ?? node?.taken_at_timestamp;
+  return /^\d{1,10}$/.test(String(seconds)) && +seconds>0 ? Number(seconds)*1000 : NaN;
+}
+
+function instagramRange(account,probe){
+  if(probe || !account.since)return null;
+  const start=Date.parse(account.since+'T00:00:00+08:00');
+  const end=account.until?Date.parse(account.until+'T00:00:00+08:00')+86400000:Infinity;
+  const outside=new Set(),unknown=new Set(),estimated=new Set();
+  let last=Infinity,ordered=true;
+  return {
+    start,
+    beginPage(){last=Infinity;ordered=true;},
+    // Inspect the whole page, ignoring pins. Estimated times can stop paging
+    // but remain in unknownDate, preventing this run from certifying the range.
+    observe(node,time){
+      if(!Number.isFinite(time) || node?.timeline_pinned_user_ids?.length || node?.clips_tab_pinned_user_ids?.length ||
+        node?.is_pinned || node?.pinned)return;
+      if(time>last)ordered=false;
+      last=time;
+    },
+    crossed(){return ordered && last<start;},
+    get skipped(){return outside.size+unknown.size;},
+    skip(id,time,hint=NaN){
+      const key=/^\d+$/.test(id)?id:Symbol();
+      if(!Number.isFinite(time)){
+        if(!outside.has(key)){
+          unknown.add(key);
+          if(hint<start)estimated.add(key);
+        }
+        return true;
+      }
+      unknown.delete(key);
+      estimated.delete(key);
+      if(time<start || time>=end){outside.add(key);return true;}
+      outside.delete(key);
+      return false;
+    },
+    summary(){
+      return {rangeStart:account.since,skippedOutside:outside.size,unknownDate:unknown.size,estimatedOlder:estimated.size};
+    }
+  };
+}
 
 function igCookies(jar) {
   const result=new Map();
@@ -142,6 +194,34 @@ function assertPayload(payload) {
   if(/feedback_required|please wait a few minutes|rate limit|too many requests/i.test(message))throw new Error('rate-limit');
 }
 
+// A Story can list several types for exactly one progressive URL without
+// giving any of them dimensions. Bind the original size to that file only
+// when the same resource appears at the highest size in the DASH manifest.
+function storyVideoSize(item,variants){
+  const {original_width:width,original_height:height,video_dash_manifest:mpd}=item;
+  if(![width,height].every(n=>Number.isSafeInteger(n) && n>0 && n<=1000000) ||
+     typeof mpd!=='string' || mpd.length>1024*1024 || mpd.includes('<!') ||
+     variants.some(v=>v.url!==variants[0].url || v.width>0 && v.width!==width ||
+       v.height>0 && v.height!==height))return;
+  const source=new URL(variants[0].url);
+  let matched=false;
+  for(const part of mpd.split(/<Representation\b/).slice(1)){
+    const attrs=part.slice(0,part.indexOf('>'));
+    const w=attrs.match(/\bwidth=["'](\d+)["']/)?.[1];
+    const h=attrs.match(/\bheight=["'](\d+)["']/)?.[1];
+    if(!w && !h && !/video\//.test(attrs))continue;
+    if(!(w>0 && h>0) || w>width || h>height)return;
+    if(+w!==width || +h!==height)continue;
+    const raw=part.split('</Representation>')[0].match(/<BaseURL\b[^>]*>\s*([^<]+)<\/BaseURL>/)?.[1];
+    if(!raw)continue;
+    try{
+      const url=new URL(raw.replaceAll('&amp;','&'));
+      if(!url.username && !url.password && url.origin===source.origin && url.pathname===source.pathname)matched=true;
+    }catch{}
+  }
+  if(matched)return {width,height};
+}
+
 function bestVariant(item) {
   const versions=item?.video_versions;
   const video=Number(item?.media_type)===2 || (Array.isArray(versions) && versions.length>0);
@@ -149,6 +229,10 @@ function bestVariant(item) {
   if(!Array.isArray(choices))return null;
   const variants=choices.filter(choice=>mediaURL(choice?.url)).sort((a,b)=>(b.width*b.height||0)-(a.width*a.height||0));
   if(!variants.length)return null;
+  if(video && !(variants[0].width>0 && variants[0].height>0)){
+    const size=storyVideoSize(item,variants);
+    if(size)variants[0]={...variants[0],...size};
+  }
   const [best]=variants;
   return {variants:video?variants:undefined,hasAudio:item.has_audio,url:best.url,width:best.width,height:best.height,ext:video?'mp4':'jpg',fallback:variants.slice(1).map(choice=>choice.url)};
 }
@@ -170,8 +254,8 @@ function storyRows(reel,account,highlight) {
       failed.push({id,index,reason:'identity'});continue;
     }
     const media=bestVariant(item);
-    const taken=new Date(Number(item.taken_at)*1000);
-    if(!media || !(Number(item.taken_at)>0 && Number.isFinite(+taken))){
+    const taken=new Date(publishedAt(item));
+    if(!media || !Number.isFinite(+taken)){
       failed.push({id,index,reason:media?'unknown-date':'invalid-media'});continue;
     }
     rows.push([3,media.url,{
@@ -366,7 +450,7 @@ async function apiGet(session,account,signal,url,stage) {
   const raw=await readResponse(session,url,{headers:{...session.headers(),'x-ig-app-id':appId,'x-asbd-id':asbdId,
     'x-requested-with':'XMLHttpRequest',referer:account.referer || origin+'/'+account.handle+'/'}},signal,stage);
   try{return decode(raw.replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/,''));}
-  catch{throw new Error(stage);}
+  catch{throw Object.assign(new Error(stage),{invalidDetail:true});}
 }
 
 function rowsForNode(node,account) {
@@ -380,9 +464,9 @@ function rowsForNode(node,account) {
   if(node.carousel_media!==undefined && node.carousel_media!==null && !Array.isArray(node.carousel_media))return [];
   const children=node.carousel_media || [node];
   if(!children.length || children.length>20)return [];
-  const taken=new Date(Number(node.taken_at)*1000);
+  const taken=new Date(publishedAt(node));
   const base={post_id:postId,post_shortcode:node.code,user:{pk:ownerId,username:owner},
-    date:Number(node.taken_at)>0 && Number.isFinite(+taken)?taken.toISOString():null,
+    date:Number.isFinite(+taken)?taken.toISOString():null,
     description:node.caption?.text,sourceKind:'web',
     count:Math.max(children.length,Number(node.carousel_media_count)||0)};
   const rows=[[2,base]];
@@ -417,7 +501,9 @@ function isForeignCollabNode(node,account,hasVerifiedOwnPosts) {
   return listedCoauthor || hasVerifiedOwnPosts;
 }
 
-async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=require('./safeRequest').safeRequest,interval=DEFAULT_INTERVAL_MS,userAgent,onScan,onPage,sessionBox,validate,opCache,coveragePolicy=fullScan,budget=createWorkBudget()}={}) {
+async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=require('./safeRequest').safeRequest,interval=DEFAULT_INTERVAL_MS,userAgent,onScan,onPage,sessionBox,validate,opCache,timelineDates,budget=createWorkBudget()}={}) {
+  const range=instagramRange(account,probe);
+  let observedOwner;
   const posts=new Map();
   const issues=new Set();
   let cursor,pages=0,stop='end',failed=0,authenticatedEvidence=false;
@@ -452,7 +538,28 @@ async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=require
       if(!page.edges.length && !posts.size && !identity)issues.add(identityFailure);
       if(!page.edges.length && payload.errors?.length)issues.add(queryFailure);
       pages++;
-      const parsedEdges=page.edges.map(edge=>({node:edge?.node,post:normalize(account,'posts',rowsForNode(edge?.node,account))[0] || null}));
+      range?.beginPage();
+      const parsedEdges=[];
+      const beforeSkipped=range?.skipped;
+      for(const edge of page.edges){
+        const node=edge?.node;
+        if(range){
+          const time=publishedAt(node),id=mediaId(node),userId=ownerId(node?.user);
+          const own=/^\d+$/.test(userId) && node?.user?.username?.toLowerCase()===account.handle.toLowerCase() &&
+            (!account.accountId || userId===account.accountId);
+          if(own && /^\d+$/.test(id)){
+            if(observedOwner && observedOwner!==userId)throw Error(identityFailure);
+            observedOwner=userId;
+            range.observe(node,time);
+            if(Number.isFinite(time) && node.code)timelineDates?.set(id,{time,userId,code:node.code});
+          }
+          if(range.skip(id,time)){
+            if(!own && !isForeignCollabNode(node,account,!!observedOwner))issues.add(identityFailure);
+            continue;
+          }
+        }
+        parsedEdges.push({node,post:normalize(account,'posts',rowsForNode(node,account))[0] || null});
+      }
       const hasVerifiedOwnPosts=posts.size>0 || parsedEdges.some(entry=>Boolean(entry.post));
       let fresh=0,freshCollabs=0;
       const pageFresh=[];
@@ -485,7 +592,8 @@ async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=require
       }
       if(pageFresh.length && onPage)await onPage(pageFresh);
       if(typeof page.page_info?.has_next_page!=='boolean')throw new Error(queryFailure);
-      if(!fresh && !freshCollabs && (page.edges.length || page.page_info.has_next_page)){
+      if(page.page_info.has_next_page && range?.crossed()){stop='date-cutoff';break;}
+      if(!fresh && !freshCollabs && beforeSkipped===range?.skipped && (page.edges.length || page.page_info.has_next_page)){
         if(!posts.size && issues.has(identityFailure))throw new Error(identityFailure);
         stop='no-progress';
         throw new Error(pages===1?queryFailure:invalid);
@@ -505,10 +613,13 @@ async function instagramWebPosts(account,jar,signal,{probe=false,fetcher=require
     if(stop==='end')stop=issue;
     issues.add(issue);
   }finally{
-    onScan?.({pages,posts:posts.size,stop:signal.aborted?'stopped':stop});
+    onScan?.({pages,posts:posts.size,stop:signal.aborted?'stopped':stop,...range?.summary()});
   }
+  const stats=range?.summary();
+  if(stats?.unknownDate)issues.add('unknown-date');
   const errors=[...issues];
-  return {posts:[...posts.values()],errors,...(probe?{authenticatedEvidence}:{}),coverage:listingCoverage('posts',{
+  return {posts:[...posts.values()],errors,observedOwner,...(probe?{authenticatedEvidence}:{}),coverage:listingCoverage('posts',{
+    ...stats,
     ...emptyProof({pages,stop,probe,identity,errors}),pages,stop,errors,resolved:[...posts.keys()].filter(id=>!failedIds.has(id)).length,
     failed:failed+failedIds.size,failedIds:[...failedIds],skippedForeign:seenCollabs.size})};
 }
@@ -532,7 +643,9 @@ async function mediaInfo(session,account,signal,id,issue) {
 }
 
 async function instagramWebReels(account,jar,signal,{probe=false,fetcher=require('./safeRequest').safeRequest,interval=DEFAULT_INTERVAL_MS,userAgent,
-  onScan,onPage,sessionBox,validate,opCache,knownPosts,coveragePolicy=fullScan,budget=createWorkBudget()}={}) {
+  onScan,onPage,sessionBox,validate,opCache,knownPosts,timelineDates,budget=createWorkBudget()}={}) {
+  const range=instagramRange(account,probe);
+  const invalidDetails=new Set();
   const posts=new Map(),seenIds=new Set(),failedIds=new Map(),foreignIds=new Set();
   const issue=scopeIssue.reels;
   const issues=new Set(),cursors=new Set();
@@ -554,33 +667,58 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=require
       budget.consume('items',page.edges.length);
       if(payload.errors && (!Array.isArray(payload.errors) || payload.errors.length))issues.add(issue);
       pages++;
+      range?.beginPage();
       const before=seenIds.size;
       const pageFresh=[];
       for(const edge of page.edges){
         const node=edge?.node?.media || edge?.node;
         const id=mediaId(node);
-        if(!/^\d+$/.test(id)){invalidIdCount++;continue;}
+        if(!/^\d+$/.test(id)){
+          if(!range?.skip(id,publishedAt(node)))invalidIdCount++;
+          continue;
+        }
         seenIds.add(id);
         const user=node?.user;
         const owner=ownerId(user);
+        const known=knownPosts?.get(id);
+        const matching=usable(known) && known.id===id && known.accountId===owner &&
+          known.account.toLowerCase()===account.handle.toLowerCase() && known.url?.endsWith('/'+node.code+'/');
+        const listed=timelineDates?.get(id);
+        let time=publishedAt(node);
+        if(range && !Number.isFinite(time)){
+          if(listed && listed.userId===owner && listed.code===node.code)time=listed.time;
+          else if(matching)time=Date.parse(known.date);
+        }
         if(!matchesOwner(user,account)){
           if(/^\d+$/.test(owner) && owner!==account.accountId &&
              user?.username?.toLowerCase()!==account.handle.toLowerCase() && !posts.has(id) && !failedIds.has(id)){
             foreignIds.add(id);
           }else{
             foreignIds.delete(id);
-            failedIds.set(id,issue);
+            if(!range?.skip(id,time))failedIds.set(id,issue);
+            else if(!Number.isFinite(time))issues.add(issue);
           }
           continue;
         }
         if(foreignIds.delete(id)){failedIds.set(id,issue);continue;}
         if(posts.has(id) && !failedIds.has(id))continue;
+        if(range){
+          if(Number.isFinite(time)){
+            range.observe(node,time);
+            if(range.skip(id,time))continue;
+          }else{
+            const hint=reelCreatedAt(node,id);
+            if(!Number.isFinite(hint) || hint<range.start){
+              range.observe(node,hint);
+              range.skip(id,time,hint);
+              continue;
+            }
+          }
+        }
         try{
           if(!/^[\w-]+$/.test(node.code||''))throw new Error(issue);
-          const known=knownPosts?.get(id);
           let post;
-          if(usable(known) && known.id===id && known.accountId===owner &&
-             known.account.toLowerCase()===account.handle.toLowerCase() && known.url?.endsWith('/'+node.code+'/')){
+          if(matching){
             const [current]=normalize(account,'reels',rowsForNode({...node,pk:id},account));
             post=current?mergePost(known,current,{observedSequence:pages}):{...known,kind:'reel'};
           }else{
@@ -589,6 +727,12 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=require
               if(hydrated++)await waitInterval(Math.min(interval,800),signal);
               const full=await mediaInfo(session,account,signal,id,issue);
               if(!matchesOwner(full.user,account) || full.code!==node.code)throw new Error(issue);
+              if(range){
+                const detailTime=publishedAt(full);
+                if(!Number.isFinite(time))range.observe(node,detailTime);
+                if(Number.isFinite(detailTime))time=detailTime;
+                if(range.skip(id,time))continue;
+              }
               [post]=normalize(account,'reels',rowsForNode(full,account));
             }
           }
@@ -596,11 +740,16 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=require
           markDirect([post]);
           posts.set(id,post);
           failedIds.delete(id);
+          invalidDetails.delete(id);
           if(!known)pageFresh.push(post);
         }catch(error){
           signal.throwIfAborted();
-          failedIds.set(id,error.message==='network'?'network':issue);
-          if(error.message==='rate-limit')throw error;
+          if(error.invalidDetail)invalidDetails.add(id);
+          if(range && !Number.isFinite(time)){
+            range.skip(id,time);
+            if(error.message==='network')issues.add('network');
+          }else failedIds.set(id,error.message==='network'?'network':issue);
+          if(['rate-limit','access','expired','forbidden'].includes(error.message))throw error;
         }
         if(probe && posts.size)break;
       }
@@ -608,6 +757,7 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=require
       if(typeof page.page_info?.has_next_page!=='boolean')throw new Error(issue);
       if(probe && (posts.size || page.page_info.has_next_page)){stop='probe';break;}
       if(!page.page_info.has_next_page)break;
+      if(range?.crossed()){stop='date-cutoff';break;}
       if(before===seenIds.size && !pageFresh.length){stop='no-progress';throw new Error(issue);}
       cursor=page.page_info.end_cursor;
       if(typeof cursor!=='string' || !cursor || cursors.has(cursor)){
@@ -621,12 +771,16 @@ async function instagramWebReels(account,jar,signal,{probe=false,fetcher=require
     if(stop==='end')stop=kept;
     issues.add(kept);
   }finally{
-    onScan?.({pages,posts:posts.size,stop:signal.aborted?'stopped':stop});
+    onScan?.({pages,posts:posts.size,stop:signal.aborted?'stopped':stop,...range?.summary(),
+      ...(invalidDetails.size?{invalidDetails:invalidDetails.size}:{})});
   }
+  const stats=range?.summary();
+  if(stats?.unknownDate)issues.add('unknown-date');
   if(invalidIdCount || failedIds.size)issues.add(issue);
   for(const error of failedIds.values())issues.add(error);
   const errors=[...issues];
   return {posts:[...posts.values()],errors,coverage:listingCoverage('reels',{
+    ...stats,
     ...emptyProof({pages,stop,probe,identity:pages>0,errors}),pages,stop,errors,
     seen:seenIds.size+invalidIdCount,resolved:[...posts.keys()].filter(id=>!failedIds.has(id)).length,
     failed:failedIds.size+invalidIdCount,
@@ -676,7 +830,9 @@ async function runWithOpRetry(session,account,signal,opDef,issue,run) {
 
 async function readStories(account,jar,signal,options,highlight) {
   const scope=highlight?'highlight':'story',issue=scopeIssue[scope];
+  const range=instagramRange(account,options.probe);
   const posts=new Map(),issues=new Set(),failedIds=new Set(),titles=new Map();
+  const missingVideoSizes=new Set();
   const budget=options.budget || createWorkBudget();
   const interval=options.interval ?? DEFAULT_INTERVAL_MS;
   let stop='end',seen=0,pages=0,failed=0,hydrated=0,resolved=0;
@@ -687,23 +843,25 @@ async function readStories(account,jar,signal,options,highlight) {
       if(!Array.isArray(reel.items)){issues.add(issue);return;}
       const user=reel.user;
       if(!user && !reel.items.length && lastPage && String(reel.reel_id ?? reel.id)===account.accountId)return;
-      if(!matchesOwner(user,account) && (user || !reel.items.length)){
-        issues.add(issue);failed+=reel.items.length;seen+=reel.items.length;return;
-      }
+      const wrongOwner=!matchesOwner(user,account) && (user || !reel.items.length);
+      if(wrongOwner && !reel.items.length)issues.add(issue);
       const fresh=[];
       for(let item of reel.items){
         budget.consume('items');
+        if(range?.skip(mediaId(item),publishedAt(item)))continue;
         seen++;
+        if(wrongOwner){issues.add(issue);failed++;continue;}
         const id=mediaId(item),variant=bestVariant(item);
         let limited=false;
-        if((!item?.user || matchesOwner(item.user,account)) && /^\d+$/.test(id) && ((!user && !item?.user) || !variant || !(variant.width>0 && variant.height>0) || !item?.taken_at)){
+        if((!item?.user || matchesOwner(item.user,account)) && /^\d+$/.test(id) && ((!user && !item?.user) || !variant || !(variant.width>0 && variant.height>0) || !Number.isFinite(publishedAt(item)))){
           try{
             if(hydrated++)await waitInterval(Math.min(interval,800),signal);
             const full=await mediaInfo(session,account,signal,id,issue);
             if(!matchesOwner(full.user,account))throw new Error(issue);
             const better=bestVariant(full);
             if(!user && !item?.user)item={...item,user:full.user};
-            if(better && (!variant || (better.width>0 && better.height>0)))item={...full,caption:full.caption ?? item.caption,taken_at:full.taken_at||item.taken_at};
+            if(better && (!variant || (better.width>0 && better.height>0)))item={...full,caption:full.caption ?? item.caption,
+              taken_at:full.taken_at || full.taken_at_timestamp || item.taken_at || item.taken_at_timestamp};
           }catch(error){
             signal.throwIfAborted();
             limited=error.message==='rate-limit';
@@ -718,7 +876,10 @@ async function readStories(account,jar,signal,options,highlight) {
           issues.add(issue);
         }else{
           resolved++;
-          if(post.media.some(m=>!m.width || !m.height))issues.add(issue);
+          for(const media of post.media)if(!media.width || !media.height){
+            if(media.type==='video')missingVideoSizes.add(post.id);
+            else issues.add(issue);
+          }
           const old=posts.get(post.id);
           if(old){
             posts.set(post.id,mergePost(old,post,{observedSequence:resolved}));
@@ -777,10 +938,17 @@ async function readStories(account,jar,signal,options,highlight) {
     stop=['rate-limit','network','expired','aborted'].includes(error.message)?error.message:issue;
     issues.add(stop);
   }
+  const stats=range?.summary();
+  if(stats?.unknownDate)issues.add('unknown-date');
+  // Missing rendition dimensions do not mean the Stories listing failed.
+  // Keep the scope partial and distinguish this case only after a clean end.
+  const sizeOnly=!highlight && stop==='end' && !issues.size && !failed && missingVideoSizes.size>0;
+  if(missingVideoSizes.size)issues.add(issue);
   const errors=[...issues];
-  options.onScan?.({posts:posts.size,pages,stop});
+  options.onScan?.({posts:posts.size,pages,stop,...stats,...(sizeOnly?{unverifiedVideoSizes:missingVideoSizes.size}:{})});
   return {posts:[...posts.values()],errors,coverage:listingCoverage(scope,{
-    ...emptyProof({pages,stop,probe:options.probe,identity:pages>0,errors}),stop,errors,seen,pages,failed,resolved,failedIds:[...failedIds]})};
+    ...stats,...emptyProof({pages,stop,probe:options.probe,identity:pages>0,errors}),stop,errors,
+    seen:seen+(stats?.skippedOutside||0)+(stats?.unknownDate||0),pages,failed,resolved,failedIds:[...failedIds]})};
 }
 
 function linkedResult(post,errors=[]) {

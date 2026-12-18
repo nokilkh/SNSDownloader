@@ -12,6 +12,7 @@
 
 - **多平台備份（X / Instagram / TikTok）**：支援手動更新單一或全部帳戶，已完整下載的媒體會自動跳過。
 - **彈性日期範圍**：可選「全部」、「指定日期之後」或「指定日期範圍」（以香港時間 `UTC+08:00` 計算，起止當日皆包含在內），支援日曆選取或直接輸入 `DD/MM/YYYY`（例如 `26/11/2026`）。
+  - 登入 Instagram 後，指定起始日期會讓一般貼文和 Reels 在到達日期邊界時停止翻頁。邊界頁可能含較舊項目。Reels 若缺少發佈日期，程式可按編號推算建立時間，略過可能早於起始日的詳情查詢。這些項目會列為日期未核實，不計入受限，結果仍可能顯示部分完成。
   - X 選擇「全部」時會先儲存時間線，再以已儲存登入按香港曆月向前搜尋（密集月份自動拆分）；若遇平台限流會保留已完成結果，等待 15 分鐘後自動重試，並可隨時停止。
 - **單篇貼文補備**：在「貼上連結備份」貼上完整 X、Instagram 或 TikTok 原文連結（或使用「檔案 → 備份已複製的貼文連結」），沿用同一儲存位置與去重規則。
 - **安全本機登入**：
@@ -27,12 +28,13 @@
 
 - 每批載入 60 篇。搜尋涵蓋全部最新內文及 ALT，開啟詳情時才載入所選版本。「全選目前結果」涵蓋所有符合條件的貼文，包括尚未顯示的項目。確認數量後，每批最多處理 250 篇，逐篇核對後移至系統垃圾桶。已變更或失敗的項目會保留。
 - 影片會比較音軌、解像度、幀率與位元率。最高品質無法核實時，會保留可用檔案並顯示限制。
+- X 和 TikTok 會核對來源可選格式與實際下載的影片。最高格式已核實時，即使檔案的平均位元率低於來源標稱值，也可確認畫質。舊存檔首次更新可能需要重新下載比對。若只剩已保存影片的畫質未能確認，帳戶列會顯示「畫質待核實」和檔案數，最近成功時間維持不變。
 
 ### 如果備份不完整
 
 - 卡片會區分缺檔、媒體損壞、文字或 ALT 未核實，以及畫質升級失敗。無法讀取或格式不支援的記錄會在列表上方列出數量。請檢查儲存位置及權限，再按「重新掃描」。
 - 「另存整篇」失敗時，請先補回缺檔再匯出。若顯示結果尚未儲存，請檢查磁碟空間及寫入權限，再按「重試儲存」。重試不會重新下載貼文。
-- 本輪只做離線驗證。實站登入、清單完整度、可取得的畫質與限流行為仍須實測。已過期且未加入精選的 Stories 可能無法補回。
+- 「重新檢查」會核對登入和貼文讀取權限，不會中斷進行中的備份或改寫上次結果。若上次更新中斷，請在帳戶列按「更新」重新核對清單及畫質。首次核對可能要重新下載影片。已過期且未加入精選的 Stories 可能無法補回。
 
 ### 環境與工具需求
 
@@ -94,6 +96,7 @@ npm run check:packages
 
 - **Multi-Platform Backup (X / Instagram / TikTok)**: Manually update a single account or all accounts at once. Previously downloaded complete media is automatically skipped.
 - **Flexible Date Ranges**: Back up everything, posts after a specific date, or a custom date range (calculated in Hong Kong Time `UTC+08:00`, inclusive of both start and end dates). Pick dates via the calendar or enter `DD/MM/YYYY` directly (e.g., `26/11/2026`).
+  - When signed in to Instagram, posts and Reels stop paging at the start date. The last page may include older items. If a Reel lacks a publication date, its ID can suggest an earlier creation time. The app skips those detail requests and reports the dates as unverified, separately from limited items. The backup may still show partial completion.
   - For X "All" backups, the app saves the timeline first and then searches backward month-by-month (splitting dense months automatically). On rate limits, partial progress is preserved and retried automatically after 15 minutes; you can stop at any time.
 - **Single-Post Backup**: Paste a full X, Instagram, or TikTok post URL under **Back Up by Link** (or use **File → Back up copied post URL**). Uses the same storage folder and deduplication rules.
 - **Local-Only Authentication**:
@@ -109,12 +112,13 @@ npm run check:packages
 
 - The library loads 60 cards at a time. Search covers full current text and ALT across all pages. Open a post to load a particular version. **Select All Matching Posts** includes unseen results. After you confirm the count, the app checks each folder and moves it to Trash in batches of up to 250. Changed or failed items stay in place.
 - Video checks compare audio, resolution, frame rate and bitrate. The app keeps usable files and reports any uncertainty about the highest quality.
+- For X and TikTok, the app checks the downloaded video against the available formats. A verified top format can have a lower average bitrate than advertised. The first update of an older archive may download the video again for comparison. If only video quality remains uncertain, the account shows “Quality unverified” and the number of saved files. The last successful backup time stays unchanged.
 
 ### If a backup is incomplete
 
 - Cards distinguish missing or damaged files, unverified text or ALT, and failed quality upgrades. The library counts unreadable records and unsupported formats above the results. Check the storage location and permissions, then choose **Rescan**.
 - If **Save Post** fails, recover missing files before exporting again. If results are unsaved, check free space and write permissions, then choose **Retry Save**. This retries the write without downloading posts again.
-- This revision was tested offline. Live sign-in, listing completeness, available quality and rate limits still need verification. Expired Stories may be unavailable unless saved to Highlights.
+- **Recheck** verifies sign-in and access to posts without interrupting a backup or replacing the previous report. After an interruption, choose **Update** on the account to check the listing and video quality again. The first check may download videos again. Expired Stories may be unavailable unless saved to Highlights.
 
 ### Requirements
 
@@ -176,6 +180,7 @@ Licensed under the [MIT License](LICENSE) (Copyright (c) 2026 nokilkh).
 
 - **マルチプラットフォーム対応（X / Instagram / TikTok）**：個別アカウントまたは全アカウントを手動で更新できます。すでに完全取得済みのメディアは自動でスキップします。
 - **柔軟な期間指定**：「すべて」「指定日以降」「期間指定」から選択できます（香港時間 `UTC+08:00` 基準、開始日・終了日とも含む）。カレンダー選択のほか、`DD/MM/YYYY`（例：`26/11/2026`）の直接入力にも対応しています。
+  - Instagram にログインして開始日を指定すると、通常投稿とリールは開始日に達したページで取得を停止します。そのページには古い投稿が含まれる場合があります。公開日が不明で ID から開始日前の作成と推定されるリールは、詳細の取得を省略します。日付未確認の件数は制限件数と分けて表示し、結果は一部完了になる場合があります。
   - X で「すべて」を選んだ場合、まずタイムラインを保存し、その後保存済みログインを使って香港暦の月単位で遡って検索します（投稿が多い月は自動分割）。レート制限時は取得済み分を保持したまま 15 分待機して自動再試行し、いつでも停止できます。
 - **単一投稿の補完バックアップ**：「投稿リンクからバックアップ」に X / Instagram / TikTok の投稿 URL を貼り付ける（または「ファイル → コピー済み投稿 URL をバックアップ」）ことで、同じ保存先・重複排除ルールで単体保存できます。
 - **安全なローカルログイン**：
@@ -191,12 +196,13 @@ Licensed under the [MIT License](LICENSE) (Copyright (c) 2026 nokilkh).
 
 - 一覧は 60 件ずつ読み込みます。検索対象は全投稿の最新の本文と ALT です。詳細を開くと選んだ版を読み込みます。「絞り込み結果をすべて選択」には未表示の投稿も含まれます。件数の確認後、最大 250 件ずつ処理し、各フォルダーを再確認してからゴミ箱に移します。変更された投稿や移動に失敗した投稿は残ります。
 - 動画の音声、解像度、フレームレート、ビットレートを比較します。最高画質を確認できない場合は取得できたファイルを保持し、その旨を表示します。
+- X と TikTok では配信形式とダウンロードした動画を照合します。最高画質の形式であることを確認できれば、平均ビットレートが公称値を下回っていても画質を確認済みとします。以前の保存分は初回更新時に照合のため再ダウンロードする場合があります。保存済み動画の画質だけが未確認の場合は、アカウント欄に「画質未確認」と件数を表示し、前回の成功日時を維持します。
 
 ### バックアップが不完全な場合
 
 - カードにはファイルの不足や破損、本文や ALT の確認状況、高画質版の取得失敗が表示されます。読み取れない記録や未対応の形式は一覧の上に件数が表示されます。保存先と権限を確認し、「再読み込み」を押してください。
 - 「投稿を保存」に失敗した場合は、不足ファイルを補ってから再度保存してください。結果が未保存の場合は、空き容量と書き込み権限を確認して「保存を再試行」を押してください。投稿の再取得は行いません。
-- 今回の検証はオフラインで実施しました。実際のサービスでのログイン、一覧の網羅性、取得できる画質、レート制限の挙動は未確認です。ハイライトに残っていない期限切れのストーリーズは取得できない場合があります。
+- 「再確認」でログイン状態と投稿へのアクセスを確認できます。実行中のバックアップや前回の結果には影響しません。前回の処理が中断した場合は、アカウントの「更新」で投稿一覧と画質を再確認してください。初回の確認時に動画を再ダウンロードする場合があります。ハイライトに残っていない期限切れのストーリーズは取得できない場合があります。
 
 ### 動作要件
 

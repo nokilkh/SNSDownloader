@@ -29,7 +29,9 @@ test('invalid schema, identity, field states and media evidence are rejected acr
   for(const patch of [{file:'media-0123456789abcdef.html'},{file:'../a'},{type:'video'},{id:''},
     {bytes:-1},{bytes:2**53},{sha256:'not-a-digest'},{width:-2},{height:1.2},{sourceWidth:'1'},
     {alt:1},{altState:'na'},{quality:'original'},{integrity:'yes'},{integrityVersion:-1},
-    {order:-1},{source:'outside'},{variantVerified:1},{hasAudio:5},{expectedAudio:'yes'},{fps:-1}]){
+    {order:-1},{source:'outside'},{variantVerified:1},{hasAudio:5},{expectedAudio:'yes'},{fps:-1},
+    {videoEvidence:'bad'},{toolEvidence:{}},{sourceFps:-1},{sourceBitrate:'1'},{toolMismatch:1},
+    {videoEvidenceVersion:'2'},{videoEvidenceVersion:0}]){
     assert.equal(validate({...old,media:[{...image,...patch}]}).status,'corrupt',Object.keys(patch)[0]);
   }
 });
