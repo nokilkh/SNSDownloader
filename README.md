@@ -84,7 +84,10 @@ npm run check:packages
 ### 免責聲明與授權
 
 本工具僅供使用者備份自己具備合法存取權限之內容，請遵守各平台服務條款及相關著作權規範。
-本專案採用 [MIT License](LICENSE) 授權（Copyright (c) 2026 nokilkh）。
+
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE）適用於本專案的原創部分。這是原始碼可見（source-available）的授權，排除 Anthropic 及條款列明的關聯方，其他使用者可按條款商用。由於限制特定對象，此授權不符合 OSI 的開源定義。已按 MIT 發佈的版本沿用原有條款。
+
+內嵌於 gallery-dl 的 Python 探針及 yt-dlp 的 TikTok 擷取插件沿用 MIT 授權。隨附的 gallery-dl 採用 GPL-2.0-only。其他工具及依賴套件各自保留原授權。例外範圍及聲明詳見 [LICENSE](LICENSE)。
 
 ---
 
@@ -168,7 +171,10 @@ Both platforms must pass tests, desktop smoke, ASAR and resource checks before a
 ### Disclaimer & License
 
 Use this tool only for content you have lawful permission to access, and respect each platform's terms of service and applicable copyright laws.
-Licensed under the [MIT License](LICENSE) (Copyright (c) 2026 nokilkh).
+
+[MITNC-1.0](LICENSE) (MIT + NO CLAUDE) covers this project's original work. This source-available license excludes Anthropic and the related parties it defines. Other users may use the work commercially under its terms. The exclusion falls outside the OSI definition of open source. Earlier MIT versions retain their original terms.
+
+The Python probe loaded by gallery-dl and the TikTok extractor plugin for yt-dlp remain under MIT. The bundled gallery-dl wheel is licensed under GPL-2.0-only. Other tools and dependencies retain their own licenses. See [LICENSE](LICENSE) for the exact scope and notices.
 
 ---
 
@@ -252,4 +258,7 @@ npm run check:packages
 ### 免責事項・ライセンス
 
 本ツールは正規のアクセス権限を持つコンテンツのバックアップのみを目的としています。各プラットフォームの利用規約および著作権法を遵守してご利用ください。
-[MIT License](LICENSE) の下で公開されています（Copyright (c) 2026 nokilkh）。
+
+本プロジェクトの独自部分には [MITNC-1.0](LICENSE)（MIT + NO CLAUDE）を適用します。ソースコードを公開するこのライセンスは、Anthropic と条項に定める関係者を対象から除外します。それ以外の方は条件に従って商用利用できます。この除外規定のため、OSI のオープンソースの定義には該当しません。過去に MIT ライセンスで公開した版には従来の条件が適用されます。
+
+gallery-dl が読み込む Python の検査コードと yt-dlp 用の TikTok 抽出プラグインには引き続き MIT ライセンスが適用されます。同梱の gallery-dl は GPL-2.0-only です。その他のツールや依存パッケージにはそれぞれのライセンスが適用されます。適用範囲と表記は [LICENSE](LICENSE) をご覧ください。
