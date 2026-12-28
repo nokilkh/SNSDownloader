@@ -436,10 +436,63 @@ const messages={
   'selection-expired':['選取結果已變更，請重新整理列表並再次選取。','The selection has changed. Refresh the list and select the posts again.','選択結果が変更されました。一覧を更新して選び直してください。'],
   'deletion-incomplete':['部分貼文未能移至垃圾桶，請重新整理列表後檢查。','Some posts could not be moved to Trash. Refresh the list to review them.','一部の投稿をゴミ箱に移動できませんでした。一覧を更新して確認してください。'],
   'library-detail-failed':['未能讀取貼文詳情，請重新整理列表後再試。','Could not load post details. Refresh the list and try again.','投稿の詳細を読み込めませんでした。一覧を更新して再試行してください。'],
-  deleteProgress:['正在處理第 {current}／{total} 篇貼文','Processing post {current} of {total}','{total} 件中 {current} 件目を処理しています']
+  deleteProgress:['正在處理第 {current}／{total} 篇貼文','Processing post {current} of {total}','{total} 件中 {current} 件目を処理しています'],
+  'accounts-total':['共 {count} 戶','{count} accounts','全 {count} 件'],
+  'accounts-total-one':['共 1 戶','1 account','全 1 件'],
+  'accounts-showing':['顯示 {shown} / {total} 戶','Showing {shown} of {total}','{shown} / {total} 件表示'],
+  'issue-failed-short':['{count} 項失敗','{count} failed','{count} 件失敗'],
+  'issue-limited-short':['{count} 項受限','{count} limited','{count} 件制限'],
+  'library-match-count':['符合 {count} 篇貼文','{count} matching posts','該当 {count} 件'],
+  'library-match-count-one':['符合 1 篇貼文','1 matching post','該当 1 件']
 };
 for(const [key,[zh,en,ja]] of Object.entries(messages)){
   labels[key]=zh;
+  translations.en[zh]=en;
+  translations.ja[zh]=ja;
+}
+const uiCopy=[
+  ['單篇備份','Single Post','単一投稿'],
+  ['貼上 X、Instagram 或 TikTok 貼文連結','Paste an X, Instagram, or TikTok post link','X、Instagram、TikTok の投稿リンクを貼り付け'],
+  ['僅手動更新','Manual updates only','手動更新のみ'],
+  ['尚未執行備份','Not backed up yet','未実行'],
+  ['更新此帳戶','Update this account','このアカウントを更新'],
+  ['檢查新貼文與內容變更','Check for new posts and content changes','新しい投稿と内容の変更を確認'],
+  ['重試未完成項目','Retry incomplete items','未完了項目を再試行'],
+  ['跳過已完整備份的媒體','Skips already complete media','完了済みのメディアはスキップ'],
+  ['上次備份結果','Last Backup Results','前回のバックアップ結果'],
+  ['香港時間','HKT','香港時間'],
+  ['此平台尚未有備份帳戶。','No backup accounts for this platform yet.','このサービスのバックアップ対象はまだありません。'],
+  ['顯示全部平台','Show All Platforms','すべてのサービスを表示'],
+  ['收起結果','Hide Results','結果を閉じる'],
+  ['請選擇其他平台，或新增備份帳戶。','Choose another platform or add a backup account.','別のサービスを選択するか、アカウントを追加してください。'],
+  ['新增帳戶後，您可以在此設定備份範圍、手動更新及查看結果。','Add an account to set a date range, start a backup and view results here.','アカウントを追加すると、ここで期間の設定、手動更新、結果の確認ができます。'],
+  ['X 貼文及回覆','X posts and replies','X の投稿と返信'],
+  ['Instagram 貼文、Reels、Stories 與精選','Instagram posts, Reels, Stories, and Highlights','Instagram の投稿・リール・ストーリーズ・ハイライト'],
+  ['TikTok 影片與相片貼文','TikTok video and photo posts','TikTok の動画と画像投稿'],
+  ['瀏覽來源','Browse Source','参照先'],
+  ['至','to','〜'],
+  ['設定項目','Sections','設定項目'],
+  ['使用提示','Notes','使い方のヒント'],
+  ['登入帳戶與備份對象','Sign-In vs. Backup Targets','ログインとバックアップ対象'],
+  ['登入讓程式讀取您有權查看的內容。要備份指定帳戶，請前往「備份帳戶」將其加入清單。','Signing in lets the app read content you have permission to view. To back up a specific account, add it in Accounts.','ログインにより閲覧権限のある内容を取得できます。保存したいアカウントは「バックアップ対象」から追加してください。'],
+  ['手動開始備份','Manual Backups Only','手動バックアップ'],
+  ['登入後不會自動備份。請前往「備份帳戶」選擇要更新的帳戶，或貼上連結備份單篇貼文。','Signing in does not start automatic backups. Go to Accounts to update an account or back up a single post by link.','ログインしても自動バックアップは始まりません。「バックアップ対象」から更新するか、リンクを貼って単一投稿を保存してください。'],
+  ['更換登入資料','Updating Sign-In Data','ログイン情報の更新'],
+  ['程式會先以新登入資料驗證讀取貼文，通過後才會儲存；驗證失敗時保留原有資料。清除登入資料不會刪除已備份的檔案。','New sign-in data is verified by reading posts before saving; existing data is kept if verification fails. Clearing sign-in data does not delete backed-up files.','新しいログイン情報は投稿の取得を確認してから保存されます。確認に失敗した場合は元の情報を保持します。消去しても保存済みファイルは削除されません。'],
+  ['登入資料只會加密儲存在本機','Sign-in data is stored encrypted locally only','ログイン情報はこの端末内に暗号化して保存'],
+  ['檢查各平台的登入狀態，或更改日後備份的儲存位置。','Review platform sign-in status or change the storage location for future backups.','各サービスのログイン状態の確認と、今後のバックアップ保存先の変更を行えます。'],
+  ['每個平台可用一個登入身份備份多個帳戶','One sign-in per platform can back up multiple accounts','各サービス1つのログインで複数アカウントに対応'],
+  ['手動貼上登入資料','Manual login data paste','手動でログイン情報を貼り付け'],
+  ['獨立登入視窗','Dedicated sign-in window','専用のログイン画面'],
+  ['如需切換帳戶或更新憑證，請按「貼上 X 登入資料」。','To switch accounts or refresh credentials, click "Paste X Login Data".','アカウントの切り替えや更新には「X のログイン情報を貼り付ける」を押してください。'],
+  ['在網站視窗完成登入後，程式會自動驗證是否可讀取貼文。','After signing in via the site window, the app automatically verifies post access.','サイト画面でログインすると、投稿の取得可否を自動的に確認します。'],
+  ['可先按「重新檢查」確認公開貼文讀取狀態；若受限，請開啟登入視窗。','Click "Recheck" first to test public post access; open the sign-in window if restricted.','まず「再確認」で公開投稿の取得を試せます。制限される場合はログイン画面を開いてください。'],
+  ['沒有可清除的登入資料','No stored login data to clear','消去できるログイン情報はありません'],
+  ['適用於帳戶和單篇備份','Applies to account and single-post backups','アカウントと単一投稿の保存先に適用'],
+  ['目前的資料夾','Current Folder','現在のフォルダー'],
+  ['要查看舊備份，請前往「已下載內容」，按「選擇瀏覽來源」再選取原來的資料夾。','To view earlier backups, go to Library, click "Choose Folder", and select the previous folder.','以前のバックアップを見るには、「ライブラリ」の「フォルダーを選択」から元のフォルダーを指定してください。']
+];
+for(const [zh,en,ja] of uiCopy){
   translations.en[zh]=en;
   translations.ja[zh]=ja;
 }

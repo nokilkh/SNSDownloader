@@ -20,7 +20,7 @@
   - **Instagram / TikTok**：使用 App 內建獨立登入視窗（Instagram 另支援於檔案選單匯入 Netscape `cookies.txt`）。
   - 永久登入資料只會加密儲存在本機使用者資料目錄。外部工具需要登入時，程式會先核對權限，再在私人暫存目錄建立短暫的明文工作副本。工具關閉後會刪除副本，失敗時會重試並提示。若提示持續，請關閉下載工具、重新啟動應用程式，並在平台撤銷相關登入。
 - 在「已下載內容」按平台、帳號、日期、文字或 ALT 搜尋。圖片、影片、純文字及 **IG Stories** 各有獨立分類。只選圖片或影片時不會混入 Stories。點擊卡片可查看媒體、文字與 ALT 的歷史版本。
-- **透明結果回報**：於「備份帳戶 → 查看結果」檢視失敗或受限的貼文連結，支援一鍵開啟或複製。
+- **檢視備份結果**：在「備份帳戶」選擇帳戶，即可查看上次備份結果，並開啟或複製失敗或受限的貼文連結。切換帳戶不會啟動備份。
 - **清晰本機存檔結構**：每篇貼文獨立存放 `index.md`、`metadata.json` 與媒體原檔：
   ```text
   <備份位置>/X/sample/2024/08/2024-08-27_210800__1234567890/
@@ -107,7 +107,7 @@ npm run check:packages
   - **Instagram / TikTok**: Sign in using the built-in isolated login window (Instagram also supports importing Netscape `cookies.txt` from the File menu).
   - The app encrypts saved sign-in data in its local user data directory. When an external tool needs access, the app checks permissions before creating a short-lived plaintext copy in a private temporary folder. It removes the copy when the tool closes and retries failed cleanup. If the warning persists, close the tools, restart the app and revoke the session on the platform.
 - Search **Library** by platform, account, date, post text or ALT. Images, videos, text-only posts and **IG Stories** have separate filters. Selecting only images or videos excludes Stories. Open a card to see media and earlier versions of text and ALT.
-- **Clear Result Reporting**: Open **Accounts → View Results** to inspect, open, or copy links to failed or restricted posts.
+- **Backup results** — Select an account in **Accounts** to see its last backup and open or copy links to failed or restricted posts. Selecting an account does not start a backup.
 - **Clean Local Archive Structure**: Each post is stored in its own directory with `index.md`, `metadata.json`, and original media files:
   ```text
   <backup-dir>/X/sample/2024/08/2024-08-27_210800__1234567890/
@@ -194,7 +194,7 @@ The Python probe loaded by gallery-dl and the TikTok extractor plugin for yt-dlp
   - **Instagram / TikTok**：アプリ内蔵の独立ログインウィンドウを使用します（Instagram はファイルメニューから Netscape `cookies.txt` のインポートにも対応）。
   - 保存するログイン情報は端末のユーザーデータ領域で暗号化します。外部ツールが必要とする場合に限り、アクセス権を確認した専用の一時フォルダーに平文の作業用コピーを作成します。ツール終了後に削除し、失敗した場合は再試行します。警告が続く場合はツールを終了し、アプリを再起動して各サービスで該当のセッションを終了してください。
 - 「ライブラリ」でサービス、アカウント、日付、本文、ALT を検索できます。画像・動画・テキストのみ・**IG ストーリーズ** は別々に絞り込めます。画像や動画だけを選んだ場合、ストーリーズは含まれません。カードを開くと、メディアや本文・ALT の変更履歴を確認できます。
-- **結果レポート**：「バックアップ対象 → 結果を表示」から、失敗または制限された投稿の URL を確認・開く・コピーできます。
+- **バックアップ結果**　「バックアップ対象」でアカウントを選ぶと、前回の結果を確認し、取得に失敗した投稿や制限のある投稿のリンクを開いたりコピーしたりできます。選択するだけでバックアップが始まることはありません。
 - **分かりやすい保存構造**：投稿ごとにフォルダーを作成し、`index.md`、`metadata.json`、メディア原本を保存します。
   ```text
   <保存先>/X/sample/2024/08/2024-08-27_210800__1234567890/

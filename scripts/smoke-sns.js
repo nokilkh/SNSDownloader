@@ -185,6 +185,37 @@ app.whenReady().then(async()=>{
     throw Error('timeout');
   }
   const exec=script=>win.webContents.executeJavaScript(script);
+  async function checkAccountSelection(expected){
+    const selection=await exec(`(() => {
+      const rows=[...document.querySelectorAll('#targets .account-row')];
+      const selected=rows.filter(row=>row.matches('[aria-pressed=true],[aria-selected=true]'));
+      const keys=selector=>[...document.querySelectorAll('#targets '+selector)]
+        .map(button=>button.closest('[data-focus-row]')?.dataset.focusRow);
+      return {
+        selected:selected.map(row=>row.dataset.focusRow),
+        edit:keys('[data-action=edit]'),remove:keys('[data-action=remove]'),
+        update:[...document.querySelectorAll('[data-account-update]')].map(b=>b.dataset.accountUpdate),
+        retry:[...document.querySelectorAll('[data-account-retry]')].map(b=>b.dataset.accountRetry)
+      };
+    })()`);
+    const keys=expected?[expected]:[];
+    assert.deepEqual(selection,{selected:keys,edit:keys,remove:keys,update:keys,retry:keys});
+    if(!expected)return;
+    const symbol={X:'#ic-plat-x',IG:'#ic-plat-ig',TikTok:'#ic-plat-tiktok'}[expected.split(':')[0]];
+    const icons=await exec(`[...document.querySelectorAll('.account-row.is-selected .avatar-wrap, #account-detail .avatar-wrap')].map(avatar=>{
+      const icon=avatar.querySelector('svg');
+      const box=avatar.getBoundingClientRect(),mark=icon.getBoundingClientRect();
+      return {
+        symbols:[...avatar.querySelectorAll('use')].map(use=>use.getAttribute('href')),
+        text:avatar.textContent.trim(),
+        aligned:avatar.closest('#account-detail') && innerWidth<=980 ? box.width===0 :
+          mark.width>box.width/2 && Math.abs(mark.left+mark.right-box.left-box.right)<2 &&
+            Math.abs(mark.top+mark.bottom-box.top-box.bottom)<2
+      };
+    })`);
+    const expectedIcon={symbols:[symbol],text:'',aligned:true};
+    assert.deepEqual(icons,[expectedIcon,expectedIcon]);
+  }
   const key=(keyCode,modifiers=[])=>{
     const events=keyCode==='Enter'?[['keyDown','Enter'],['char','\r'],['keyUp','Enter']]:[['keyDown',keyCode],['keyUp',keyCode]];
     for(const [type,code] of events)win.webContents.sendInputEvent({type,keyCode:code,modifiers});
@@ -325,7 +356,14 @@ app.whenReady().then(async()=>{
     await checkPicker('since','account-date-hint');
     await exec('document.querySelector("#account-form").requestSubmit()');
     await until('document.querySelector("#targets").textContent.includes("@Boss")');
-    assert.equal((await exec("sns.invoke('state')")).accounts[0].result,undefined);
+    const addedAccount=(await exec("sns.invoke('state')")).accounts[0];
+    assert.equal(addedAccount.result,undefined);
+    await checkAccountSelection(addedAccount.key);
+    await exec('document.querySelector("[data-platform=IG]").click()');
+    await checkAccountSelection(null);
+    assert.equal(await exec('document.querySelector("#report")'),null);
+    await exec(`document.querySelector('[data-platform=""]').click()`);
+    await checkAccountSelection(addedAccount.key);
     await checkPrimary();
     await exec('document.querySelector("#targets [data-action=edit]").focus()');
     await language('en');
@@ -350,6 +388,14 @@ app.whenReady().then(async()=>{
     dialog.showOpenDialog=async()=>({canceled:false,filePaths:[cookieFile]});
     await exec('document.querySelector("[data-tab=settings]").click()');
     await until('document.querySelector("#logins section button")?.textContent==="貼上 X 登入資料"');
+    for(const section of ['storage','logins']){
+      await exec(`document.querySelector('[data-settings-target=settings-${section}-section]').click()`);
+      assert.equal(await exec('document.activeElement.id'),'settings-'+section+'-heading');
+      assert.equal(await exec('document.querySelector("[data-settings-target][aria-current=true]").dataset.settingsTarget'),
+        'settings-'+section+'-section');
+    }
+    assert.deepEqual(await exec(`['check','clear'].map(action=>
+      document.querySelector('#logins [data-focus-row=TikTok] [data-action='+action+']').disabled)`),[false,true]);
     await exec('document.querySelector("#logins [data-focus-row=X] [data-action=login]").focus()');
     await language('ja');
     assert.equal(await exec('document.activeElement===document.querySelector("#logins [data-focus-row=X] [data-action=login]")'),true);
@@ -397,6 +443,11 @@ app.whenReady().then(async()=>{
     await until('document.querySelector("#logins section:last-child p")?.textContent==="公開貼文可以讀取，登入狀態尚未確認。"');
     assert.equal(await exec('document.querySelector("#logins section:last-child p").matches(".warning,.success")'),false);
     assert.equal(JSON.parse(fs.readFileSync(stateFile)).credentials.TikTok,undefined);
+    assert.deepEqual(await exec(`[...new Set([...document.querySelectorAll('#ic-plat-tiktok path')]
+      .map(path=>getComputedStyle(path).stroke))]`),['rgb(137, 220, 235)']);
+    await exec(`document.querySelector('[data-tab=accounts]').click();
+      document.querySelector('#targets .account-row[data-focus-row="TikTok:sample"]').click()`);
+    await checkAccountSelection('TikTok:sample');
     await exec('sns.invoke("remove-account","TikTok:sample")');
     const settings=fs.readFileSync(stateFile,'utf8');
     assert.equal(JSON.parse(settings).credentials.X,pasteBlob.toString('base64'));
@@ -450,7 +501,7 @@ app.whenReady().then(async()=>{
       input.dispatchEvent(new Event('input',{bubbles:true}));
     })()`);
     await settled();};
-    const count=async n=>{await settled();assert.match(await exec('document.querySelector("#library-result").textContent'),new RegExp('共 '+n+' 篇貼文'));};
+    const count=async n=>{await settled();assert.equal(await exec('document.querySelector("#library-result").textContent'),'符合 '+n+' 篇貼文');};
     const openCard=()=>exec('document.querySelector("#library-grid .post-card").click()');
     const closeCard=()=>exec('document.querySelector("#close-post").click()');
 
@@ -477,6 +528,7 @@ app.whenReady().then(async()=>{
     assertContrast(hovered);
     assert.match((await cards())[3],/ALT 未核實/);
     assert.match((await cards())[5],/媒體缺失/);
+    assert.doesNotMatch((await cards())[5],/純文字/);
     await until('Array.from(document.querySelectorAll("#library-grid img")).some(img=>img.naturalWidth===1)');
     await filter('library-sort','oldest');
     await order('圖片樣本','修訂後嘅文字','最後一秒影片','跨午夜混合媒體','無日期純文字','媒體資料未取得');
@@ -616,6 +668,13 @@ app.whenReady().then(async()=>{
     }
     await exec('document.querySelector("#reload-library").click()');
     await until('document.querySelector("#library-result").textContent.includes("8 篇貼文")');
+    const layout=await exec(`(() => {
+      const cards=[...document.querySelectorAll('#library-grid .post-card')];
+      const rows=new Map();
+      for(const card of cards)rows.set(card.offsetTop,(rows.get(card.offsetTop)||0)+1);
+      return {width:innerWidth,counts:[...rows.values()]};
+    })()`);
+    if(layout.width===1280)assert.deepEqual(layout.counts,[4,4]);
     assert.equal(await exec('document.querySelector("#library-story")?.checked'),true);
     await filter('library-image',false);
     await filter('library-video',false);
@@ -658,6 +717,11 @@ app.whenReady().then(async()=>{
       assert.equal(await exec('document.querySelectorAll("#library-grid .post-card-check").length'),3);
       await exec('document.querySelector("#select-all-posts").click()');
       assert.equal(await exec('document.querySelectorAll(".post-card.is-selected").length'),3);
+      // Hover changes the border, but the selection ring must stay visible.
+      await point('.post-card.is-selected');
+      assert.match((await styles('.post-card.is-selected')).shadow,/rgb\(255, 0, 127\)/);
+      win.webContents.sendInputEvent({type:'mouseMove',x:10,y:110});
+      await until('!document.querySelector(".post-card.is-selected").matches(":hover")');
       const selectedCard=await styles('.post-card.is-selected');
       assert.equal(selectedCard.border,'rgb(255, 0, 127)');
       assertContrast(await styles('.post-card.is-selected .post-card-check'));
@@ -816,10 +880,19 @@ app.whenReady().then(async()=>{
       {url:'https://x.com/Boss/status/1828419307900149794',failed:1,limited:0}
     ]);
     await until('document.querySelector("[data-account-retry]")?.textContent==="只補缺漏" && !document.querySelector("[data-account-retry]").disabled');
-    await exec("Array.from(document.querySelectorAll('#targets button')).find(button=>button.textContent==='查看結果').click()");
     const firstLink='https://x.com/Boss/status/1828419307900149793';
     await until('document.querySelector("#report")?.textContent.includes('+JSON.stringify(firstLink)+')');
-    assert.equal(await exec('document.querySelector("#targets .account-row").contains(document.querySelector("#report"))'),true);
+    await checkAccountSelection(addedAccount.key);
+    assert.equal(await exec(`(() => {
+      const row=document.querySelector('#targets .account-row'),report=document.querySelector('#report');
+      return report.closest('[data-focus-row]').dataset.focusRow===row.dataset.focusRow &&
+        !row.contains(report) && (innerWidth<1200 || report.getBoundingClientRect().left>=row.getBoundingClientRect().right) &&
+        document.querySelector('#targets [data-action=view]').getAttribute('aria-expanded')==='true';
+    })()`),true);
+    await exec(`document.querySelector('#targets [data-action=view]').focus(); document.activeElement.click();`);
+    await until('!document.querySelector("#report") && document.activeElement.matches("[data-action=view][aria-expanded=false]")');
+    await exec('document.activeElement.click()');
+    await until('document.querySelector("#report")?.textContent.includes('+JSON.stringify(firstLink)+')');
     const videoReport=await exec(`(() => {
       const postIssues=Array.from({length:14},(_,i)=>({url:'fixture-'+i,failed:0,limited:1,savedVideoOnly:true}));
       const result={phase:'partial',counts:{limited:14},reasons:['video-quality-unverified'],postIssues,unlinkedItems:0};
@@ -861,7 +934,7 @@ app.whenReady().then(async()=>{
     const interrupted=await exec('document.querySelector("#report").textContent');
     assert.match(interrupted,/清單讀取中斷/);
     assert.doesNotMatch(interrupted,/未取得原文連結/);
-    await exec("Array.from(document.querySelectorAll('#targets button')).find(button=>button.textContent==='查看結果').click()");
+    await exec('document.querySelector("#targets [data-action=view][aria-expanded=true]").click()');
     assert.equal(await exec('document.querySelector("#report")'),null);
     assert.match(fs.readFileSync(archiveFile,'utf8'),/相片未能擷取/);
     fs.writeFileSync(sample,row('直接備份貼文'));
@@ -930,6 +1003,8 @@ app.whenReady().then(async()=>{
       [...document.querySelectorAll('#targets button')].find(b=>b.textContent==='一覧から外す').click();
       document.querySelector('#remove-confirm').click();`);
     await until('sns.invoke("state").then(s=>!s.accounts.length)');
+    await until('!document.querySelector("#targets .account-row")');
+    await checkAccountSelection(null);
     assert.ok(fs.existsSync(archiveFile));
     stage='instagram';
     const igJar='# Netscape HTTP Cookie File\n'+
@@ -1016,8 +1091,15 @@ app.whenReady().then(async()=>{
     await until('document.querySelector("#targets").textContent.includes("22/11/2026 – 22/11/2026")');
     const rangeAccount=JSON.parse(fs.readFileSync(stateFile,'utf8')).accounts.find(account=>account.handle==='range_example');
     assert.deepEqual([rangeAccount.since,rangeAccount.until],['2026-11-22','2026-11-22']);
-    await exec(`[...document.querySelectorAll('#targets .account-row')].find(row=>row.textContent.includes('@range_example'))
-      .querySelector('.actions button').click();`);
+    await checkAccountSelection('X:range_example');
+    await exec(`document.querySelector('#targets .account-row[data-focus-row="IG:example"]').click()`);
+    await checkAccountSelection('IG:example');
+    assert.equal((await exec('sns.invoke("state")')).job,null);
+    await exec(`document.querySelector('#targets .account-row[data-focus-row="X:range_example"]').focus()`);
+    key('Space');
+    await until(`!!document.querySelector('[data-account-update="X:range_example"]')`);
+    await checkAccountSelection('X:range_example');
+    await exec('document.querySelector("#targets [data-action=edit]").click()');
     assert.deepEqual(await exec(`[rangeForm.elements.range.value,document.querySelector('#since').value,document.querySelector('#until').value]`),
       ['between','22/11/2026','22/11/2026']);
     await exec('document.querySelector("#cancel-form").click()');
@@ -1077,11 +1159,17 @@ app.whenReady().then(async()=>{
       await exec('sns.invoke("retry-index")');
       await until(btnRetry+'?.disabled===false');
       const size=win.getSize();
-      win.setSize(820,size[1]);
+      win.setSize(820,620);
       for(const [lang,label] of [['en','Retry Missing Items'],['ja','未完了分のみ再試行'],['zh-Hant','只補缺漏']]){
         await exec(`(()=>{const el=document.querySelector('#language');el.value=${JSON.stringify(lang)};el.dispatchEvent(new Event('change'));})()`);
         await until(btnRetry+'.textContent==='+JSON.stringify(label));
         assert.ok(await exec(`(()=>{const b=${btnRetry};return !b.disabled && b.scrollWidth<=b.clientWidth && b.getBoundingClientRect().right<=innerWidth;})()`));
+        assert.ok(await exec(`(() => {
+          const list=document.querySelector('#accounts-list').getBoundingClientRect();
+          const detail=document.querySelector('#account-detail').getBoundingClientRect();
+          return list.height>0 && detail.height>0 && list.right<=detail.left &&
+            document.documentElement.scrollWidth<=innerWidth;
+        })()`));
       }
       win.setSize(...size);
       await exec(btnRetry+'.click()');

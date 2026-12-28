@@ -10,102 +10,389 @@
 <script defer src="app.js"></script>
 </head>
 <body>
+<svg class="icon-sprite" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="ic-brand" viewBox="0 0 22 22">
+      <rect x="0.5" y="0.5" width="21" height="21" rx="5.5" fill="#232436" stroke="#45475A" stroke-width="1"/>
+      <path d="M11 5.2v8.2M7.6 10.6L11 14l3.4-3.4" fill="none" stroke="#FF007F" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M6.5 16.8h9" fill="none" stroke="#CDD6F4" stroke-width="1.5" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="ic-users" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="5.5" cy="4.2" r="2.4"/>
+      <path d="M1.4 12.2c0-2.1 1.8-3.5 4.1-3.5s4.1 1.4 4.1 3.5"/>
+      <circle cx="11.2" cy="5.0" r="1.8"/>
+      <path d="M10.4 8.9c1.6.2 2.8 1.2 2.8 2.9"/>
+    </symbol>
+    <symbol id="ic-grid" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1.5" y="1.5" width="4.6" height="4.6" rx="1"/>
+      <rect x="8.1" y="1.5" width="4.6" height="4.6" rx="1"/>
+      <rect x="1.5" y="8.1" width="4.6" height="4.6" rx="1"/>
+      <rect x="8.1" y="8.1" width="4.6" height="4.6" rx="1"/>
+    </symbol>
+    <symbol id="ic-sliders" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="1.5" y1="4" x2="12.5" y2="4"/>
+      <circle cx="5" cy="4" r="1.6" fill="var(--panel)"/>
+      <line x1="1.5" y1="10" x2="12.5" y2="10"/>
+      <circle cx="9.2" cy="10" r="1.6" fill="var(--panel)"/>
+    </symbol>
+    <symbol id="ic-globe" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7" cy="7" r="5.6"/>
+      <ellipse cx="7" cy="7" rx="2.6" ry="5.6"/>
+      <line x1="1.6" y1="7" x2="12.4" y2="7"/>
+    </symbol>
+    <symbol id="ic-chevron-down" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.5 5.25L7 8.75l3.5-3.5"/>
+    </symbol>
+    <symbol id="ic-chevron-right" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 3.25L9.5 7 5 10.75"/>
+    </symbol>
+    <symbol id="ic-folder" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.5 3.5a1.5 1.5 0 0 1 1.5-1.5h3.2l1.6 1.8h4.7A1.5 1.5 0 0 1 14 5.3v5.7a1.5 1.5 0 0 1-1.5 1.5H3a1.5 1.5 0 0 1-1.5-1.5V3.5z"/>
+    </symbol>
+    <symbol id="ic-folder-open" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.5 3.5a1.3 1.3 0 0 1 1.3-1.3h3l1.4 1.6h4.5a1.3 1.3 0 0 1 1.3 1.3v1.2H1.5V3.5z"/>
+      <path d="M1.5 6.3h11.5l-1 5.2a1.3 1.3 0 0 1-1.3 1H3.8a1.3 1.3 0 0 1-1.3-1L1.5 6.3z"/>
+    </symbol>
+    <symbol id="ic-plus" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+      <line x1="7" y1="2.2" x2="7" y2="11.8"/>
+      <line x1="2.2" y1="7" x2="11.8" y2="7"/>
+    </symbol>
+    <symbol id="ic-refresh" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 5.3A5.2 5.2 0 0 0 2.8 4.2"/>
+      <polyline points="2.3,1.7 2.6,4.6 5.5,4.2"/>
+      <path d="M2 8.7a5.2 5.2 0 0 0 9.2 1.1"/>
+      <polyline points="11.7,12.3 11.4,9.4 8.5,9.8"/>
+    </symbol>
+    <symbol id="ic-retry" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 7a4.8 4.8 0 0 1 8.4-3.1"/>
+      <polyline points="11.4,1.6 11.2,4.4 8.4,4.2"/>
+      <path d="M11.5 7a4.8 4.8 0 0 1-8.4 3.1"/>
+    </symbol>
+    <symbol id="ic-link" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6.2 8.2a2.8 2.8 0 0 0 4 .3l1.8-1.8a2.8 2.8 0 0 0-4-4L6.8 3.9"/>
+      <path d="M7.8 5.8a2.8 2.8 0 0 0-4-.3L2 7.3a2.8 2.8 0 0 0 4 4l1.2-1.2"/>
+    </symbol>
+    <symbol id="ic-download" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7 2v7.2M4.2 6.8L7 9.6l2.8-2.8"/>
+      <path d="M2.2 11.8h9.6"/>
+    </symbol>
+    <symbol id="ic-search" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round">
+      <circle cx="6" cy="6" r="4.5"/>
+      <line x1="9.4" y1="9.4" x2="12.4" y2="12.4"/>
+    </symbol>
+    <symbol id="ic-sort" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="2.5" y1="3.2" x2="11.5" y2="3.2"/>
+      <line x1="2.5" y1="7" x2="9" y2="7"/>
+      <line x1="2.5" y1="10.8" x2="6.5" y2="10.8"/>
+    </symbol>
+    <symbol id="ic-check-square" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1.8" y="1.8" width="10.4" height="10.4" rx="2"/>
+      <polyline points="4.4,7.1 6.3,9 9.7,5.2"/>
+    </symbol>
+    <symbol id="ic-x" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round">
+      <line x1="3.2" y1="3.2" x2="10.8" y2="10.8"/>
+      <line x1="10.8" y1="3.2" x2="3.2" y2="10.8"/>
+    </symbol>
+    <symbol id="ic-trash" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="1.8,3.4 12.2,3.4"/>
+      <path d="M5 3.4V2.1a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.3"/>
+      <path d="M3.2 3.4l.7 8.2a1.2 1.2 0 0 0 1.2 1.1h3.8a1.2 1.2 0 0 0 1.2-1.1l.7-8.2"/>
+    </symbol>
+    <symbol id="ic-external" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8.5 2h3.5v3.5"/>
+      <line x1="6.5" y1="7.5" x2="12" y2="2"/>
+      <path d="M10.5 8v3a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11V4.9a1.2 1.2 0 0 1 1.2-1.2h3"/>
+    </symbol>
+    <symbol id="ic-copy" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4.8" y="4.8" width="7" height="7.4" rx="1.2"/>
+      <path d="M9.2 4.8V3.2A1.2 1.2 0 0 0 8 2H3.2A1.2 1.2 0 0 0 2 3.2V8a1.2 1.2 0 0 0 1.2 1.2h1.6"/>
+    </symbol>
+    <symbol id="ic-shield-check" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7 1.5l5 2v3.8c0 3.2-2.1 5.6-5 6.7-2.9-1.1-5-3.5-5-6.7V3.5l5-2z"/>
+      <polyline points="4.8,7.4 6.4,9 9.5,5.8"/>
+    </symbol>
+    <symbol id="ic-lock" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2.8" y="6.4" width="8.4" height="5.8" rx="1.4"/>
+      <path d="M4.6 6.4V4.8a2.4 2.4 0 0 1 4.8 0v1.6"/>
+    </symbol>
+    <symbol id="ic-info" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7" cy="7" r="5.5"/>
+      <line x1="7" y1="6.4" x2="7" y2="9.8"/>
+      <circle cx="7" cy="4.3" r="0.7" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="ic-check-circle" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7" cy="7" r="5.5"/>
+      <polyline points="4.6,7.1 6.3,8.8 9.6,5.3"/>
+    </symbol>
+    <symbol id="ic-warn-triangle" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7 1.4L13.1 12H0.9L7 1.4z"/>
+      <line x1="7" y1="5.2" x2="7" y2="8.4"/>
+      <circle cx="7" cy="10.4" r="0.8" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="ic-alert-circle" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round">
+      <circle cx="7" cy="7" r="5.5"/>
+      <line x1="7" y1="4.2" x2="7" y2="7.5"/>
+      <circle cx="7" cy="9.9" r="0.75" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="ic-circle-dashed" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round">
+      <circle cx="7" cy="7" r="5.5" stroke-dasharray="2.4 2.4"/>
+    </symbol>
+    <symbol id="ic-clipboard" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="2.2" width="6" height="2.6" rx="0.8"/>
+      <path d="M4 3.4H2.8A1.2 1.2 0 0 0 1.6 4.6v6.8a1.2 1.2 0 0 0 1.2 1.2h8.4a1.2 1.2 0 0 0 1.2-1.2V4.6a1.2 1.2 0 0 0-1.2-1.2H10"/>
+    </symbol>
+    <symbol id="ic-window" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1.6" y="2.2" width="10.8" height="9.6" rx="1.6"/>
+      <line x1="1.6" y1="5.2" x2="12.4" y2="5.2"/>
+      <polyline points="6.2,7.2 8.4,8.7 6.2,10.2"/>
+    </symbol>
+    <symbol id="ic-text-lines" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
+      <line x1="1.5" y1="3" x2="11.5" y2="3"/>
+      <line x1="1.5" y1="6.8" x2="11.5" y2="6.8"/>
+      <line x1="1.5" y1="10.6" x2="7.8" y2="10.6"/>
+    </symbol>
+    <symbol id="ic-skip" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <polygon points="2.5,3.2 8.2,7 2.5,10.8"/>
+      <line x1="11" y1="3.4" x2="11" y2="10.6"/>
+    </symbol>
+    <symbol id="ic-edit" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9.6 2.2l2.2 2.2-6.8 6.8-2.8.6.6-2.8z"/>
+    </symbol>
+    <symbol id="ic-arrow-up" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7 11.6V2.8M3.8 6L7 2.8 10.2 6"/>
+    </symbol>
+    <symbol id="ic-plat-x" viewBox="0 0 16 16">
+      <path d="M3.2 2.4h2.6l2.6 3.6 3.1-3.6h1.7l-3.9 4.5 4.2 5.7h-2.6l-2.9-3.9-3.4 3.9H2.9l4.1-4.7z" fill="#CDD6F4"/>
+    </symbol>
+    <symbol id="ic-plat-ig" viewBox="0 0 16 16" fill="none">
+      <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="3.2" stroke="#F5C2E7" stroke-width="1.5"/>
+      <circle cx="8" cy="8" r="2.7" stroke="#F5C2E7" stroke-width="1.4"/>
+      <circle cx="11.4" cy="4.6" r="0.85" fill="#F5C2E7"/>
+    </symbol>
+    <symbol id="ic-plat-tiktok" viewBox="0 0 16 16" fill="none">
+      <path d="M9.4 2.8v7.6a2.7 2.7 0 1 1-1.9-2.5M9.4 3.1c.8 1.5 2.1 2.3 3.6 2.4" stroke="var(--cyan)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+  </defs>
+</svg>
 <header>
-  <strong>SNS Downloader</strong>
+  <div class="brand">
+    <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#ic-brand"/></svg>
+    <strong>SNS Downloader</strong>
+  </div>
   <nav aria-label="主選單">
-    <button data-tab="accounts" aria-pressed="true" data-t>備份帳戶</button>
-    <button data-tab="library" aria-pressed="false" data-t>已下載內容</button>
-    <button data-tab="settings" aria-pressed="false" data-t>設定</button>
+    <button type="button" data-tab="accounts" aria-pressed="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-users"/></svg><span data-t>備份帳戶</span></button>
+    <button type="button" data-tab="library" aria-pressed="false"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-grid"/></svg><span data-t>已下載內容</span></button>
+    <button type="button" data-tab="settings" aria-pressed="false"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-sliders"/></svg><span data-t>設定</span></button>
   </nav>
-  <select id="language"><option value="zh-Hant">繁體中文</option><option value="en">English</option><option value="ja">日本語</option></select>
+  <div class="lang-select-wrap">
+    <svg class="icon lang-globe" aria-hidden="true" focusable="false"><use href="#ic-globe"/></svg>
+    <select id="language"><option value="zh-Hant">繁體中文</option><option value="en">English</option><option value="ja">日本語</option></select>
+    <svg class="icon select-chevron" aria-hidden="true" focusable="false"><use href="#ic-chevron-down"/></svg>
+  </div>
 </header>
 <main>
-  <div id="save-warning" class="warning" role="alert" hidden>
+  <div id="save-warning" class="banner-strip warning" role="alert" hidden>
     <span id="save-message"></span>
     <button type="button" id="retry-save" data-t>重試儲存</button>
   </div>
   <p id="notice" role="status" hidden></p>
-  <section id="accounts" class="page">
-    <div class="heading">
-      <div><h1 data-t>備份帳戶</h1><p data-t>選擇一個帳戶更新，或手動更新全部；完整媒體會跳過。</p></div>
-      <div class="actions"><button id="add" data-t>新增備份帳戶</button><button id="update-all" class="primary" data-t>更新全部帳戶</button></div>
-    </div>
-    <div class="panel inline"><div><strong data-t>儲存位置</strong><div id="root" class="path"></div></div><button id="change-root" data-t>更改位置</button></div>
-    <form id="backup-post-form" class="panel">
-      <h2 data-t>貼上連結備份</h2>
-      <label for="post-link" class="hint" data-t>X、Instagram 或 TikTok 原文連結</label>
-      <div class="actions">
-        <input id="post-link" class="grow" inputmode="url" required maxlength="2048" autocomplete="off" spellcheck="false" aria-describedby="backup-post-hint backup-post-error">
-        <button id="backup-post-submit" class="primary" data-t disabled>備份此篇貼文</button>
+  <section id="accounts" class="page accounts-page">
+    <div class="workspace-bar">
+      <div class="workspace-bar-left">
+        <h1 data-t>備份帳戶</h1>
+        <span id="accounts-total-count" class="bar-count num"></span>
+        <span class="bar-divider" aria-hidden="true"></span>
+        <div class="storage-inline">
+          <svg class="icon bar-icon" aria-hidden="true" focusable="false"><use href="#ic-folder"/></svg>
+          <span class="bar-label" data-t>儲存位置</span>
+          <div id="root" class="path path-pill"></div>
+          <button id="change-root" type="button" class="btn-secondary btn-compact"><span data-t>更改位置</span></button>
+        </div>
       </div>
-      <p id="backup-post-hint" class="hint" data-t>存入目前的備份位置，已保存的完整媒體會跳過。</p>
-      <p id="backup-post-error" class="warning" role="alert" hidden></p>
+      <div class="actions workspace-bar-actions">
+        <button id="add" type="button" class="btn-secondary"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-plus"/></svg><span data-t>新增備份帳戶</span></button>
+        <button id="update-all" type="button" class="primary"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-refresh"/></svg><span data-t>更新全部帳戶</span></button>
+      </div>
+    </div>
+    <form id="backup-post-form" class="single-post-bar">
+      <div class="single-post-row">
+        <label for="post-link" class="single-post-label"><svg class="icon bar-icon" aria-hidden="true" focusable="false"><use href="#ic-link"/></svg><span data-t>單篇備份</span></label>
+        <input id="post-link" class="grow" inputmode="url" required maxlength="2048" autocomplete="off" spellcheck="false" aria-describedby="backup-post-hint backup-post-error">
+        <button id="backup-post-submit" class="btn-secondary" disabled><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-download"/></svg><span data-t>備份此篇貼文</span></button>
+      </div>
+      <p id="backup-post-hint" class="hint single-post-hint" data-t>存入目前的備份位置，已保存的完整媒體會跳過。</p>
+      <p id="backup-post-error" class="warning single-post-error" role="alert" hidden></p>
     </form>
-    <div id="job" class="panel inline" hidden>
-      <div><strong id="job-status-line"><span id="job-status" aria-live="polite"></span><span id="job-countdown" hidden></span></strong><div id="job-cooldown" class="hint" hidden></div><div id="job-account" class="hint"></div></div>
-      <div class="actions"><button id="pause" data-t>暫停</button><button id="stop" data-t>停止</button></div>
+    <div id="job" class="job-bar" hidden>
+      <div class="job-bar-info"><strong id="job-status-line"><span id="job-status" aria-live="polite"></span><span id="job-countdown" hidden></span></strong><div id="job-cooldown" class="hint" hidden></div><div id="job-account" class="hint"></div></div>
+      <div class="actions"><button id="pause" type="button" data-t>暫停</button><button id="stop" type="button" data-t>停止</button></div>
     </div>
-    <div class="segments" id="platform-filter" aria-label="平台">
-      <button data-platform="" data-t>全部</button><button data-platform="X">X</button><button data-platform="IG">IG</button><button data-platform="TikTok">TikTok</button>
+    <div id="targets" class="accounts-workspace">
+      <div class="accounts-master">
+        <div class="accounts-filter-bar">
+          <div class="segments" id="platform-filter" aria-label="平台">
+            <button type="button" data-platform="" aria-pressed="true"><span data-t>全部</span></button><button type="button" data-platform="X" aria-pressed="false">X</button><button type="button" data-platform="IG" aria-pressed="false">IG</button><button type="button" data-platform="TikTok" aria-pressed="false">TikTok</button>
+          </div>
+          <span id="accounts-filter-count" class="accounts-filter-count num"></span>
+        </div>
+        <div id="accounts-list" class="accounts-list"></div>
+        <div id="accounts-summary" class="accounts-master-footer"></div>
+      </div>
+      <div id="account-detail" class="account-detail"></div>
     </div>
-    <div id="targets"></div>
   </section>
-  <section id="library" class="page" hidden>
-    <div class="heading"><div><h1 data-t>已下載內容</h1><p id="library-path" class="path"></p></div><div class="actions"><button id="toggle-select-posts" type="button" aria-pressed="false" data-t>選取貼文</button><button id="reload-library" type="button" data-t>重新掃描</button><button id="choose-library" type="button" data-t>選擇瀏覽來源</button></div></div>
+  <section id="library" class="page library-page" hidden>
+    <div class="workspace-bar library-source-bar">
+      <div class="workspace-bar-left">
+        <h1 data-t>已下載內容</h1>
+        <span class="bar-divider" aria-hidden="true"></span>
+        <div class="storage-inline">
+          <svg class="icon bar-icon" aria-hidden="true" focusable="false"><use href="#ic-folder"/></svg>
+          <span class="bar-label" data-t>瀏覽來源</span>
+          <p id="library-path" class="path path-pill"></p>
+          <button id="choose-library" type="button" class="btn-secondary btn-compact"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-folder-open"/></svg><span data-t>選擇瀏覽來源</span></button>
+        </div>
+      </div>
+      <div class="actions workspace-bar-actions">
+        <button id="toggle-select-posts" type="button" class="btn-secondary" aria-pressed="false"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-check-square"/></svg><span data-t>選取貼文</span></button>
+        <button id="reload-library" type="button" class="primary"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-refresh"/></svg><span data-t>重新掃描</span></button>
+      </div>
+    </div>
     <form id="library-filters" class="library-filters" autocomplete="off">
       <div class="library-fields">
-        <label><span data-t>平台</span><select id="library-platform"><option value="" data-t>全部平台</option><option value="X">X</option><option value="IG">Instagram</option><option value="TikTok">TikTok</option></select></label>
-        <label><span data-t>帳號</span><select id="library-account"><option value="" data-t>全部帳號</option></select></label>
-        <label class="library-search"><span data-t>搜尋貼文文字或 ALT</span><input id="search" type="search"></label>
-        <div class="date-field">
+        <label class="library-search">
+          <span class="sr-only" data-t>搜尋貼文文字或 ALT</span>
+          <svg class="icon search-icon" aria-hidden="true" focusable="false"><use href="#ic-search"/></svg>
+          <input id="search" type="search">
+        </label>
+        <label class="inline-field">
+          <span class="inline-field-label" data-t>平台</span>
+          <select id="library-platform"><option value="" data-t>全部平台</option><option value="X">X</option><option value="IG">Instagram</option><option value="TikTok">TikTok</option></select>
+          <svg class="icon select-chevron" aria-hidden="true" focusable="false"><use href="#ic-chevron-down"/></svg>
+        </label>
+        <label class="inline-field">
+          <span class="inline-field-label" data-t>帳號</span>
+          <select id="library-account"><option value="" data-t>全部帳號</option></select>
+          <svg class="icon select-chevron" aria-hidden="true" focusable="false"><use href="#ic-chevron-down"/></svg>
+        </label>
+        <div class="date-field inline-date">
           <label for="from" data-t>開始日期</label>
           <div class="date-control"><input id="from" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="library-empty library-date-hint"></div>
         </div>
-        <div class="date-field">
+        <span class="date-sep" aria-hidden="true" data-t>至</span>
+        <div class="date-field inline-date">
           <label for="to" data-t>結束日期</label>
           <div class="date-control"><input id="to" type="text" placeholder="DD/MM/YYYY" maxlength="10" aria-describedby="library-empty library-date-hint"></div>
         </div>
+        <label class="inline-field inline-sort">
+          <svg class="icon sort-icon" aria-hidden="true" focusable="false"><use href="#ic-sort"/></svg>
+          <span class="inline-field-label" data-t>排序</span>
+          <select id="library-sort"><option value="newest" data-t>最新到最舊</option><option value="oldest" data-t>最舊到最新</option></select>
+          <svg class="icon select-chevron" aria-hidden="true" focusable="false"><use href="#ic-chevron-down"/></svg>
+        </label>
       </div>
       <p id="library-date-hint" class="hint" role="status" hidden data-t>未能開啟日曆。請手動輸入日期，格式為 DD/MM/YYYY。</p>
       <div class="library-options">
         <div class="library-types" role="group" aria-labelledby="library-types-label">
-          <span id="library-types-label" data-t>分類</span>
+          <span id="library-types-label" class="sr-only" data-t>分類</span>
           <label class="check"><input id="library-image" type="checkbox" checked><span data-t>圖片</span></label>
           <label class="check"><input id="library-video" type="checkbox" checked><span data-t>影片</span></label>
           <label class="check"><input id="library-text" type="checkbox" checked><span data-t>純文字</span></label>
           <label class="check"><input id="library-story" type="checkbox" checked><span data-t>IG Stories</span></label>
         </div>
+        <span class="opt-divider" aria-hidden="true"></span>
         <label class="check"><input id="has-alt" type="checkbox"><span data-t>只顯示有 ALT</span></label>
-        <div class="library-sort">
-          <label><span data-t>排序</span><select id="library-sort"><option value="newest" data-t>最新到最舊</option><option value="oldest" data-t>最舊到最新</option></select></label>
-          <button id="reset-filters" type="reset" data-t>清除篩選</button>
+        <div class="library-options-right">
+          <button id="reset-filters" type="reset" class="btn-subtle"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-x"/></svg><span data-t>清除篩選</span></button>
+          <span class="opt-divider" aria-hidden="true"></span>
+          <p id="library-result" role="status" class="num"></p>
+          <span class="library-tz hint" data-t>香港時間 UTC+08:00</span>
         </div>
       </div>
     </form>
-    <div id="library-selection-bar" class="library-selection-bar" hidden>
-      <div class="library-selection-info">
-        <strong id="library-selected-count" role="status"></strong>
-        <button id="select-all-posts" type="button" data-t>全選目前結果</button>
-        <button id="clear-selected-posts" type="button" data-t>清除選取</button>
+    <div class="library-body">
+      <div id="library-selection-bar" class="library-selection-bar" hidden>
+        <div class="library-selection-info">
+          <strong id="library-selected-count" role="status"></strong>
+          <button id="select-all-posts" type="button" data-t>全選目前結果</button>
+          <button id="clear-selected-posts" type="button" data-t>清除選取</button>
+        </div>
+        <div class="actions">
+          <button id="delete-selected-posts" type="button" class="danger-solid" disabled></button>
+          <button id="cancel-select-posts" type="button" data-t>取消選取</button>
+        </div>
       </div>
-      <div class="actions">
-        <button id="delete-selected-posts" type="button" class="danger-solid" disabled></button>
-        <button id="cancel-select-posts" type="button" data-t>取消選取</button>
-      </div>
+      <p id="library-issues" class="warning library-banner" role="alert" hidden></p>
+      <p id="library-empty" class="panel hint library-empty" hidden></p>
+      <div id="library-grid" class="library-grid"></div>
+      <div class="library-more"><button id="library-more" type="button" class="btn-secondary" data-t hidden>顯示更多貼文</button></div>
     </div>
-    <div class="library-summary">
-      <p id="library-result" role="status"></p>
-      <span class="hint" data-t>香港時間 UTC+08:00</span>
-    </div>
-    <p id="library-issues" class="warning" role="alert" hidden></p>
-    <p id="library-empty" class="panel hint" hidden></p>
-    <div id="library-grid" class="library-grid"></div>
-    <div class="library-more"><button id="library-more" type="button" data-t hidden>顯示更多貼文</button></div>
   </section>
-  <section id="settings" class="page" hidden>
-    <h1 data-t>設定</h1>
-    <div class="panel"><h2 data-t>平台登入身份</h2><p data-t>預設先嘗試免登入。需要時可在網站視窗登入，每個平台可使用一個登入身份備份多個帳戶。</p><div id="logins"></div></div>
-    <div class="panel inline"><div><h2 data-t>備份儲存位置</h2><div id="settings-root" class="path"></div><p data-t>更換位置只影響新下載，舊檔案保留在原位。</p></div><button id="settings-folder" data-t>更改位置</button></div>
+  <section id="settings" class="page settings-page" hidden>
+    <aside class="settings-sidebar" aria-labelledby="settings-nav-label">
+      <div id="settings-nav-label" class="settings-rail-label" data-t>設定項目</div>
+      <div class="settings-nav">
+        <button type="button" class="settings-nav-btn" data-settings-target="settings-logins-section" aria-current="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-shield-check"/></svg><span data-t>平台登入身份</span></button>
+        <button type="button" class="settings-nav-btn" data-settings-target="settings-storage-section" aria-current="false"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-folder"/></svg><span data-t>備份儲存位置</span></button>
+      </div>
+      <hr class="rail-divider">
+      <div class="settings-rail-label" data-t>使用提示</div>
+      <div class="settings-tips">
+        <div class="settings-tip">
+          <h3 data-t>登入帳戶與備份對象</h3>
+          <p data-t>登入讓程式讀取您有權查看的內容。要備份指定帳戶，請前往「備份帳戶」將其加入清單。</p>
+        </div>
+        <div class="settings-tip">
+          <h3 data-t>手動開始備份</h3>
+          <p data-t>登入後不會自動備份。請前往「備份帳戶」選擇要更新的帳戶，或貼上連結備份單篇貼文。</p>
+        </div>
+        <div class="settings-tip">
+          <h3 data-t>更換登入資料</h3>
+          <p data-t>程式會先以新登入資料驗證讀取貼文，通過後才會儲存；驗證失敗時保留原有資料。清除登入資料不會刪除已備份的檔案。</p>
+        </div>
+      </div>
+      <div class="settings-rail-footer">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-lock"/></svg>
+        <span data-t>登入資料只會加密儲存在本機</span>
+      </div>
+    </aside>
+    <div class="settings-main">
+      <div class="settings-page-header">
+        <h1 data-t>設定</h1>
+        <p class="settings-lead" data-t>檢查各平台的登入狀態，或更改日後備份的儲存位置。</p>
+      </div>
+      <section id="settings-logins-section" class="settings-section">
+        <div class="settings-section-head">
+          <h2 id="settings-logins-heading" tabindex="-1" data-t>平台登入身份</h2>
+          <span class="settings-section-hint" data-t>每個平台可用一個登入身份備份多個帳戶</span>
+        </div>
+        <div id="logins" class="settings-card logins-list"></div>
+      </section>
+      <section id="settings-storage-section" class="settings-section">
+        <div class="settings-section-head">
+          <h2 id="settings-storage-heading" tabindex="-1" data-t>備份儲存位置</h2>
+          <span class="settings-section-hint" data-t>適用於帳戶和單篇備份</span>
+        </div>
+        <div class="settings-card settings-storage-card">
+          <div class="field-caption" data-t>目前的資料夾</div>
+          <div class="settings-storage-row">
+            <div class="settings-path-box">
+              <svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-folder"/></svg>
+              <div id="settings-root" class="path"></div>
+            </div>
+            <button id="settings-folder" type="button" class="btn-secondary"><svg class="icon" aria-hidden="true" focusable="false"><use href="#ic-folder-open"/></svg><span data-t>更改位置</span></button>
+          </div>
+          <hr class="card-divider">
+          <div class="settings-storage-note">
+            <svg class="icon info-icon" aria-hidden="true" focusable="false"><use href="#ic-info"/></svg>
+            <div>
+              <p data-t>更換位置只影響新下載，舊檔案保留在原位。</p>
+              <p class="hint" data-t>要查看舊備份，請前往「已下載內容」，按「選擇瀏覽來源」再選取原來的資料夾。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
   </section>
 </main>
 <dialog id="account-dialog" aria-labelledby="form-title">

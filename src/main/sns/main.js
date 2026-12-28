@@ -1963,7 +1963,7 @@ function setup(){
 }
 
 function create(){
-  window=new BrowserWindow({width:1240,height:920,minWidth:820,minHeight:620,title:'SNS Downloader',
+  window=new BrowserWindow({width:1280,height:970,minWidth:820,minHeight:620,title:'SNS Downloader',
     titleBarStyle:'hiddenInset',backgroundColor:'#1E1E2E',
     webPreferences:{preload:path.join(__dirname,'preload.js'),...windowSecurityPreferences({packaged:app.isPackaged,purpose:'main'})}});
   guardDevTools(window.webContents,app.isPackaged);

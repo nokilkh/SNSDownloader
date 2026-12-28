@@ -1,7 +1,7 @@
 const $=id=>document.getElementById(id);
 const call=(name,...args)=>window.sns.invoke(name,...args);
 let state={accounts:[],lang:'zh-Hant'};
-let tab='accounts',platformFilter='',reportKey=null,editing=null,formPlatform='X',removeKey=null;
+let tab='accounts',platformFilter='',selectedAccountKey=null,reportCollapsed=false,editing=null,formPlatform='X',removeKey=null;
 let libraryAccounts=[],selected=null,version=-1,loadSequence=0,refreshTimer=null,cooldownTimer=null,libraryDirty=true;
 let libraryIssues={},libraryStatus='idle',matchingPosts=[],visiblePosts=0,postTrigger=null;
 let selectingPosts=false,selectedPostIds=new Set(),lastSelectedPostId=null;
@@ -24,24 +24,73 @@ const videoPreviews=new IntersectionObserver(entries=>{
 },{rootMargin:'160px'});
 let stateSequence=0;
 let submittingPost=false;
-let lastTargetsSignature='',lastLoginsSignature='';
+let lastTargetsSignature='',lastLoginsSignature='',lastRenderedSelectedKey=null;
 const {labels,pageTitles,phases,metrics,loginCopy,libraryTypes,loginClass,visibleReasons,createTranslator,createRequestGuard}=window.snsText;
 let {tr,pick,format,jobStatusLabel,jobCooldownUntil,secondaryCooldownText,cooldownReportMessage,
   cooldownCountdownSuffix,isAccountCooldownPaused}=createTranslator(state.lang,state);
 const queries=createRequestGuard(),details=createRequestGuard();
 const original=new Map([...document.querySelectorAll('[data-t]')].map(e=>[e,e.textContent]));
 
+const SVG_NS='http://www.w3.org/2000/svg';
+function svgIcon(name,cls='icon'){
+  if(!name||typeof document.createElementNS!=='function')return null;
+  const svg=document.createElementNS(SVG_NS,'svg');
+  svg.setAttribute('class',cls);
+  svg.setAttribute('aria-hidden','true');
+  svg.setAttribute('focusable','false');
+  const use=document.createElementNS(SVG_NS,'use');
+  use.setAttribute('href','#ic-'+name);
+  svg.append(use);
+  return svg;
+}
 function element(tag,text,cls) {
   const node=document.createElement(tag);
   if(text!==undefined)node.textContent=String(text);
   if(cls)node.className=cls;
   return node;
 }
-const btn=(label,callback,{className='',disabled=false,actionId}={})=>{
-  const node=element('button',tr(label),className);
+const btn=(label,callback,{className='',disabled=false,actionId,icon}={})=>{
+  const svg=svgIcon(icon);
+  const node=element('button',svg?undefined:tr(label),className);
+  if(svg)node.append(svg,element('span',tr(label)));
   if(actionId)node.dataset.action=actionId;
   node.type='button';node.disabled=disabled;node.addEventListener('click',callback);
   return node;
+};
+const platformName=p=>p==='IG'?'Instagram':p;
+const platformIconName=p=>p==='X'?'plat-x':p==='IG'?'plat-ig':'plat-tiktok';
+const platformScopeCopy=p=>p==='X'?'X 貼文及回覆':p==='IG'?'Instagram 貼文、Reels、Stories 與精選':'TikTok 影片與相片貼文';
+function accountAvatar(platform){
+  const avatar=element('span',undefined,'avatar-wrap');
+  avatar.dataset.platform=platform;
+  avatar.setAttribute('aria-hidden','true');
+  const icon=svgIcon(platformIconName(platform),'icon platform-mark');
+  if(icon)avatar.append(icon);
+  return avatar;
+}
+function accountRangeText(a){
+  const startDate=displayDate(a.since);
+  return a.until ? startDate+' – '+displayDate(a.until)
+    : startDate ? pick({'zh-Hant':startDate+' 起',en:'From '+startDate,ja:startDate+' 以降'})
+    : tr('全部可取得內容');
+}
+function phaseTone(phase){
+  if(phase==='complete')return 'complete';
+  if(phase==='partial')return 'partial';
+  if(phase==='failed')return 'failed';
+  if(phase==='running')return 'running';
+  if(phase==='stopped')return 'stopped';
+  return 'idle';
+}
+function statusIconName(tone){
+  if(tone==='complete')return 'check-circle';
+  if(tone==='partial')return 'warn-triangle';
+  if(tone==='failed')return 'alert-circle';
+  if(tone==='running')return 'refresh';
+  return 'circle-dashed';
+}
+const metricIcons={
+  added:'plus',skipped:'skip',versions:'edit',upgraded:'arrow-up',failed:'alert-circle',limited:'lock'
 };
 function captureActionFocus(container){
   const active=document.activeElement;
@@ -137,6 +186,8 @@ function renderStatic(){
   }
   document.querySelector('nav')?.setAttribute('aria-label',tr('主選單'));
   $('platform-filter')?.setAttribute('aria-label',tr('平台'));
+  $('post-link').placeholder=tr('貼上 X、Instagram 或 TikTok 貼文連結');
+  $('search').placeholder=tr('搜尋貼文文字或 ALT');
   for(const field of document.querySelectorAll('.date-field')){
     field.querySelector('button').setAttribute('aria-label',
       field.querySelector('label').textContent+' · '+tr('開啟日曆'));
@@ -191,21 +242,22 @@ function renderPostIssues(result,onlyVideoQuality){
   list.append(element('h3',onlyVideoQuality?tr(labels['pending-quality-posts']):tr('失敗與受限的貼文')));
   for(const {url,failed,limited,savedVideoOnly} of result.postIssues){
     const row=element('div',undefined,'report-issue');
+    row.dataset.severity=failed?'failed':(limited?'limited':'info');
     const info=element('div',undefined,'grow');
     const counts=[
       failed && pick({'zh-Hant':failed+' 個項目失敗',en:failed+' failed',ja:failed+' 件失敗'}),
       limited && (savedVideoOnly?format('saved-video-quality',{count:limited}):
         pick({'zh-Hant':limited+' 個項目受限',en:limited+' limited',ja:limited+' 件に制限'}))
     ].filter(Boolean).join(' · ');
-    info.append(element('div',url||tr('未取得原文連結'),'source-url'),element('div',counts,'warning hint'));
+    info.append(element('div',counts,'warning hint'),element('div',url||tr('未取得原文連結'),'source-url'));
     row.append(info);
     if(url){
       const ops=element('div',undefined,'actions');
       const status=element('span',undefined,'hint');
       status.setAttribute('role','status');
       const showError=()=>{status.textContent=tr('操作未能完成，請檢查設定後再試。');};
-      ops.append(btn('開啟原文',()=>call('source',url).catch(showError),{actionId:'open-'+url}),
-        btn('複製連結',()=>call('copy-text',url).then(()=>{status.textContent=tr('已複製連結');}).catch(showError),{actionId:'copy-'+url}));
+      ops.append(btn('開啟原文',()=>call('source',url).catch(showError),{actionId:'open-'+url,icon:'external'}),
+        btn('複製連結',()=>call('copy-text',url).then(()=>{status.textContent=tr('已複製連結');}).catch(showError),{actionId:'copy-'+url,icon:'copy'}));
       row.append(ops,status);
     }
     list.append(row);
@@ -226,8 +278,13 @@ function renderAccountReport(account){
   const m=element('div',undefined,'metrics');
   const onlyVideoQuality=savedVideoIssuesOnly(report);
   for(const [id,label] of metrics){
+    const value=report.counts?.[id]||0;
     const block=element('div',tr(id==='limited' && onlyVideoQuality?labels['pending-quality-count']:label),'hint');
-    block.append(element('strong',report.counts?.[id]||0));m.append(block);
+    block.dataset.metric=id;
+    if(value>0)block.dataset.nonzero='true';
+    const icon=svgIcon(metricIcons[id],'icon metric-icon');
+    if(icon)block.append(icon);
+    block.append(element('strong',value));m.append(block);
   }
   const reasons=visibleReasons(report);
   panel.replaceChildren(element('h3',tr('查看結果')),m,
@@ -339,11 +396,18 @@ function updateCooldownDisplay(now=Date.now()){
 function renderTargets(){
   const busy=isBusy();
   renderBackupForm();
-  $('root').textContent=state.root||'';
-  $('settings-root').textContent=state.root||'';
+  const rootPath=state.root||'';
+  $('root').textContent=rootPath;
+  $('root').title=rootPath;
+  $('settings-root').textContent=rootPath;
+  $('settings-root').title=rootPath;
+  const totalAccounts=state.accounts.length;
+  $('accounts-total-count').textContent=totalAccounts===1
+    ? format('accounts-total-one',{count:1})
+    : format('accounts-total',{count:totalAccounts});
   for(const name of ['add','change-root','settings-folder','choose-library'])$(name).disabled=busy;
-  $('update-all').disabled=busy||!state.accounts.length;
-  for(const b of document.querySelectorAll('[data-platform]'))b.setAttribute('aria-pressed',String(b.dataset.platform===platformFilter));
+  $('update-all').disabled=busy||!totalAccounts;
+  for(const b of document.querySelectorAll('#platform-filter [data-platform]'))b.setAttribute('aria-pressed',String(b.dataset.platform===platformFilter));
   const deleting=state.operation?.kind==='deleting'||deletingPosts;
   $('job').hidden=!state.job&&!deleting;
   $('pause').hidden=$('stop').hidden=!state.job;
@@ -382,60 +446,227 @@ function renderTargets(){
     $('job-status').textContent=deleting?tr(labels.deleting):'';
   }
   const list=state.accounts.filter(a=>!platformFilter||platformFilter===a.platform);
-  const signature=JSON.stringify({lang:state.lang,busy,platformFilter,reportKey,login:state.login,accounts:list});
+  $('accounts-filter-count').textContent=format('accounts-showing',{shown:list.length,total:totalAccounts});
+  let selectedAccount=list.find(a=>a.key===selectedAccountKey)||null;
+  if(!selectedAccount && list.length){
+    selectedAccount=list[0];
+    if(selectedAccountKey!==selectedAccount.key){
+      selectedAccountKey=selectedAccount.key;
+      reportCollapsed=false;
+    }
+  }else if(!list.length){
+    selectedAccountKey=null;
+    reportCollapsed=false;
+  }
+  const signature=JSON.stringify({lang:state.lang,busy,platformFilter,selectedAccountKey,reportCollapsed,login:state.login,accounts:list,totalAccounts});
   if(signature===lastTargetsSignature)return;
+  const sameSelection=Boolean(selectedAccount && selectedAccount.key===lastRenderedSelectedKey);
   lastTargetsSignature=signature;
-  const focus=captureActionFocus($('targets'));
-  const rows=list.map((a,index)=>{
+  lastRenderedSelectedKey=selectedAccount?.key||null;
+
+  const targetsEl=$('targets');
+  const listEl=$('accounts-list');
+  const detailEl=$('account-detail');
+  const focus=captureActionFocus(targetsEl);
+  const activeRow=document.activeElement?.closest?.('.account-row');
+  const focusedRowKey=activeRow && listEl.contains(activeRow) ? activeRow.dataset.focusRow : null;
+  const listScrollTop=listEl.scrollTop;
+  const detailScrollTop=sameSelection ? detailEl.scrollTop : 0;
+
+  const counts={complete:0,partial:0,failed:0,running:0,stopped:0,idle:0};
+  const rows=list.map(a=>{
     const r=a.result;
-    const isExpanded=a.key===reportKey&&Boolean(r);
-    const row=element('div',undefined,'panel account-row'+(isExpanded?' is-selected':''));
-    row.dataset.focusRow=a.key;
-    const name=element('div');
-    const title=element('strong');
-    title.append(element('span',a.platform,'badge'),document.createTextNode('@'+a.handle));
-    const viewButton=btn('查看結果',()=>{
-      const opening=reportKey!==a.key;
-      reportKey=opening?a.key:null;
-      renderTargets();
-      if(opening)$('report')?.focus();
-      else $('targets').children[index]?.querySelector('[aria-expanded]')?.focus();
-    },{className:'quiet',disabled:!r,actionId:'view'});
-    viewButton.setAttribute('aria-expanded',String(isExpanded));
-    const links=element('div',undefined,'actions');
-    links.append(btn('範圍設定',()=>edit(a),{className:'quiet',disabled:busy,actionId:'edit'}),
-      viewButton,
-      btn('移出清單',()=>remove(a),{className:'quiet',disabled:busy,actionId:'remove'}));
-    const startDate=displayDate(a.since);
-    const range=a.until ? startDate+' – '+displayDate(a.until)
-      : startDate ? pick({'zh-Hant':startDate+' 起',en:'From '+startDate,ja:startDate+' 以降'})
-      : tr('全部可取得內容');
-    name.append(title,element('div',range,'hint'),links);
-    const times=element('div');
-    times.append(element('div',tr('最近嘗試')+' '+date(r?.attempt),'hint'),element('div',tr('最近成功')+' '+date(r?.success),'hint'));
-    const result=element('div');
     const phase=r?.rangeChanged?undefined:r?.phase;
+    const tone=phaseTone(phase);
+    counts[tone]++;
     const outcome=accountOutcome(r);
-    result.append(element('strong',outcome.title,['partial','failed'].includes(phase)?'warning':phase==='complete'?'success':''));
-    for(const note of outcome.notes)result.append(element('div',note,'hint'));
+    const isSelected=a.key===selectedAccountKey;
+    const row=element('button',undefined,'account-row'+(isSelected?' is-selected':''));
+    row.type='button';
+    row.dataset.focusRow=a.key;
+    row.setAttribute('aria-pressed',String(isSelected));
+    row.setAttribute('aria-controls','account-detail');
+    row.addEventListener('click',()=>{
+      if(selectedAccountKey===a.key)return;
+      selectedAccountKey=a.key;
+      reportCollapsed=false;
+      renderTargets();
+    });
+
+    const body=element('span',undefined,'account-row-body');
+    const top=element('span',undefined,'account-row-top');
+    const handle=element('span','@'+a.handle,'account-row-handle');
+    handle.title='@'+a.handle;
+    const status=element('span',undefined,'account-row-status tone-'+tone);
+    const statusIcon=svgIcon(statusIconName(tone),'icon status-icon');
+    if(statusIcon)status.append(statusIcon);
+    status.append(element('span',outcome.title));
+    top.append(handle,status);
+
+    const scope=element('span',platformName(a.platform)+'　'+accountRangeText(a),'account-row-scope');
+
+    const bottom=element('span',undefined,'account-row-bottom');
+    const timeLabel=phase==='complete' && r?.success
+      ? tr('最近成功')+' '+date(r.success,true)
+      : r?.attempt
+        ? tr('最近嘗試')+' '+date(r.attempt,true)
+        : tr('尚未執行備份');
+    bottom.append(element('span',timeLabel,'account-row-time num'));
+    const failedCount=r?.counts?.failed||0;
+    const limitedCount=r && savedVideoIssuesOnly(r) ? 0 : r?.counts?.limited||0;
+    if(failedCount || limitedCount){
+      const parts=[
+        failedCount && format('issue-failed-short',{count:failedCount}),
+        limitedCount && format('issue-limited-short',{count:limitedCount})
+      ].filter(Boolean).join('・');
+      bottom.append(element('span',parts,'account-row-issues num '+(failedCount?'is-failed':'is-limited')));
+    }
+    body.append(top,scope,bottom);
+    row.append(accountAvatar(a.platform),body);
+    if(isSelected){
+      const chev=svgIcon('chevron-right','icon row-chevron');
+      if(chev)row.append(chev);
+    }
+    return row;
+  });
+
+  if(rows.length){
+    listEl.replaceChildren(...rows);
+  }else if(!totalAccounts){
+    listEl.replaceChildren(element('p',tr('尚未有備份帳戶。請按「新增備份帳戶」開始。'),'accounts-empty'));
+  }else{
+    const empty=element('div',undefined,'accounts-empty');
+    empty.append(element('p',tr('此平台尚未有備份帳戶。')),btn('顯示全部平台',()=>{
+      platformFilter='';
+      renderTargets();
+    },{className:'btn-secondary btn-compact'}));
+    listEl.replaceChildren(empty);
+  }
+
+  const summaryStats=element('div',undefined,'accounts-summary-stats');
+  const summaryDefs=[
+    ['complete',tr('本次完成')],['partial',tr('部分完成')],['failed',tr('未能備份')],
+    ['running',tr('進行中')],['stopped',tr('已停止')],['idle',tr('未開始')]
+  ];
+  for(const [tone,label] of summaryDefs){
+    if(!counts[tone])continue;
+    const item=element('span',undefined,'summary-stat num');
+    item.append(element('span',undefined,'stat-dot dot-'+tone),element('span',label+' '+counts[tone]));
+    summaryStats.append(item);
+  }
+  $('accounts-summary').replaceChildren(summaryStats,element('span',tr('僅手動更新'),'accounts-summary-note'));
+
+  if(selectedAccount){
+    const a=selectedAccount;
+    const r=a.result;
+    const phase=r?.rangeChanged?undefined:r?.phase;
+    const tone=phaseTone(phase);
+    const outcome=accountOutcome(r);
+    detailEl.dataset.focusRow=a.key;
+
+    const header=element('div',undefined,'detail-header');
+    const identity=element('div',undefined,'detail-identity');
+    const titleRow=element('div',undefined,'detail-title-row');
+    const heading=element('h2','@'+a.handle,'detail-handle');
+    const statusPlate=element('span',undefined,'status-plate tone-'+tone);
+    const plateIcon=svgIcon(statusIconName(tone),'icon status-icon');
+    if(plateIcon)statusPlate.append(plateIcon);
+    statusPlate.append(element('span',outcome.title));
+    titleRow.append(heading,statusPlate);
+    identity.append(titleRow,element('div',tr(platformScopeCopy(a.platform)),'detail-sub'));
+    const removeButton=btn('移出清單',()=>remove(a),{className:'danger-subtle',disabled:busy,actionId:'remove',icon:'trash'});
+    header.append(accountAvatar(a.platform),identity,removeButton);
+
+    const ledger=element('div',undefined,'detail-ledger');
+    const attemptCell=element('div',undefined,'ledger-cell');
+    attemptCell.append(element('div',tr('最近嘗試'),'ledger-label'),element('div',date(r?.attempt,true),'ledger-value num'));
+    const successCell=element('div',undefined,'ledger-cell');
+    successCell.append(element('div',tr('最近成功'),'ledger-label'),element('div',date(r?.success,true),'ledger-value num'+(r?.success?' success':'')));
+    const scopeCell=element('div',undefined,'ledger-cell ledger-scope-cell');
+    const scopeRow=element('div',undefined,'ledger-range-row');
+    scopeRow.append(element('span',accountRangeText(a),'ledger-range-value'),
+      btn('範圍設定',()=>edit(a),{className:'btn-scope',disabled:busy,actionId:'edit'}));
+    scopeCell.append(element('div',tr('備份範圍'),'ledger-label'),scopeRow);
+    ledger.append(attemptCell,successCell,scopeCell);
+
+    const execBar=element('div',undefined,'detail-exec-bar');
+    const updateGroup=element('div',undefined,'exec-group');
+    const updateButton=btn('更新',()=>action('start',a.key,false),{className:'btn-secondary',disabled:busy,actionId:'update',icon:'refresh'});
+    updateButton.dataset.accountUpdate=a.key;
+    const updateMeta=element('div',undefined,'exec-copy');
+    updateMeta.append(element('div',tr('更新此帳戶'),'exec-title'),element('div',tr('檢查新貼文與內容變更'),'exec-desc'));
+    updateGroup.append(updateButton,updateMeta);
+
+    const retryGroup=element('div',undefined,'exec-group');
+    const retryButton=btn('只補缺漏',()=>action('start',a.key,true),{className:a.canRetry?'btn-retry-active':'btn-secondary',disabled:busy||!a.canRetry,actionId:'retry',icon:'retry'});
+    retryButton.dataset.accountRetry=a.key;
+    retryButton.title=tr(a.canRetry?labels.retryMissingHint:labels['no-retry-items']);
+    const retryMeta=element('div',undefined,'exec-copy');
+    retryMeta.append(element('div',tr('重試未完成項目'),'exec-title'),element('div',tr('跳過已完整備份的媒體'),'exec-desc'));
+    retryGroup.append(retryButton,retryMeta);
+    execBar.append(updateGroup,element('span',undefined,'exec-divider'),retryGroup);
+
+    const detailNodes=[header,ledger,execBar];
+
     if(r?.reasons?.includes('access')){
       const loginState=state.login?.[a.platform];
       const loginDisabled=a.platform==='X' ? (busy||loginState==='checking') : (loginState==='waiting'||loginState==='checking');
-      result.append(btn(loginLabel(a.platform),()=>a.platform==='X'?openActionDialog('x-paste-dialog',$('targets')):action('login',a.platform),{className:'quiet',disabled:loginDisabled,actionId:'login'}));
+      const accessBanner=element('div',undefined,'detail-access-banner');
+      accessBanner.append(
+        element('span',tr(labels.access),'warning'),
+        btn(loginLabel(a.platform),()=>a.platform==='X'?openActionDialog('x-paste-dialog',targetsEl):action('login',a.platform),{
+          className:'btn-secondary btn-compact',disabled:loginDisabled,actionId:'login',icon:a.platform==='X'?'clipboard':'window'
+        })
+      );
+      detailNodes.push(accessBanner);
     }
-    const ops=element('div',undefined,'actions');
-    const updateButton=btn('更新',()=>action('start',a.key,false),{disabled:busy,actionId:'update'});
-    const retryButton=btn('只補缺漏',()=>action('start',a.key,true),{disabled:busy||!a.canRetry,actionId:'retry'});
-    updateButton.dataset.accountUpdate=a.key;
-    retryButton.dataset.accountRetry=a.key;
-    retryButton.title=tr(a.canRetry?labels.retryMissingHint:labels['no-retry-items']);
-    ops.append(updateButton,retryButton);
-    row.append(name,times,result,ops);
-    if(isExpanded)row.append(renderAccountReport(a));
-    return row;
-  });
-  $('targets').replaceChildren(...(rows.length?rows:[element('p',tr('尚未有備份帳戶。請按「新增備份帳戶」開始。'),'panel')]));
-  restoreActionFocus($('targets'),focus);
+
+    const isReportOpen=Boolean(r)&&!reportCollapsed;
+    const resultsHead=element('div',undefined,'detail-results-head');
+    const resultsHeadLeft=element('div',undefined,'detail-results-left');
+    const viewButton=btn(isReportOpen?'收起結果':'查看結果',()=>{
+      const opening=reportCollapsed;
+      reportCollapsed=!reportCollapsed;
+      renderTargets();
+      if(opening)$('report')?.focus();
+      else detailEl.querySelector('[data-action=view]')?.focus({preventScroll:true});
+    },{className:'quiet view-toggle',disabled:!r,actionId:'view',icon:isReportOpen?'chevron-down':'chevron-right'});
+    viewButton.setAttribute('aria-expanded',String(isReportOpen));
+    resultsHeadLeft.append(element('h3',tr('上次備份結果'),'detail-section-title'),viewButton);
+    resultsHead.append(resultsHeadLeft);
+    if(r?.attempt){
+      resultsHead.append(element('span',date(r.attempt,true)+'（'+tr('香港時間')+'）','detail-results-time num'));
+    }
+    detailNodes.push(resultsHead);
+
+    if(isReportOpen){
+      detailNodes.push(renderAccountReport(a));
+    }else if(!r){
+      detailNodes.push(element('p',tr('按「更新」後才會開始備份。'),'detail-empty-report hint'));
+    }else if(outcome.notes.length){
+      const collapsedBox=element('div',undefined,'detail-collapsed-notes');
+      for(const note of outcome.notes)collapsedBox.append(element('p',note,'hint'));
+      detailNodes.push(collapsedBox);
+    }
+
+    detailEl.replaceChildren(...detailNodes);
+  }else{
+    delete detailEl.dataset.focusRow;
+    const emptyMessage=totalAccounts
+      ? tr('請選擇其他平台，或新增備份帳戶。')
+      : tr('新增帳戶後，您可以在此設定備份範圍、手動更新及查看結果。');
+    detailEl.replaceChildren(element('div',emptyMessage,'detail-empty-state hint'));
+  }
+
+  listEl.scrollTop=listScrollTop;
+  detailEl.scrollTop=detailScrollTop;
+  restoreActionFocus(targetsEl,focus);
+  if(focusedRowKey && !document.querySelector('dialog[open]') &&
+    (document.activeElement===document.body || document.activeElement===document.documentElement)){
+    const targetRow=[...listEl.querySelectorAll('.account-row')].find(node=>node.dataset.focusRow===focusedRowKey)
+      || listEl.querySelector('.account-row.is-selected');
+    targetRow?.focus({preventScroll:true});
+  }
 }
 function renderSettings(){
   const busy=isBusy();
@@ -444,18 +675,49 @@ function renderSettings(){
   lastLoginsSignature=signature;
   const focus=captureActionFocus($('logins'));
   const rows=Object.entries(state.login||{}).map(([platform,status])=>{
-    const section=element('section');
+    const cls=loginClass(status);
+    const isWarning=cls==='warning';
+    const section=element('section',undefined,'login-row'+(isWarning?' is-attention':''));
     section.dataset.focusRow=platform;
-    const ops=element('div',undefined,'actions');
+
+    const emblem=element('div',undefined,'login-emblem');
+    emblem.dataset.platform=platform;
+    emblem.setAttribute('aria-hidden','true');
+    const pIcon=svgIcon(platformIconName(platform),'icon login-platform-icon');
+    if(pIcon)emblem.append(pIcon);
+
+    const body=element('div',undefined,'login-body');
+    const head=element('div',undefined,'login-head');
+    const titleGroup=element('div',undefined,'login-title-group');
+    const statusEl=element('p',undefined,cls);
+    const statusGlyph=svgIcon(cls==='success'?'check-circle':isWarning?'warn-triangle':'info','icon status-icon');
+    if(statusGlyph)statusEl.append(statusGlyph);
+    statusEl.append(element('span',tr(loginCopy[status]||loginCopy.unverified)));
+    titleGroup.append(element('h3',platformName(platform)),statusEl);
+    head.append(titleGroup,element('span',tr(platform==='X'?'手動貼上登入資料':'獨立登入視窗'),'login-method'));
+
+    const helperText=platform==='X'
+      ? '如需切換帳戶或更新憑證，請按「貼上 X 登入資料」。'
+      : platform==='TikTok' && status==='anonymous'
+        ? '可先按「重新檢查」確認公開貼文讀取狀態；若受限，請開啟登入視窗。'
+        : '在網站視窗完成登入後，程式會自動驗證是否可讀取貼文。';
+    const helper=element('div',tr(helperText),'login-helper');
+
+    const ops=element('div',undefined,'actions login-actions');
+    const loginCls=isWarning?'primary':'btn-secondary';
     if(platform==='X'){
-      ops.append(btn('貼上 X 登入資料',()=>openActionDialog('x-paste-dialog',$('logins')),{disabled:busy||status==='checking',actionId:'login'}));
+      ops.append(btn('貼上 X 登入資料',()=>openActionDialog('x-paste-dialog',$('logins')),{className:loginCls,disabled:busy||status==='checking',actionId:'login',icon:'clipboard'}));
     }else{
-      ops.append(btn(loginLabel(platform),()=>action('login',platform),{disabled:status==='waiting'||status==='checking',actionId:'login'}));
+      ops.append(btn(loginLabel(platform),()=>action('login',platform),{className:loginCls,disabled:status==='waiting'||status==='checking',actionId:'login',icon:'window'}));
     }
-    ops.append(btn('重新檢查',()=>action('check-login',platform),{actionId:'check',disabled:(status==='anonymous' && platform!=='TikTok') || ['waiting','checking'].includes(status)}),
-      btn('清除登入資料',()=>action('clear-login',platform),{actionId:'clear',disabled:busy||status==='anonymous'}));
-    section.append(element('h3',platform),element('p',tr(loginCopy[status]||loginCopy.unverified),loginClass(status)));
-    section.append(ops);
+    ops.append(btn('重新檢查',()=>action('check-login',platform),{className:'btn-subtle',actionId:'check',disabled:(status==='anonymous' && platform!=='TikTok') || ['waiting','checking'].includes(status),icon:'refresh'}),
+      btn('清除登入資料',()=>action('clear-login',platform),{className:'danger-subtle',actionId:'clear',disabled:busy||status==='anonymous',icon:'trash'}));
+    if(status==='anonymous'){
+      ops.append(element('span',tr('沒有可清除的登入資料'),'login-clear-hint'));
+    }
+
+    body.append(head,helper,ops);
+    section.append(emblem,body);
     return section;
   });
   $('logins').replaceChildren(...rows);
@@ -803,12 +1065,20 @@ function libraryCard(post){
   };
 
   const {story,mediaTypes:types,preview}=post;
-  const badges=element('span',undefined,'post-card-badges');
-  if(story)badges.append(element('span',tr('Story'),'post-card-badge post-card-story'));
-  for(const type of types)badges.append(element('span',tr(libraryTypes[type]),'post-card-badge'));
-  if(post.hasAlt)badges.append(element('span','ALT','post-card-badge post-card-alt'));
-  for(const message of window.snsText.cardIssueLabels(post))
-    badges.append(element('span',tr(message),'post-card-badge post-card-warning'));
+  const issueLabels=window.snsText.cardIssueLabels(post);
+  const platformMark=()=>{
+    const wrap=element('span',undefined,'post-card-platform');
+    wrap.setAttribute('aria-hidden','true');
+    const glyph=svgIcon(platformIconName(post.platform),'icon platform-mark');
+    if(glyph)wrap.append(glyph);
+    return wrap;
+  };
+  const published=element('time',post.archiveDay?date(post.date,true):tr('無日期'));
+  if(post.archiveDay)published.dateTime=new Date(post.timestamp).toISOString();
+  const header=element('span',undefined,'post-card-header');
+  const author=element('span','@'+post.account,'post-card-author');
+  author.title='@'+post.account;
+  header.append(author,published);
 
   if(types.length){
     const cover=element('span',undefined,'post-card-cover');
@@ -832,26 +1102,65 @@ function libraryCard(post){
       }
       cover.append(media);
     }
-    if((preview?.type||types[0])==='video'){
+    const isVideo=(preview?.type||types[0])==='video';
+    if(isVideo){
       const play=element('span','▶','post-card-play');
       play.setAttribute('aria-hidden','true');
       cover.append(play);
     }
-    cover.append(badges);
-    card.append(cover);
+    const topBadges=element('span',undefined,'post-card-badges');
+    if(story)topBadges.append(element('span',tr('Story'),'post-card-badge post-card-story'));
+    for(const message of issueLabels)
+      topBadges.append(element('span',tr(message),'post-card-badge post-card-warning'));
+    topBadges.append(platformMark());
+    cover.append(topBadges);
+
+    const bottomBadges=element('span',undefined,'post-card-cover-bottom');
+    if(post.hasAlt)bottomBadges.append(element('span','ALT','post-card-badge post-card-alt'));
+    if(isVideo)bottomBadges.append(element('span','▶ '+tr('影片'),'post-card-badge post-card-video-pill'));
+    if(bottomBadges.children.length)cover.append(bottomBadges);
+
+    const body=element('span',undefined,'post-card-body');
+    const text=element('span',post.textPreview||tr('無貼文文字'),'post-card-summary');
+    const meta=element('span',undefined,'post-card-meta');
+    const typeSummary=story
+      ? tr('IG Stories')
+      : platformName(post.platform)+' '+types.map(t=>tr(libraryTypes[t])).join(' / ');
+    const metaParts=[typeSummary];
+    if(story && post.highlightTitles.length)metaParts.push(post.highlightTitles.join(' / '));
+    metaParts.push('@'+post.account);
+    meta.append(element('span',metaParts.join(' · '),'post-card-meta-text'));
+    body.append(header,text,meta);
+    card.append(cover,body);
   }else{
     card.classList.add('post-card-text');
-    if(post.textOnly&&!story)badges.prepend(element('span',tr('純文字'),'post-card-type'));
-    card.append(badges);
+    const textPanel=element('span',undefined,'post-card-text-panel');
+    const badges=element('span',undefined,'post-card-badges');
+    if(story)badges.append(element('span',tr('Story'),'post-card-badge post-card-story'));
+    else if(post.textOnly){
+      const tag=element('span',undefined,'post-card-type');
+      const linesIcon=svgIcon('text-lines','icon');
+      if(linesIcon)tag.append(linesIcon);
+      tag.append(element('span',tr('純文字')));
+      badges.append(tag);
+    }
+    if(post.hasAlt)badges.append(element('span','ALT','post-card-badge post-card-alt'));
+    for(const message of issueLabels)
+      badges.append(element('span',tr(message),'post-card-badge post-card-warning'));
+    badges.append(platformMark());
+    const quote=element('span',post.textPreview||tr('無貼文文字'),'post-card-summary post-card-quote'+(post.textPreview?'':' is-empty'));
+    textPanel.append(badges,quote);
+
+    const body=element('span',undefined,'post-card-body post-card-body-compact');
+    const meta=element('span',undefined,'post-card-meta');
+    const category=story?'IG Stories':post.textOnly?'純文字':null;
+    const metaParts=[platformName(post.platform)+(category?' '+tr(category):'')];
+    if(story && post.highlightTitles.length)metaParts.push(post.highlightTitles.join(' / '));
+    metaParts.push('@'+post.account);
+    meta.append(element('span',metaParts.join(' · '),'post-card-meta-text'));
+    body.append(header,meta);
+    card.append(textPanel,body);
   }
-  const text=element('span',post.textPreview||tr('無貼文文字'),'post-card-summary');
-  const meta=element('span',undefined,'post-card-meta');
-  const account=element('span',post.platform+' · @'+post.account);
-  if(story && post.highlightTitles.length)account.append(' · '+post.highlightTitles.join(' / '));
-  const published=element('time',post.archiveDay?date(post.date,true):tr('無日期'));
-  if(post.archiveDay)published.dateTime=new Date(post.timestamp).toISOString();
-  meta.append(account,published);
-  card.append(text,meta);
   syncCardSelection(card,post.exportId);
   return card;
 }
@@ -930,9 +1239,9 @@ function paintLibrary(){
     return;
   }
   const total=libraryNumber.format(totalMatches);
-  $('library-result').textContent=pick({
-    'zh-Hant':'共 '+total+' 篇貼文',en:total+(totalMatches===1?' post':' posts'),ja:'全 '+total+' 件'
-  });
+  $('library-result').textContent=totalMatches===1
+    ? format('library-match-count-one',{count:1})
+    : format('library-match-count',{count:total});
   if(!totalMatches && (libraryAccounts.length || warning.hidden || invalidDate || invalidOrder)){
     const message=invalidDate?invalidDateText:invalidOrder?'結束日期須等於或晚於開始日期。':
       libraryAccounts.length?'找不到符合條件的貼文。請嘗試更改篩選條件。':'尚無已下載貼文。';
@@ -1042,7 +1351,8 @@ async function loadLibrary(){
   try {
     const data=await call('library');
     if(seq!==loadSequence)return;
-    $('library-path').textContent=data.root;
+    $('library-path').textContent=data.root||'';
+    $('library-path').title=data.root||'';
     if(data.stale){libraryDirty=true;return;}
     generation=data.generation;
     libraryIssues=data.issues||{};
@@ -1086,7 +1396,22 @@ for(const control of document.querySelectorAll('.date-control')){
   control.append(template);
 }
 for(const button of document.querySelectorAll('[data-tab]'))button.onclick=()=>show(button.dataset.tab);
-for(const button of document.querySelectorAll('[data-platform]'))button.onclick=()=>{platformFilter=button.dataset.platform;renderTargets();};
+for(const button of document.querySelectorAll('#platform-filter [data-platform]'))button.onclick=()=>{
+  platformFilter=button.dataset.platform;
+  renderTargets();
+  $('accounts-list').querySelector('.is-selected')?.scrollIntoView({block:'nearest'});
+};
+for(const button of document.querySelectorAll('[data-settings-target]')){
+  button.addEventListener('click',()=>{
+    for(const item of document.querySelectorAll('[data-settings-target]'))
+      item.setAttribute('aria-current',String(item===button));
+    const target=$(button.dataset.settingsTarget);
+    if(!target)return;
+    const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
+    (target.querySelector('h2')||target).focus({preventScroll:true});
+  });
+}
 for(const button of document.querySelectorAll('#form-platform button'))button.onclick=()=>{formPlatform=button.dataset.value;renderForm();};
 $('account-form').addEventListener('input',event=>{
   if(event.target.matches('.date-control input[type=text]')){
@@ -1111,11 +1436,25 @@ $('account-form').onsubmit=async event=>{
     input.focus();
     return;
   }
+  const wasEditing=Boolean(editing);
+  const savedPlatform=formPlatform;
+  const savedHandle=$('handle').value.trim().split(/[?#]/,1)[0].replace(/\/$/,'').split('/').pop().replace(/^@/,'').toLowerCase();
   try{
     await call('save-account',formPlatform,$('handle').value,since||null,editing?.key,until||null);
     $('account-dialog').close();
     notice('按「更新」後才會開始備份。');
     await refresh();
+    if(!wasEditing){
+      const added=state.accounts.find(a=>a.platform===savedPlatform && a.handle.toLowerCase()===savedHandle);
+      if(added){
+        if(platformFilter && platformFilter!==added.platform)platformFilter='';
+        selectedAccountKey=added.key;
+        reportCollapsed=false;
+        renderTargets();
+        const row=[...$('accounts-list').querySelectorAll('.account-row')].find(node=>node.dataset.focusRow===added.key);
+        row?.scrollIntoView({block:'nearest'});
+      }
+    }
   }catch(error){
     $('form-error').hidden=false;
     $('form-error').textContent=tr(error.message.includes('invalid-date-order')?'結束日期須等於或晚於開始日期。':

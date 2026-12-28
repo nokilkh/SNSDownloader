@@ -174,7 +174,19 @@ test('real renderer callbacks retain 120 cards across languages and select all 1
     clearInterval,clearTimeout,setTimeout
   });
   await settle();
-  const [update,retry]=get('targets').children[0].children.at(-1).children;
+  function findNode(root,predicate){
+    if(predicate(root))return root;
+    for(const child of root.children||[]){
+      const found=findNode(child,predicate);
+      if(found)return found;
+    }
+  }
+  const detail=get('account-detail');
+  assert.equal(get('accounts-list').children[0].attributes['aria-pressed'],'true');
+  assert.equal(detail.dataset.focusRow,'X:demo');
+  const update=findNode(detail,el=>el.dataset?.accountUpdate==='X:demo');
+  const retry=findNode(detail,el=>el.dataset?.accountRetry==='X:demo');
+  assert.ok(!update.disabled && !retry.disabled);
   await update.onclick();
   await retry.onclick();
   assert.deepEqual(starts,[['X:demo',false],['X:demo',true]]);
@@ -192,7 +204,8 @@ test('real renderer callbacks retain 120 cards across languages and select all 1
     await settle();
     const {tr}=text.createTranslator(value);
     assert.equal(get('language').attributes['aria-label'],tr('語言'));
-    assert.equal(cards()[0].children[0].children[0].textContent,tr('純文字'));
+    const badge=findNode(cards()[0],el=>el.className==='post-card-type');
+    assert.equal(badge.children.map(el=>el.textContent||'').join(''),tr('純文字'));
     assert.deepEqual(cards().map(card=>card.dataset.postId),ids);
     assert.equal(document.activeElement.dataset.postId,ids[60]);
     assert.equal(scans,1);

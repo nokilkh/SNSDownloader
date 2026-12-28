@@ -1,8 +1,10 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const css=require('node:fs').readFileSync(require.resolve('../src/renderer/sns/styles.css'),'utf8');
-const rules=new Map([...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([,selector,body])=>[
-  selector.trim(),Object.fromEntries([...body.matchAll(/([\w-]+)\s*:\s*([^;]+);/g)].map(([,key,value])=>[key,value.trim()]))
+// Read the base rules independently of the narrower window overrides below.
+const baseCss=css.replace(/\/\*[\s\S]*?\*\//g,'').replace(/@media[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/g,'');
+const rules=new Map([...baseCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([,selector,body])=>[
+  selector.trim().replace(/\s+/g,' '),Object.fromEntries([...body.matchAll(/([\w-]+)\s*:\s*([^;]+);/g)].map(([,key,value])=>[key,value.trim()]))
 ]));
 function resolve(selector,property){
   let value=rules.get(selector)?.[property];
@@ -38,6 +40,8 @@ test('card metadata, hover and warning badges use AA text colors',()=>{
   const color=resolve(hover,'color');
   assert.equal(color,resolve(':root','--foreground'));
   aa(color,resolve('button:hover:not(:disabled)','background'));
+  aa(color,resolve('.post-card:hover:not(:disabled)','background'));
+  aa(resolve('.post-card-meta','color'),resolve('.post-card:active:not(:disabled)','background'));
   aa(resolve('.post-card-meta','color'),resolve('.post-card','background'));
   aa(resolve('.post-card-warning','color'),resolve('.post-card-badge','background'));
 });
@@ -45,8 +49,12 @@ test('focus, selection, disabled, reduced motion and macOS title bar states rema
   assert.match(resolve(':focus-visible','outline'),/solid var\(--accent\)/);
   assert.equal(resolve('.post-card.is-selected','border-color'),'#FF007F');
   assert.equal(resolve('button:disabled','opacity'),'.5');
-  assert.match(css,/prefers-reduced-motion:reduce[^}]*transition:none !important/);
-  assert.equal(resolve('header','padding'),'12px 28px 12px 104px');
+  assert.match(css,/prefers-reduced-motion:\s*reduce[^}]*transition:\s*none !important/);
+  assert.match(css,/prefers-reduced-motion:\s*reduce[^}]*animation:\s*none !important/);
+  assert.equal(resolve('header','padding'),'0 24px 0 104px');
+  assert.equal(resolve('header','height'),'56px');
+  assert.equal(resolve('header','position'),'sticky');
+  assert.match(css,/@media\s*\(max-width:\s*980px\)\s*\{\s*header\s*\{[^}]*padding:\s*0 16px 0 104px;/);
   assert.equal(resolve('header','-webkit-app-region'),'drag');
-  assert.equal(resolve('header nav, header select','-webkit-app-region'),'no-drag');
+  assert.equal(resolve('header nav, header .lang-select-wrap, header select','-webkit-app-region'),'no-drag');
 });
